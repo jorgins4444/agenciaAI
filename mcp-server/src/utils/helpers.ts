@@ -36,12 +36,14 @@ export async function hashApiKey(key: string): Promise<string> {
  * Verify an API key against its hash
  */
 export async function verifyApiKey(key: string, hash: string): Promise<boolean> {
-  const { scryptSync } = await import('crypto');
+  const { scryptSync, timingSafeEqual } = await import('crypto');
   const [saltHex, derivedKeyHex] = hash.split(':');
+  if (!saltHex || !derivedKeyHex) return false;
   const salt = Buffer.from(saltHex, 'hex');
   const derivedKey = Buffer.from(derivedKeyHex, 'hex');
   const testKey = scryptSync(key, salt, 64);
-  return derivedKey.equals(testKey);
+  if (derivedKey.length !== testKey.length) return false;
+  return timingSafeEqual(derivedKey, testKey);
 }
 
 /**
@@ -151,13 +153,13 @@ export function sanitizeForLogging<T extends Record<string, unknown>>(
   obj: T,
   sensitiveKeys: string[] = ['password', 'token', 'key', 'secret', 'api_key', 'authorization']
 ): T {
-  const result = { ...obj };
+  const result: Record<string, unknown> = { ...obj };
   for (const key of Object.keys(result)) {
     if (sensitiveKeys.some(s => key.toLowerCase().includes(s))) {
       result[key] = '[REDACTED]';
     }
   }
-  return result;
+  return result as T;
 }
 
 /**

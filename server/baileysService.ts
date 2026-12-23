@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import makeWASocket, {
   DisconnectReason,
@@ -12,7 +13,9 @@ import type { Message, WhatsAppConnection } from '../src/types/domain.ts';
 import { loadDb, logActivity, persistDb } from './store.ts';
 import { normalizeBrazilianPhone } from './tavilyService.ts';
 
-const SESSIONS_ROOT = path.resolve(process.cwd(), '.data', 'baileys_sessions');
+const SESSIONS_ROOT = process.env.VERCEL
+  ? path.join(os.tmpdir(), '.data', 'baileys_sessions')
+  : path.resolve(process.cwd(), '.data', 'baileys_sessions');
 const logger = pino({ level: 'silent' });
 
 interface BaileysEntry {
@@ -34,7 +37,7 @@ export function registerBaileysInboundHandler(
 function getSessionDir(instanceName: string): string {
   const safe = instanceName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'default';
   const resolved = path.resolve(SESSIONS_ROOT, path.basename(safe));
-  if (!resolved.startsWith(SESSIONS_ROOT)) {
+  if (!resolved.startsWith(SESSIONS_ROOT + path.sep)) {
     throw new Error('Nome de instância Baileys inválido.');
   }
   return resolved;

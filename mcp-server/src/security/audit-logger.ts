@@ -1,15 +1,9 @@
-/**
- * Structured Audit Logging for MCP Server
- * Logs to both file (Pino) and Supabase (for querying/analysis)
- */
-
-import pino, { Logger, LoggerOptions } from 'pino';
-import { createWriteStream } from 'fs';
-import { resolve } from 'path';
-import { mkdirSync, existsSync } from 'fs';
+import pino, { type Logger } from 'pino';
+import { existsSync, mkdirSync, createWriteStream } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { config } from '../config.js';
 import { maskPiiInObject } from './pii-masker.js';
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
 export interface AuditLogEntry {
   timestamp: string;
@@ -36,227 +30,122 @@ export interface AuditLogger {
 
 let supabaseClient: SupabaseClient | null = null;
 let pinoLogger: Logger | null = null;
-let isInitialized = false;
 
-/**
- * Initialize the audit logger
- * Creates Pino logger with file transport and Supabase client
- */
 export function initializeAuditLogger(): AuditLogger {
-  if (isInitialized && pinoLogger) {
-    return createAuditLoggerInterface();
-  }
+  if (!pinoLogger) {
+    // Em transporte stdio, stdout é reservado estritamente para JSON-RPC do MCP!
+    const isStdio = (process.env.MCP_TRANSPORT || config.MCP_TRANSPORT) === 'stdio';
+    let destination: pino.DestinationStream = pino.destination(2); // stderr
 
-  // Ensure log directory exists
-  const logPath = resolve(config.MCP_AUDIT_LOG_PATH);
-  const logDir = logPath.substring(0, logPath.lastIndexOf('/'));
-  if (!existsSync(logDir)) {
-    mkdirSync(logDir, { recursive: true });
-  }
+    if (!isStdio) {
+      try {
+        const logPath = resolve(config.MCP_AUDIT_LOG_PATH);
+        const logDir = dirname(logPath);
+        if (!existsSync(logDir)) {
+          mkdirSync(logDir, { recursive: true });
+        }
+        destination = createWriteStream(logPath, { flags: 'a' });
+      } catch {
+        destination = pino.destination(2);
+      }
+    }
 
-  // Create Pino logger with file transport
-  const fileStream = createWriteStream(logPath, { flags: 'a' });
-
-  const pinoOptions: LoggerOptions = {
-    level: config.MCP_LOG_LEVEL,
-    formatters: {
-      level: (label) => ({ level: label }),
-    },
-    timestamp: pino.stdTimeFunctions.isoTime,
-    serializers: {
-      req: (req) => maskPiiInObject(req as Record<string, unknown>),
-      res: (res) => maskPiiInObject(res as Record<string, unknown>),
-      err: pino.stdSerializers.err,
-    },
-  };
-
-  // Pretty print for development, file for production
-  if (process.env.NODE_ENV !== 'production') {
-    pinoLogger = pino({
-      ...pinoOptions,
-      transport: {
-        target: 'pino-pretty',
-        options: { colorize: true, translateTime: 'HH:MM:ss Z' },
+    pinoLogger = pino(
+      {
+        level: config.MCP_LOG_LEVEL,
+        timestamp: pino.stdTimeFunctions.isoTime,
+        formatters: {
+          level: (label) => ({ level: label }),
+        },
       },
-    });
-  } else {
-    pinoLogger = pino(pinoOptions, fileStream);
-  }
-
-  // Initialize Supabase client for audit log persistence
-  try {
-    supabaseClient = createClient(
-      config.SUPABASE_URL,
-      config.SUPABASE_SERVICE_ROLE_KEY,
-      { auth: { persistSession: false } }
+      destination,
     );
-  } catch (error) {
-    pinoLogger.warn({ err: error }, 'Failed to initialize Supabase client for audit logs');
+
+    if (config.SUPABASE_URL && config.SUPABASE_SERVICE_ROLE_KEY) {
+      try {
+        supabaseClient = createClient(config.SUPABASE_URL, config.SUPABASE_SERVICE_ROLE_KEY, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+      } catch {
+        supabaseClient = null;
+      }
+    }
   }
 
-  isInitialized = true;
-  return createAuditLoggerInterface();
-}
-
-/**
- * Create the audit logger interface
- */
-function createAuditLoggerInterface(): AuditLogger {
-  const logger = pinoLogger!;
+  const logger = pinoLogger;
 
   return {
     async log(entry: AuditLogEntry): Promise<void> {
-      // 1. Log to Pino (file/console) with PII masking
-      const maskedEntry = {
-        ...entry,
-        tool_args: config.MCP_PII_MASKING_ENABLED ? maskPiiInObject(entry.tool_args) : entry.tool_args,
-      };
+      const maskedArgs = config.MCP_PII_MASKING_ENABLED
+        ? maskPiiInObject(entry.tool_args)
+        : entry.tool_args;
+      const payload = { ...entry, tool_args: maskedArgs };
 
       if (entry.result === 'success') {
-        logger.info(maskedEntry, `MCP Tool Executed: ${entry.tool_name}`);
+        logger.info(payload, `MCP tool executed: ${entry.tool_name}`);
       } else {
-        logger.error(maskedEntry, `MCP Tool Failed: ${entry.tool_name}`);
+        logger.error(payload, `MCP tool failed: ${entry.tool_name}`);
       }
 
-      // 2. Persist to Supabase (async, fire-and-forget)
       if (supabaseClient) {
-        persistToSupabase(entry).catch(err => {
-          logger.error({ err }, 'Failed to persist audit log to Supabase');
-        });
+        supabaseClient
+          .from('mcp_audit_logs')
+          .insert({
+            mcp_key_id: entry.mcp_key_id,
+            company_id: entry.company_id,
+            tool_name: entry.tool_name,
+            tool_args: maskedArgs,
+            result: entry.result,
+            error_message: entry.error_message,
+            error_code: entry.error_code,
+            duration_ms: entry.duration_ms,
+            ip_address: entry.ip_address || null,
+            user_agent: entry.user_agent || null,
+            transport: entry.transport,
+            created_at: entry.timestamp,
+          })
+          .then(({ error }) => {
+            if (error) {
+              logger.debug({ err: error.message }, 'Audit log not persisted to Supabase');
+            }
+          });
       }
     },
-
     info(message: string, meta?: Record<string, unknown>): void {
-      logger.info(meta, message);
+      if (meta) logger.info(meta, message);
+      else logger.info(message);
     },
-
     warn(message: string, meta?: Record<string, unknown>): void {
-      logger.warn(meta, message);
+      if (meta) logger.warn(meta, message);
+      else logger.warn(message);
     },
-
     error(message: string, meta?: Record<string, unknown>): void {
-      logger.error(meta, message);
+      if (meta) logger.error(meta, message);
+      else logger.error(message);
     },
-
     debug(message: string, meta?: Record<string, unknown>): void {
-      logger.debug(meta, message);
+      if (meta) logger.debug(meta, message);
+      else logger.debug(message);
     },
   };
 }
 
-/**
- * Persist audit log entry to Supabase
- * Table: mcp_audit_logs (needs to be created via migration)
- */
-async function persistToSupabase(entry: AuditLogEntry): Promise<void> {
-  if (!supabaseClient) return;
-
-  const { error } = await supabaseClient
-    .from('mcp_audit_logs')
-    .insert({
-      mcp_key_id: entry.mcp_key_id,
-      company_id: entry.company_id,
-      tool_name: entry.tool_name,
-      tool_args: config.MCP_PII_MASKING_ENABLED ? maskPiiInObject(entry.tool_args) : entry.tool_args,
-      result: entry.result,
-      error_message: entry.error_message,
-      error_code: entry.error_code,
-      duration_ms: entry.duration_ms,
-      ip_address: entry.ip_address,
-      user_agent: entry.user_agent,
-      transport: entry.transport,
-      created_at: entry.timestamp,
-    });
-
-  if (error) {
-    throw new Error(`Supabase audit log insert failed: ${error.message}`);
-  }
-}
-
-/**
- * Get the Pino logger instance (for direct use if needed)
- */
 export function getPinoLogger(): Logger | null {
   return pinoLogger;
 }
 
-/**
- * Create a child logger with bound context
- */
-export function createChildLogger(bindings: Record<string, unknown>): Logger {
-  if (!pinoLogger) {
-    initializeAuditLogger();
-  }
-  return pinoLogger!.child(bindings);
-}
-
-/**
- * Migration SQL for mcp_audit_logs table
- * Run this in Supabase to create the audit log table
- */
-export const AUDIT_LOG_MIGRATION_SQL = `
--- MCP Audit Logs Table
-CREATE TABLE IF NOT EXISTS public.mcp_audit_logs (
-  id BIGSERIAL PRIMARY KEY,
-  mcp_key_id TEXT NOT NULL,
-  company_id UUID NOT NULL REFERENCES public.companies(id) ON DELETE CASCADE,
-  tool_name TEXT NOT NULL,
-  tool_args JSONB NOT NULL DEFAULT '{}',
-  result TEXT NOT NULL CHECK (result IN ('success', 'error')),
-  error_message TEXT,
-  error_code TEXT,
-  duration_ms INTEGER NOT NULL DEFAULT 0,
-  ip_address INET,
-  user_agent TEXT,
-  transport TEXT NOT NULL CHECK (transport IN ('stdio', 'http')),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- Indexes for common queries
-CREATE INDEX IF NOT EXISTS idx_mcp_audit_company_time
-  ON public.mcp_audit_logs (company_id, created_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_mcp_audit_key_time
-  ON public.mcp_audit_logs (mcp_key_id, created_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_mcp_audit_tool_result
-  ON public.mcp_audit_logs (tool_name, result, created_at DESC);
-
--- Enable RLS
-ALTER TABLE public.mcp_audit_logs ENABLE ROW LEVEL SECURITY;
-
--- Policy: Company admins can view their audit logs
-DROP POLICY IF EXISTS company_admin_mcp_audit_policy ON public.mcp_audit_logs;
-CREATE POLICY company_admin_mcp_audit_policy ON public.mcp_audit_logs
-  FOR SELECT USING (
-    company_id IN (
-      SELECT company_id FROM public.profiles WHERE id = auth.uid()
-    )
-  );
-
--- Policy: Service role can insert (for MCP server)
-DROP POLICY IF EXISTS service_role_mcp_audit_insert ON public.mcp_audit_logs;
-CREATE POLICY service_role_mcp_audit_insert ON public.mcp_audit_logs
-  FOR INSERT WITH CHECK (true);
-`;
-
-/**
- * Helper to create audit log entry from tool execution
- */
-export function createAuditEntry(
-  params: {
-    mcpKeyId: string;
-    companyId: string;
-    toolName: string;
-    toolArgs: Record<string, unknown>;
-    result: 'success' | 'error';
-    error?: Error;
-    durationMs: number;
-    ipAddress?: string;
-    userAgent?: string;
-    transport: 'stdio' | 'http';
-  }
-): AuditLogEntry {
+export function createAuditEntry(params: {
+  mcpKeyId: string;
+  companyId: string;
+  toolName: string;
+  toolArgs: Record<string, unknown>;
+  result: 'success' | 'error';
+  error?: Error;
+  durationMs: number;
+  ipAddress?: string;
+  userAgent?: string;
+  transport: 'stdio' | 'http';
+}): AuditLogEntry {
   return {
     timestamp: new Date().toISOString(),
     mcp_key_id: params.mcpKeyId,
@@ -265,9 +154,8 @@ export function createAuditEntry(
     tool_args: params.toolArgs,
     result: params.result,
     error_message: params.error?.message,
-    error_code: params.error instanceof Error && 'code' in params.error
-      ? (params.error as any).code
-      : undefined,
+    error_code:
+      params.error && 'code' in params.error ? String((params.error as { code?: unknown }).code) : undefined,
     duration_ms: params.durationMs,
     ip_address: params.ipAddress,
     user_agent: params.userAgent,

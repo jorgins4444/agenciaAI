@@ -1,6 +1,7 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   ActivityLog,
@@ -109,9 +110,21 @@ export interface AgencyDatabase {
     whatsapp_business_number: string;
     payment_provider_name: string;
   };
+  runtime_env?: Record<
+    string,
+    {
+      value_encrypted: string;
+      is_secret: boolean;
+      category: string;
+      updated_by: string;
+      updated_at: string;
+    }
+  >;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), '.data');
+const DATA_DIR = process.env.VERCEL
+  ? path.join(os.tmpdir(), '.data')
+  : path.resolve(process.cwd(), '.data');
 const DATA_FILE = path.join(DATA_DIR, 'agency_db.json');
 
 let memoryDb: AgencyDatabase | null = null;
@@ -342,6 +355,7 @@ function buildInitialDb(): AgencyDatabase {
       whatsapp_business_number: '',
       payment_provider_name: 'Gateway compatível via webhook HMAC',
     },
+    runtime_env: {},
   };
 }
 
@@ -376,6 +390,7 @@ export function loadDb(): AgencyDatabase {
         parsed.ai_agent_schedules = buildDefaultSchedules();
       }
       if (!parsed.ai_agent_logs) parsed.ai_agent_logs = [];
+      if (!parsed.runtime_env) parsed.runtime_env = {};
       // Remove configurações operacionais da Anthropic/provedores antigos mantendo logs históricos
       const geminiOnly = (parsed.ai_providers || []).filter((p) => p.provider === 'gemini');
       parsed.ai_providers = geminiOnly.length > 0 ? geminiOnly.map((p) => ({ ...p, is_active: true })) : buildSeedProviders();

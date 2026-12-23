@@ -1,0 +1,601 @@
+import crypto from 'node:crypto';
+import { getSupabaseAdmin, isSupabaseMode, loadDb, persistDb } from './store.ts';
+
+export type RuntimeConfigCategory =
+  | 'ia'
+  | 'tavily'
+  | 'whatsapp'
+  | 'aplicacao'
+  | 'pagamentos'
+  | 'hospedagem'
+  | 'workers';
+
+export interface RuntimeConfigSpec {
+  key: string;
+  label: string;
+  category: RuntimeConfigCategory;
+  description: string;
+  is_secret: boolean;
+  placeholder: string;
+  kind?: 'text' | 'url' | 'number';
+  min?: number;
+  max?: number;
+}
+
+export interface StoredRuntimeEnvEntry {
+  value_encrypted: string;
+  is_secret: boolean;
+  category: RuntimeConfigCategory;
+  updated_by: string;
+  updated_at: string;
+}
+
+export interface PublicRuntimeConfigItem {
+  key: string;
+  label: string;
+  category: RuntimeConfigCategory;
+  description: string;
+  is_secret: boolean;
+  placeholder: string;
+  kind: 'text' | 'url' | 'number';
+  has_value: boolean;
+  source: 'database' | 'env' | 'empty';
+  masked_value: string;
+  updated_at: string | null;
+  updated_by: string | null;
+}
+
+// Chaves bootstrap exclusivas de infraestrutura — nunca sobrescritas pelo banco
+export const PROTECTED_BOOTSTRAP_KEYS = new Set([
+  'SUPABASE_URL',
+  'SUPABASE_SERVICE_ROLE_KEY',
+  'APP_CONFIG_ENCRYPTION_KEY',
+  'NODE_ENV',
+  'VERCEL',
+  'VERCEL_ENV',
+  'VERCEL_URL',
+  'PORT',
+  'PATH',
+]);
+
+export const RUNTIME_CONFIG_SPECS: RuntimeConfigSpec[] = [
+  // IA (Google Gemini)
+  {
+    key: 'GEMINI_API_KEY',
+    label: 'Chave da API Google Gemini',
+    category: 'ia',
+    description: 'Chave principal usada pelo agente comercial e análise de leads.',
+    is_secret: true,
+    placeholder: 'AIza...',
+  },
+  {
+    key: 'GEMINI_MODEL',
+    label: 'Modelo do Google Gemini',
+    category: 'ia',
+    description: 'Identificador do modelo configurado (padrão: gemini-helium).',
+    is_secret: false,
+    placeholder: 'gemini-helium',
+  },
+  // Tavily
+  {
+    key: 'TAVILY_API_KEY',
+    label: 'Chave padrão Tavily Search',
+    category: 'tavily',
+    description: 'Chave fallback opcional além das cadastradas no gerenciador Tavily.',
+    is_secret: true,
+    placeholder: 'tvly-...',
+  },
+  {
+    key: 'TAVILY_KEY_ENCRYPTION_SECRET',
+    label: 'Segredo de criptografia das chaves Tavily',
+    category: 'tavily',
+    description: 'Usado para cifrar múltiplas chaves da Tavily em repouso (AES-256-GCM).',
+    is_secret: true,
+    placeholder: 'Frase longa e aleatória',
+  },
+  // WhatsApp (Evolution API)
+  {
+    key: 'EVOLUTION_API_URL',
+    label: 'URL da Evolution API',
+    category: 'whatsapp',
+    description: 'Endereço HTTPS público do seu servidor Evolution API v2.',
+    is_secret: false,
+    placeholder: 'https://sua-evolution-api.com',
+    kind: 'url',
+  },
+  {
+    key: 'EVOLUTION_API_KEY',
+    label: 'API Key da Evolution API',
+    category: 'whatsapp',
+    description: 'Chave de autenticação enviada no cabeçalho apikey para o servidor Evolution.',
+    is_secret: true,
+    placeholder: 'Chave da Evolution API',
+  },
+  {
+    key: 'EVOLUTION_INSTANCE_NAME',
+    label: 'Instância padrão Evolution API',
+    category: 'whatsapp',
+    description: 'Nome identificador da instância principal (ex.: agencia-principal).',
+    is_secret: false,
+    placeholder: 'agencia-principal',
+  },
+  {
+    key: 'EVOLUTION_WEBHOOK_SECRET',
+    label: 'Segredo do webhook Evolution API',
+    category: 'whatsapp',
+    description: 'Token de validação recebido em x-webhook-secret nos eventos de mensagem.',
+    is_secret: true,
+    placeholder: 'Segredo aleatório',
+  },
+  {
+    key: 'EVOLUTION_KEEPALIVE_INTERVAL_SEC',
+    label: 'Intervalo de verificação (segundos)',
+    category: 'whatsapp',
+    description: 'Frequência do monitoramento de conexão (20 a 300 segundos).',
+    is_secret: false,
+    placeholder: '45',
+    kind: 'number',
+    min: 20,
+    max: 300,
+  },
+  // Aplicação & Segurança
+  {
+    key: 'APP_URL',
+    label: 'URL pública da aplicação',
+    category: 'aplicacao',
+    description: 'Endereço público (ex.: https://seu-projeto.vercel.app) para links e webhooks.',
+    is_secret: false,
+    placeholder: 'https://seu-projeto.vercel.app',
+    kind: 'url',
+  },
+  {
+    key: 'SUPABASE_ANON_KEY',
+    label: 'Supabase Anon Key (opcional)',
+    category: 'aplicacao',
+    description: 'Chave pública anônima caso deseje mantê-la registrada junto às demais.',
+    is_secret: false,
+    placeholder: 'eyJ...',
+  },
+  {
+    key: 'SESSION_SECRET',
+    label: 'Segredo de sessão',
+    category: 'aplicacao',
+    description: 'Chave forte para assinatura e proteção das sessões do painel.',
+    is_secret: true,
+    placeholder: 'Mínimo 16 caracteres aleatórios',
+  },
+  {
+    key: 'ADMIN_BOOTSTRAP_PASSCODE',
+    label: 'Código de criação do primeiro admin',
+    category: 'aplicacao',
+    description: 'Se preenchido, exige este código para cadastrar a conta administradora inicial.',
+    is_secret: true,
+    placeholder: 'Opcional',
+  },
+  {
+    key: 'ERP_API_KEY',
+    label: 'Chave de acesso MCP (ERP API Key)',
+    category: 'aplicacao',
+    description: 'Permite que o servidor MCP autentique chamadas de integração nesta plataforma via Bearer token.',
+    is_secret: true,
+    placeholder: 'Mínimo 16 caracteres aleatórios',
+  },
+  // Pagamentos
+  {
+    key: 'PAYMENT_API_KEY',
+    label: 'Chave do gateway de pagamentos',
+    category: 'pagamentos',
+    description: 'Credencial de integração com seu provedor de cobrança.',
+    is_secret: true,
+    placeholder: 'Chave da API de pagamentos',
+  },
+  {
+    key: 'PAYMENT_WEBHOOK_SECRET',
+    label: 'Segredo HMAC do webhook de pagamentos',
+    category: 'pagamentos',
+    description: 'Valida a assinatura HMAC-SHA256 das confirmações de pagamento.',
+    is_secret: true,
+    placeholder: 'Segredo HMAC',
+  },
+  // Hospedagem Hostinger
+  {
+    key: 'HOSTINGER_SFTP_HOST',
+    label: 'Host SFTP Hostinger',
+    category: 'hospedagem',
+    description: 'Endereço do servidor SFTP para publicação automática de sites.',
+    is_secret: false,
+    placeholder: 'ftp.seudominio.com.br',
+  },
+  {
+    key: 'HOSTINGER_SFTP_USER',
+    label: 'Usuário SFTP Hostinger',
+    category: 'hospedagem',
+    description: 'Usuário de acesso SFTP.',
+    is_secret: false,
+    placeholder: 'usuario_sftp',
+  },
+  {
+    key: 'HOSTINGER_SFTP_PASSWORD',
+    label: 'Senha SFTP Hostinger',
+    category: 'hospedagem',
+    description: 'Senha SFTP armazenada cifrada no banco.',
+    is_secret: true,
+    placeholder: 'Senha SFTP',
+  },
+  {
+    key: 'HOSTINGER_REMOTE_PATH',
+    label: 'Diretório remoto Hostinger',
+    category: 'hospedagem',
+    description: 'Pasta destino dos arquivos publicados (ex.: /public_html).',
+    is_secret: false,
+    placeholder: '/public_html',
+  },
+  // Workers / Automação
+  {
+    key: 'WORKER_AUTH_SECRET',
+    label: 'Segredo de autenticação dos workers',
+    category: 'workers',
+    description: 'Valida chamadas agendadas externas (Vercel Cron ou Cloud Scheduler).',
+    is_secret: true,
+    placeholder: 'Segredo para cron/workers',
+  },
+  {
+    key: 'CLOUD_RUN_WORKER_BASE_URL',
+    label: 'URL base dos workers externos',
+    category: 'workers',
+    description: 'Opcional: endereço do serviço de workers 24h caso use Cloud Run.',
+    is_secret: false,
+    placeholder: 'https://worker.seu-dominio.com',
+    kind: 'url',
+  },
+];
+
+const SPEC_MAP = new Map(RUNTIME_CONFIG_SPECS.map((s) => [s.key, s]));
+
+// Chave efêmera somente em memória caso nenhum segredo persistente esteja configurado no ambiente
+const EPHEMERAL_FALLBACK_KEY = crypto.randomBytes(32);
+
+// Rastreia quais variáveis foram injetadas a partir do banco nesta instância
+const dbInjectedKeys = new Set<string>();
+const lastDbMeta = new Map<string, { updated_at: string; updated_by: string; has_value: boolean }>();
+
+let lastLoadedAt = 0;
+let loadingPromise: Promise<void> | null = null;
+const CACHE_TTL_MS = 60_000;
+
+function getEncryptionKey(): Buffer {
+  const secret =
+    process.env.APP_CONFIG_ENCRYPTION_KEY ||
+    process.env.TAVILY_KEY_ENCRYPTION_SECRET ||
+    process.env.SESSION_SECRET ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    '';
+  if (secret.trim().length >= 8) {
+    return crypto.createHash('sha256').update(`agencia-runtime-config:${secret.trim()}`).digest();
+  }
+  return EPHEMERAL_FALLBACK_KEY;
+}
+
+export function isPersistentConfigEncryptionReady(): boolean {
+  const secret =
+    process.env.APP_CONFIG_ENCRYPTION_KEY ||
+    process.env.TAVILY_KEY_ENCRYPTION_SECRET ||
+    process.env.SESSION_SECRET ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    '';
+  return secret.trim().length >= 8;
+}
+
+function encryptValue(plain: string): string {
+  const key = getEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptValue(stored: string): string | null {
+  if (!stored) return '';
+  if (!stored.startsWith('enc:v1:')) {
+    return stored;
+  }
+  const parts = stored.split(':');
+  if (parts.length !== 5) return null;
+  try {
+    const [, , ivHex, tagHex, dataHex] = parts;
+    const key = getEncryptionKey();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(dataHex, 'hex')),
+      decipher.final(),
+    ]);
+    return decrypted.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+export function maskConfigValue(value: string, isSecret: boolean): string {
+  if (!value) return '';
+  if (!isSecret) return value;
+  if (value.length <= 6) return '••••••';
+  return `${value.slice(0, 3)}${'•'.repeat(Math.min(10, value.length - 6))}${value.slice(-3)}`;
+}
+
+function validateSpecValue(spec: RuntimeConfigSpec, raw: string): { ok: true; value: string } | { ok: false; error: string } {
+  const value = raw.trim();
+  if (!value) return { ok: true, value: '' };
+  if (value.length > 2000) {
+    return { ok: false, error: `${spec.label}: valor muito longo (máximo 2000 caracteres).` };
+  }
+  if (spec.kind === 'url') {
+    try {
+      const parsed = new URL(value);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return { ok: false, error: `${spec.label}: informe uma URL http:// ou https:// válida.` };
+      }
+      return { ok: true, value: value.replace(/\/+$/, '') };
+    } catch {
+      return { ok: false, error: `${spec.label}: URL inválida.` };
+    }
+  }
+  if (spec.kind === 'number') {
+    const num = Number(value);
+    if (!Number.isFinite(num)) {
+      return { ok: false, error: `${spec.label}: informe um número válido.` };
+    }
+    if (spec.min !== undefined && num < spec.min) {
+      return { ok: false, error: `${spec.label}: valor mínimo é ${spec.min}.` };
+    }
+    if (spec.max !== undefined && num > spec.max) {
+      return { ok: false, error: `${spec.label}: valor máximo é ${spec.max}.` };
+    }
+    return { ok: true, value: String(Math.round(num)) };
+  }
+  return { ok: true, value };
+}
+
+function applyEntryToProcessEnv(key: string, value: string, overrideExisting: boolean): void {
+  if (PROTECTED_BOOTSTRAP_KEYS.has(key) || !SPEC_MAP.has(key)) return;
+  const current = process.env[key];
+  if (overrideExisting || !current || !current.trim() || dbInjectedKeys.has(key)) {
+    if (value) {
+      process.env[key] = value;
+      dbInjectedKeys.add(key);
+    }
+  }
+}
+
+/**
+ * Carrega as variáveis de ambiente armazenadas no banco local e/ou Supabase
+ * para `process.env` com cache de 60s (otimizado para cold starts na Vercel).
+ */
+export async function ensureRuntimeConfigLoaded(force = false): Promise<void> {
+  if (!force && lastLoadedAt > 0 && Date.now() - lastLoadedAt < CACHE_TTL_MS) {
+    return;
+  }
+  if (loadingPromise && !force) {
+    return loadingPromise;
+  }
+
+  loadingPromise = (async () => {
+    try {
+      // 1. Primeiro carrega do armazenamento local (fallback/dev)
+      const db = loadDb();
+      const localEntries = db.runtime_env || {};
+      for (const [key, entry] of Object.entries(localEntries)) {
+        if (PROTECTED_BOOTSTRAP_KEYS.has(key) || !SPEC_MAP.has(key)) continue;
+        const plain = decryptValue(entry.value_encrypted);
+        if (plain !== null && plain !== '') {
+          applyEntryToProcessEnv(key, plain, false);
+          lastDbMeta.set(key, {
+            updated_at: entry.updated_at,
+            updated_by: entry.updated_by || 'Administrador',
+            has_value: true,
+          });
+        }
+      }
+
+      // 2. Quando Supabase está ativo, o banco PostgreSQL é a fonte principal
+      if (isSupabaseMode()) {
+        const sb = getSupabaseAdmin();
+        if (sb) {
+          const { data, error } = await sb
+            .from('app_runtime_config')
+            .select('key, value_encrypted, is_secret, category, updated_by, updated_at');
+          if (!error && Array.isArray(data)) {
+            for (const row of data) {
+              const key = String(row.key || '');
+              if (PROTECTED_BOOTSTRAP_KEYS.has(key) || !SPEC_MAP.has(key)) continue;
+              const plain = decryptValue(String(row.value_encrypted || ''));
+              if (plain !== null && plain !== '') {
+                // Sobrescreve env com valor salvo no banco (exceto se for chave bootstrap)
+                applyEntryToProcessEnv(key, plain, true);
+                lastDbMeta.set(key, {
+                  updated_at: String(row.updated_at || new Date().toISOString()),
+                  updated_by: String(row.updated_by || 'Administrador'),
+                  has_value: true,
+                });
+              }
+            }
+          }
+        }
+      }
+      lastLoadedAt = Date.now();
+    } catch (err) {
+      console.error('Erro ao carregar variáveis do banco:', err);
+      lastLoadedAt = Date.now();
+    } finally {
+      loadingPromise = null;
+    }
+  })();
+
+  return loadingPromise;
+}
+
+export function getPublicRuntimeConfig(): {
+  items: PublicRuntimeConfigItem[];
+  is_vercel: boolean;
+  supabase_bootstrap_configured: boolean;
+  persistent_encryption_ready: boolean;
+  storage_mode: 'supabase' | 'local';
+} {
+  const db = loadDb();
+  const localEntries = db.runtime_env || {};
+
+  const items: PublicRuntimeConfigItem[] = RUNTIME_CONFIG_SPECS.map((spec) => {
+    const meta = lastDbMeta.get(spec.key);
+    const localEntry = localEntries[spec.key];
+    const currentVal = (process.env[spec.key] || '').trim();
+    const isFromDb = Boolean(meta?.has_value || localEntry || dbInjectedKeys.has(spec.key));
+
+    let source: PublicRuntimeConfigItem['source'] = 'empty';
+    if (isFromDb && currentVal) source = 'database';
+    else if (currentVal) source = 'env';
+    else if (meta?.has_value || localEntry) source = 'database';
+
+    return {
+      key: spec.key,
+      label: spec.label,
+      category: spec.category,
+      description: spec.description,
+      is_secret: spec.is_secret,
+      placeholder: spec.placeholder,
+      kind: spec.kind || 'text',
+      has_value: Boolean(currentVal || meta?.has_value || localEntry),
+      source,
+      masked_value: currentVal ? maskConfigValue(currentVal, spec.is_secret) : '',
+      updated_at: meta?.updated_at || localEntry?.updated_at || null,
+      updated_by: meta?.updated_by || localEntry?.updated_by || null,
+    };
+  });
+
+  return {
+    items,
+    is_vercel: Boolean(process.env.VERCEL),
+    supabase_bootstrap_configured: isSupabaseMode(),
+    persistent_encryption_ready: isPersistentConfigEncryptionReady(),
+    storage_mode: isSupabaseMode() ? 'supabase' : 'local',
+  };
+}
+
+export async function saveRuntimeConfigValues(
+  values: Record<string, string>,
+  actor: string,
+): Promise<{ ok: true; updatedKeys: string[]; supabaseSaved: boolean; warning?: string } | { ok: false; error: string }> {
+  const now = new Date().toISOString();
+  const toSave: Array<{ spec: RuntimeConfigSpec; value: string; storedValue: string }> = [];
+
+  for (const [key, raw] of Object.entries(values)) {
+    if (PROTECTED_BOOTSTRAP_KEYS.has(key)) {
+      return { ok: false, error: `A variável ${key} é protegida e deve ser definida apenas na infraestrutura.` };
+    }
+    const spec = SPEC_MAP.get(key);
+    if (!spec) {
+      return { ok: false, error: `Variável não reconhecida: ${key}.` };
+    }
+    if (typeof raw !== 'string') {
+      return { ok: false, error: `Valor inválido para ${spec.label}.` };
+    }
+    // Campo vazio é ignorado para não apagar segredos existentes acidentalmente
+    if (!raw.trim()) continue;
+    const validated = validateSpecValue(spec, raw);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    const storedValue = spec.is_secret ? encryptValue(validated.value) : validated.value;
+    toSave.push({ spec, value: validated.value, storedValue });
+  }
+
+  if (toSave.length === 0) {
+    return { ok: true, updatedKeys: [], supabaseSaved: isSupabaseMode() };
+  }
+
+  const db = loadDb();
+  if (!db.runtime_env) db.runtime_env = {};
+
+  for (const item of toSave) {
+    db.runtime_env[item.spec.key] = {
+      value_encrypted: item.storedValue,
+      is_secret: item.spec.is_secret,
+      category: item.spec.category,
+      updated_by: actor,
+      updated_at: now,
+    };
+    process.env[item.spec.key] = item.value;
+    dbInjectedKeys.add(item.spec.key);
+    lastDbMeta.set(item.spec.key, { updated_at: now, updated_by: actor, has_value: true });
+  }
+  persistDb();
+
+  let supabaseSaved = false;
+  let warning: string | undefined;
+  if (isSupabaseMode()) {
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const rows = toSave.map((item) => ({
+        key: item.spec.key,
+        value_encrypted: item.storedValue,
+        is_secret: item.spec.is_secret,
+        category: item.spec.category,
+        description: item.spec.description,
+        updated_by: actor,
+        updated_at: now,
+      }));
+      const { error } = await sb.from('app_runtime_config').upsert(rows, { onConflict: 'key' });
+      if (error) {
+        warning = `Salvo em memória/local, mas houve erro ao gravar no Supabase (execute a migration 006_vercel_runtime_config.sql): ${error.message}`;
+      } else {
+        supabaseSaved = true;
+      }
+    }
+  } else {
+    warning = 'Salvo localmente. Na Vercel, conecte SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY para persistir definitivamente no banco.';
+  }
+
+  lastLoadedAt = Date.now();
+  return {
+    ok: true,
+    updatedKeys: toSave.map((i) => i.spec.key),
+    supabaseSaved,
+    warning,
+  };
+}
+
+export async function deleteRuntimeConfigKey(
+  key: string,
+): Promise<{ ok: true; supabaseDeleted: boolean; warning?: string } | { ok: false; error: string }> {
+  if (PROTECTED_BOOTSTRAP_KEYS.has(key) || !SPEC_MAP.has(key)) {
+    return { ok: false, error: 'Chave inválida ou protegida.' };
+  }
+
+  const db = loadDb();
+  if (db.runtime_env && key in db.runtime_env) {
+    delete db.runtime_env[key];
+    persistDb();
+  }
+  if (dbInjectedKeys.has(key)) {
+    delete process.env[key];
+    dbInjectedKeys.delete(key);
+  }
+  lastDbMeta.delete(key);
+
+  let supabaseDeleted = false;
+  let warning: string | undefined;
+  if (isSupabaseMode()) {
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const { error } = await sb.from('app_runtime_config').delete().eq('key', key);
+      if (error) {
+        warning = `Removida localmente, mas erro ao remover no Supabase: ${error.message}`;
+      } else {
+        supabaseDeleted = true;
+      }
+    }
+  }
+
+  lastLoadedAt = Date.now();
+  return { ok: true, supabaseDeleted, warning };
+}

@@ -2,9 +2,14 @@ import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { createServer as createViteServer } from 'vite';
 import { z } from 'zod';
 import { getProviderEnvStatus } from './server/aiProvider.ts';
+import {
+  deleteRuntimeConfigKey,
+  ensureRuntimeConfigLoaded,
+  getPublicRuntimeConfig,
+  saveRuntimeConfigValues,
+} from './server/runtimeConfig.ts';
 import { ALLOWED_SALES_STAGES, GeminiService } from './server/geminiService.ts';
 import { enqueuePersistentTask, runWorkerCycle, type WorkerServiceName } from './server/agentWorkers.ts';
 import {
@@ -69,10 +74,27 @@ app.use(
   }),
 );
 
+// Garante que variáveis salvas no banco estejam carregadas em process.env
+app.use('/api', async (_req, _res, next) => {
+  try {
+    await ensureRuntimeConfigLoaded();
+  } catch (err) {
+    console.error('Erro ao inicializar variáveis do banco:', err);
+  }
+  next();
+});
+
 interface AuthRequest extends Request {
   user?: UserProfile;
   sessionToken?: string;
 }
+
+const timingSafeTokenEqual = (provided: string, expected: string): boolean => {
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+};
 
 const requireAuth = (req: AuthRequest, res: Response, next: NextFunction): void => {
   const header = req.headers.authorization;
@@ -85,6 +107,25 @@ const requireAuth = (req: AuthRequest, res: Response, next: NextFunction): void 
     res.status(401).json({ error: 'Token de sessão inválido.' });
     return;
   }
+
+  // Autenticação serviço-a-serviço (ex.: servidor MCP) via ERP_API_KEY
+  const erpApiKey = process.env.ERP_API_KEY?.trim() || '';
+  if (erpApiKey.length >= 16 && timingSafeTokenEqual(token, erpApiKey)) {
+    req.user = {
+      id: 'mcp-service-account',
+      company_id: DEFAULT_COMPANY_ID,
+      full_name: 'Integração MCP',
+      email: 'mcp@service.local',
+      role: 'admin',
+      phone: '',
+      is_active: true,
+      created_at: new Date(0).toISOString(),
+    };
+    req.sessionToken = 'erp-api-key';
+    next();
+    return;
+  }
+
   const user = getUserBySessionToken(token);
   if (!user) {
     res.status(401).json({ error: 'Sessão expirada ou inválida. Entre novamente.' });
@@ -2470,6 +2511,69 @@ app.patch('/api/settings', requireAuth, (req: AuthRequest, res) => {
 });
 
 // ============================================================================
+// VARIÁVEIS DE AMBIENTE ARMAZENADAS NO BANCO (COMPATÍVEL COM VERCEL)
+// ============================================================================
+app.get('/api/settings/env', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
+  await ensureRuntimeConfigLoaded(true);
+  res.json(getPublicRuntimeConfig());
+});
+
+app.put('/api/settings/env', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    values: z.record(z.string(), z.string()),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Envie um objeto "values" com pares chave/valor em texto.');
+    return;
+  }
+  const actor = req.user?.full_name || 'Administrador';
+  const result = await saveRuntimeConfigValues(parsed.data.values, actor);
+  if (!result.ok) {
+    safeError(res, 400, result.error);
+    return;
+  }
+  if (result.updatedKeys.length > 0) {
+    logActivity(
+      'settings',
+      'runtime_env',
+      'atualizacao_env',
+      `Variáveis atualizadas no banco: ${result.updatedKeys.join(', ')}`,
+      actor,
+    );
+  }
+  res.json({
+    ok: true,
+    updated_keys: result.updatedKeys,
+    supabase_saved: result.supabaseSaved,
+    warning: result.warning || null,
+    config: getPublicRuntimeConfig(),
+  });
+});
+
+app.delete('/api/settings/env/:key', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const key = String(req.params.key || '').trim();
+  const result = await deleteRuntimeConfigKey(key);
+  if (!result.ok) {
+    safeError(res, 400, result.error);
+    return;
+  }
+  logActivity(
+    'settings',
+    'runtime_env',
+    'remocao_env',
+    `Variável removida do banco: ${key}`,
+    req.user?.full_name || 'Administrador',
+  );
+  res.json({
+    ok: true,
+    supabase_deleted: result.supabaseDeleted,
+    warning: result.warning || null,
+    config: getPublicRuntimeConfig(),
+  });
+});
+
+// ============================================================================
 // RELATÓRIOS
 // ============================================================================
 app.get('/api/reports', requireAuth, (_req, res) => {
@@ -2507,10 +2611,12 @@ app.use('/api', (_req, res) => {
 // ============================================================================
 async function startServer() {
   loadDb();
+  await ensureRuntimeConfigLoaded(true);
   const isProd = process.env.NODE_ENV === 'production';
   const port = Number(process.env.PORT || 3000);
 
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -2524,5 +2630,27 @@ async function startServer() {
     });
   }
 
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`Agência Digital IA ativa em http://localhost:${port}`);
+    startEvolutionKeepalive();
+    startAllBaileysSessions();
+    if (isSupabaseMode()) {
+      void syncSnapshotToSupabase(loadDb()).then((st) => {
+        if (st.last_error) {
+          console.error('Supabase sync inicial com alertas:', st.last_error, st.table_errors);
+        } else {
+          console.log(`Supabase sync inicial concluído: ${st.tables_synced} tabelas, ${st.rows_upserted} registros.`);
+        }
+      });
+    }
+  });
+}
+
+if (!process.env.VERCEL) {
+  startServer().catch((err) => {
+    console.error('Falha ao iniciar servidor:', err);
+    process.exit(1);
+  });
+}
+
 export default app;
-export { startServer }

@@ -667,7 +667,7 @@ export async function syncSnapshotToSupabase(db: AgencyDatabase): Promise<Supaba
 }
 
 export function scheduleSupabaseSync(db: AgencyDatabase): void {
-  if (!isSupabaseMode()) return;
+  if (!isSupabaseMode() || process.env.VERCEL) return;
   if (syncTimer) clearTimeout(syncTimer);
   syncTimer = setTimeout(() => {
     syncTimer = null;

@@ -11,6 +11,7 @@ import {
 import { Play, Save } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatBRL, formatDateBR } from '../lib/formatters';
+import { RuntimeConfigPanel } from './RuntimeConfigPanel';
 import type {
   ActivityLog,
   AutomationTask,
@@ -248,6 +249,8 @@ export const SettingsView: React.FC = () => {
           </div>
         )}
       </div>
+
+      <RuntimeConfigPanel />
 
       {/* Tarefas da fila */}
       <section className="p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4">

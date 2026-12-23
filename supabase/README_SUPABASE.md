@@ -11,6 +11,7 @@ Este projeto opera com **Supabase PostgreSQL**, **Supabase Auth** e **Supabase S
    - `supabase/migrations/003_tavily_key_manager.sql` (4 tabelas para gerenciamento de múltiplas API Keys Tavily, logs de uso, rotação automática e erros).
    - `supabase/migrations/004_evolution_api_whatsapp.sql` (adapta `whatsapp_connections` para Evolution API por QR Code com keepalive e reconexão automática persistente).
    - `supabase/migrations/005_baileys_whatsapp.sql` (adiciona suporte ao modo de conexão `baileys` direto no Node.js com sessão persistente em disco).
+   - `supabase/migrations/006_vercel_runtime_config.sql` (tabela `app_runtime_config` com RLS fechado para armazenar variáveis de ambiente criptografadas no banco, ideal para deploy na Vercel).
 3. As credenciais externas (`GEMINI_API_KEY`, `TAVILY_API_KEY`, `EVOLUTION_API_KEY`) **nunca** são armazenadas em claro em tabelas acessíveis ao frontend; apenas em variáveis de servidor ou criptografadas com AES-256-GCM usando `TAVILY_KEY_ENCRYPTION_SECRET`.
 
 ## 2. Variáveis de ambiente (somente backend)
