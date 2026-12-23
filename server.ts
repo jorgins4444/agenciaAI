@@ -2524,23 +2524,5 @@ async function startServer() {
     });
   }
 
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`Agência Digital IA ativa em http://localhost:${port}`);
-    startEvolutionKeepalive();
-    startAllBaileysSessions();
-    if (isSupabaseMode()) {
-      void syncSnapshotToSupabase(loadDb()).then((st) => {
-        if (st.last_error) {
-          console.error('Supabase sync inicial com alertas:', st.last_error, st.table_errors);
-        } else {
-          console.log(`Supabase sync inicial concluído: ${st.tables_synced} tabelas, ${st.rows_upserted} registros.`);
-        }
-      });
-    }
-  });
-}
-
-startServer().catch((err) => {
-  console.error('Falha ao iniciar servidor:', err);
-  process.exit(1);
-});
+export default app;
+export { startServer }
