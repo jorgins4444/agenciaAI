@@ -6,8 +6,10 @@ import { z } from 'zod';
 import { getProviderEnvStatus } from './server/aiProvider.ts';
 import {
   deleteRuntimeConfigKey,
+  ensureAuthUsersLoaded,
   ensureRuntimeConfigLoaded,
   getPublicRuntimeConfig,
+  persistAuthUsersToSupabase,
   saveRuntimeConfigValues,
 } from './server/runtimeConfig.ts';
 import { ALLOWED_SALES_STAGES, GeminiService } from './server/geminiService.ts';
@@ -208,7 +210,8 @@ app.post('/api/system/supabase/sync', requireAuth, requireAdmin, async (_req: Au
 // ============================================================================
 // AUTENTICAÇÃO (BOOTSTRAP SEGURO + LOGIN + SESSÃO + RECUPERAÇÃO)
 // ============================================================================
-app.get('/api/auth/status', (_req, res) => {
+app.get('/api/auth/status', async (_req, res) => {
+  await ensureAuthUsersLoaded();
   const db = loadDb();
   res.json({
     initialized: db.users.length > 0,
@@ -217,7 +220,7 @@ app.get('/api/auth/status', (_req, res) => {
   });
 });
 
-app.post('/api/auth/bootstrap', (req, res) => {
+app.post('/api/auth/bootstrap', async (req, res) => {
   const schema = z.object({
     full_name: z.string().trim().min(2).max(100),
     email: z.string().trim().email().max(160),
@@ -230,6 +233,7 @@ app.post('/api/auth/bootstrap', (req, res) => {
     return;
   }
 
+  await ensureAuthUsersLoaded(true);
   const db = loadDb();
   if (db.users.length > 0) {
     safeError(res, 409, 'A conta de administrador já foi configurada. Utilize o login.');
@@ -256,13 +260,14 @@ app.post('/api/auth/bootstrap', (req, res) => {
 
   db.users.push(newUser);
   persistDb();
+  await persistAuthUsersToSupabase(db.users);
   logActivity('auth', newUser.id, 'bootstrap_admin', `Administrador inicial criado: ${newUser.email}`, newUser.full_name);
 
   const token = createSession(newUser.id);
   res.status(201).json({ token, user: sanitizeUser(newUser) });
 });
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   const schema = z.object({
     email: z.string().trim().email(),
     password: z.string().min(1),
@@ -273,10 +278,18 @@ app.post('/api/auth/login', (req, res) => {
     return;
   }
 
-  const db = loadDb();
-  const user = db.users.find(
+  await ensureAuthUsersLoaded();
+  let db = loadDb();
+  let user = db.users.find(
     (u) => u.email.toLowerCase() === parsed.data.email.toLowerCase() && u.is_active,
   );
+  if (!user && isSupabaseMode()) {
+    await ensureAuthUsersLoaded(true);
+    db = loadDb();
+    user = db.users.find(
+      (u) => u.email.toLowerCase() === parsed.data.email.toLowerCase() && u.is_active,
+    );
+  }
   if (!user || !verifyPassword(parsed.data.password, user.password_hash)) {
     safeError(res, 401, 'E-mail ou senha incorretos.');
     return;
@@ -296,13 +309,14 @@ app.post('/api/auth/logout', requireAuth, (req: AuthRequest, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/auth/recover', (req, res) => {
+app.post('/api/auth/recover', async (req, res) => {
   const schema = z.object({ email: z.string().trim().email() });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     safeError(res, 400, 'Informe um e-mail válido.');
     return;
   }
+  await ensureAuthUsersLoaded();
   const db = loadDb();
   const exists = db.users.some((u) => u.email.toLowerCase() === parsed.data.email.toLowerCase());
   if (exists) {
@@ -325,12 +339,13 @@ app.post('/api/auth/recover', (req, res) => {
   });
 });
 
-app.get('/api/users', requireAuth, (req: AuthRequest, res) => {
+app.get('/api/users', requireAuth, async (req: AuthRequest, res) => {
+  await ensureAuthUsersLoaded();
   const db = loadDb();
   res.json({ users: db.users.map(sanitizeUser) });
 });
 
-app.post('/api/users', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/users', requireAuth, async (req: AuthRequest, res) => {
   if (req.user?.role !== 'super_admin' && req.user?.role !== 'admin') {
     safeError(res, 403, 'Apenas administradores podem adicionar membros da equipe.');
     return;
@@ -346,6 +361,7 @@ app.post('/api/users', requireAuth, (req: AuthRequest, res) => {
     safeError(res, 400, 'Dados inválidos para novo usuário.');
     return;
   }
+  await ensureAuthUsersLoaded(true);
   const db = loadDb();
   if (db.users.some((u) => u.email.toLowerCase() === parsed.data.email.toLowerCase())) {
     safeError(res, 409, 'Já existe um usuário com este e-mail.');
@@ -364,6 +380,7 @@ app.post('/api/users', requireAuth, (req: AuthRequest, res) => {
   };
   db.users.push(created);
   persistDb();
+  await persistAuthUsersToSupabase(db.users);
   logActivity('users', created.id, 'criacao', `Usuário adicionado: ${created.email} (${created.role})`, req.user.full_name);
   res.status(201).json({ user: sanitizeUser(created) });
 });

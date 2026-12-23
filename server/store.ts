@@ -52,7 +52,7 @@ import {
 } from './seedData.ts';
 import { scheduleSupabaseSync } from './supabaseSync.ts';
 
-interface StoredUser extends UserProfile {
+export interface StoredUser extends UserProfile {
   password_hash: string;
 }
 
@@ -63,9 +63,15 @@ interface StoredSession {
   expires_at: string;
 }
 
+interface RevokedSession {
+  token_hash: string;
+  expires_at: string;
+}
+
 export interface AgencyDatabase {
   users: StoredUser[];
   sessions: StoredSession[];
+  revoked_sessions?: RevokedSession[];
   leads: Lead[];
   consents: LeadConsent[];
   suppression_list: SuppressionEntry[];
@@ -257,6 +263,7 @@ function buildInitialDb(): AgencyDatabase {
   return {
     users: [],
     sessions: [],
+    revoked_sessions: [],
     leads: buildSeedLeads(),
     consents: [
       {
@@ -391,6 +398,7 @@ export function loadDb(): AgencyDatabase {
       }
       if (!parsed.ai_agent_logs) parsed.ai_agent_logs = [];
       if (!parsed.runtime_env) parsed.runtime_env = {};
+      if (!parsed.revoked_sessions) parsed.revoked_sessions = [];
       // Remove configurações operacionais da Anthropic/provedores antigos mantendo logs históricos
       const geminiOnly = (parsed.ai_providers || []).filter((p) => p.provider === 'gemini');
       parsed.ai_providers = geminiOnly.length > 0 ? geminiOnly.map((p) => ({ ...p, is_active: true })) : buildSeedProviders();
@@ -466,20 +474,89 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(derived, keyBuf);
 }
 
+const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32);
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface SignedSessionPayload {
+  uid: string;
+  cid: string;
+  name: string;
+  email: string;
+  role: UserProfile['role'];
+  phone?: string;
+  iat: number;
+  exp: number;
+  jti: string;
+}
+
+function getSessionSigningKey(): Buffer {
+  // Prioriza chaves de infraestrutura (imutáveis pelo painel) para que
+  // salvar SESSION_SECRET na tela de variáveis não derrube a sessão ativa.
+  const secret =
+    process.env.APP_CONFIG_ENCRYPTION_KEY?.trim() ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    process.env.SESSION_SECRET?.trim() ||
+    '';
+  if (secret.length >= 8) {
+    return crypto.createHash('sha256').update(`agencia-session-v1:${secret}`).digest();
+  }
+  return EPHEMERAL_SESSION_SECRET;
+}
+
+function signSessionPayload(payloadB64: string): string {
+  return crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(payloadB64)
+    .digest('base64url');
+}
+
 export function hashSessionToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
 export function createSession(userId: string): string {
   const db = loadDb();
-  const token = crypto.randomBytes(32).toString('hex');
+  const user = db.users.find((u) => u.id === userId && u.is_active);
   const now = Date.now();
+  const expiresAt = now + SESSION_TTL_MS;
+
+  if (
+    process.env.VERCEL &&
+    !process.env.APP_CONFIG_ENCRYPTION_KEY?.trim() &&
+    !process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() &&
+    !process.env.SESSION_SECRET?.trim()
+  ) {
+    console.warn(
+      'Aviso: nenhum segredo persistente definido na Vercel (SUPABASE_SERVICE_ROLE_KEY ou APP_CONFIG_ENCRYPTION_KEY). Sessões podem expirar entre instâncias.',
+    );
+  }
+
+  let token: string;
+  if (user) {
+    const payload: SignedSessionPayload = {
+      uid: user.id,
+      cid: user.company_id || DEFAULT_COMPANY_ID,
+      name: user.full_name,
+      email: user.email,
+      role: user.role,
+      phone: user.phone || '',
+      iat: now,
+      exp: expiresAt,
+      jti: crypto.randomBytes(12).toString('hex'),
+    };
+    const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const sigB64 = signSessionPayload(payloadB64);
+    token = `sid.${payloadB64}.${sigB64}`;
+  } else {
+    token = crypto.randomBytes(32).toString('hex');
+  }
+
   db.sessions = db.sessions.filter((s) => new Date(s.expires_at).getTime() > now);
   db.sessions.push({
     token_hash: hashSessionToken(token),
     user_id: userId,
     created_at: new Date(now).toISOString(),
-    expires_at: new Date(now + 24 * 60 * 60 * 1000).toISOString(),
+    expires_at: new Date(expiresAt).toISOString(),
   });
   persistDb();
   return token;
@@ -489,6 +566,53 @@ export function getUserBySessionToken(token: string): UserProfile | null {
   const db = loadDb();
   const tokenHash = hashSessionToken(token);
   const now = Date.now();
+
+  if ((db.revoked_sessions || []).some((r) => r.token_hash === tokenHash && new Date(r.expires_at).getTime() > now)) {
+    return null;
+  }
+
+  // Tokens stateless assinados (compatíveis com múltiplas instâncias e cold starts na Vercel)
+  if (token.startsWith('sid.')) {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [, payloadB64, sigB64] = parts;
+    if (!payloadB64 || !sigB64) return null;
+
+    const expectedSig = signSessionPayload(payloadB64);
+    const providedBuf = Buffer.from(sigB64, 'utf8');
+    const expectedBuf = Buffer.from(expectedSig, 'utf8');
+    if (providedBuf.length !== expectedBuf.length) return null;
+    if (!crypto.timingSafeEqual(providedBuf, expectedBuf)) return null;
+
+    let payload: SignedSessionPayload;
+    try {
+      payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as SignedSessionPayload;
+    } catch {
+      return null;
+    }
+    if (!payload.uid || !payload.email || typeof payload.exp !== 'number' || payload.exp <= now) {
+      return null;
+    }
+
+    const localUser = db.users.find((u) => u.id === payload.uid);
+    if (localUser) {
+      if (!localUser.is_active) return null;
+      return sanitizeUser(localUser);
+    }
+
+    return {
+      id: payload.uid,
+      company_id: payload.cid || DEFAULT_COMPANY_ID,
+      full_name: payload.name || payload.email,
+      email: payload.email,
+      role: payload.role,
+      phone: payload.phone || '',
+      is_active: true,
+      created_at: new Date(payload.iat || now).toISOString(),
+    };
+  }
+
+  // Compatibilidade retroativa com tokens legados em memória/arquivo
   const session = db.sessions.find(
     (s) => s.token_hash === tokenHash && new Date(s.expires_at).getTime() > now,
   );
@@ -501,8 +625,33 @@ export function getUserBySessionToken(token: string): UserProfile | null {
 export function revokeSession(token: string): void {
   const db = loadDb();
   const tokenHash = hashSessionToken(token);
+  const now = Date.now();
   db.sessions = db.sessions.filter((s) => s.token_hash !== tokenHash);
+  db.revoked_sessions = (db.revoked_sessions || []).filter((r) => new Date(r.expires_at).getTime() > now);
+  db.revoked_sessions.push({
+    token_hash: tokenHash,
+    expires_at: new Date(now + SESSION_TTL_MS).toISOString(),
+  });
   persistDb();
+}
+
+export function mergeUsersFromRemote(remoteUsers: StoredUser[]): void {
+  if (!Array.isArray(remoteUsers) || remoteUsers.length === 0) return;
+  const db = loadDb();
+  let changed = false;
+  for (const remote of remoteUsers) {
+    if (!remote?.id || !remote?.email || !remote?.password_hash) continue;
+    const exists = db.users.some(
+      (u) => u.id === remote.id || u.email.toLowerCase() === remote.email.toLowerCase(),
+    );
+    if (!exists) {
+      db.users.push(remote);
+      changed = true;
+    }
+  }
+  if (changed) {
+    persistDb();
+  }
 }
 
 export function sanitizeUser(u: StoredUser): UserProfile {

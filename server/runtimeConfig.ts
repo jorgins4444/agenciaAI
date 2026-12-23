@@ -1,5 +1,12 @@
 import crypto from 'node:crypto';
-import { getSupabaseAdmin, isSupabaseMode, loadDb, persistDb } from './store.ts';
+import {
+  getSupabaseAdmin,
+  isSupabaseMode,
+  loadDb,
+  mergeUsersFromRemote,
+  persistDb,
+  type StoredUser,
+} from './store.ts';
 
 export type RuntimeConfigCategory =
   | 'ia'
@@ -598,4 +605,109 @@ export async function deleteRuntimeConfigKey(
 
   lastLoadedAt = Date.now();
   return { ok: true, supabaseDeleted, warning };
+}
+
+const INTERNAL_AUTH_USERS_KEY = '__internal_auth_users';
+let lastUsersLoadedAt = 0;
+let loadingUsersPromise: Promise<void> | null = null;
+
+function getAuthStorageKey(): Buffer {
+  const secret =
+    process.env.APP_CONFIG_ENCRYPTION_KEY?.trim() ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    process.env.SESSION_SECRET?.trim() ||
+    '';
+  if (secret.length >= 8) {
+    return crypto.createHash('sha256').update(`agencia-auth-storage:${secret}`).digest();
+  }
+  return EPHEMERAL_FALLBACK_KEY;
+}
+
+function encryptAuthPayload(plain: string): string {
+  const key = getAuthStorageKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:auth1:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptAuthPayload(stored: string): string | null {
+  if (!stored || !stored.startsWith('enc:auth1:')) return null;
+  const parts = stored.split(':');
+  if (parts.length !== 5) return null;
+  try {
+    const [, , ivHex, tagHex, dataHex] = parts;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getAuthStorageKey(), Buffer.from(ivHex, 'hex'));
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+    return Buffer.concat([
+      decipher.update(Buffer.from(dataHex, 'hex')),
+      decipher.final(),
+    ]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+export async function ensureAuthUsersLoaded(force = false): Promise<void> {
+  if (!isSupabaseMode()) return;
+  if (!force && lastUsersLoadedAt > 0 && Date.now() - lastUsersLoadedAt < CACHE_TTL_MS) {
+    return;
+  }
+  if (loadingUsersPromise && !force) {
+    return loadingUsersPromise;
+  }
+  loadingUsersPromise = (async () => {
+    try {
+      const sb = getSupabaseAdmin();
+      if (!sb) return;
+      const { data, error } = await sb
+        .from('app_runtime_config')
+        .select('value_encrypted')
+        .eq('key', INTERNAL_AUTH_USERS_KEY)
+        .maybeSingle();
+      if (!error && data?.value_encrypted) {
+        const plain = decryptAuthPayload(String(data.value_encrypted));
+        if (plain) {
+          const parsed = JSON.parse(plain) as StoredUser[];
+          if (Array.isArray(parsed)) {
+            mergeUsersFromRemote(parsed);
+          }
+        }
+      }
+      lastUsersLoadedAt = Date.now();
+    } catch (err) {
+      console.error('Erro ao carregar usuários do Supabase:', err);
+      lastUsersLoadedAt = Date.now();
+    } finally {
+      loadingUsersPromise = null;
+    }
+  })();
+  return loadingUsersPromise;
+}
+
+export async function persistAuthUsersToSupabase(users: StoredUser[]): Promise<void> {
+  if (!isSupabaseMode()) return;
+  const sb = getSupabaseAdmin();
+  if (!sb) return;
+  try {
+    const encrypted = encryptAuthPayload(JSON.stringify(users));
+    await sb.from('app_runtime_config').upsert(
+      [
+        {
+          key: INTERNAL_AUTH_USERS_KEY,
+          value_encrypted: encrypted,
+          is_secret: true,
+          category: 'aplicacao',
+          description: 'Registro interno cifrado de usuários do painel',
+          updated_by: 'sistema',
+          updated_at: new Date().toISOString(),
+        },
+      ],
+      { onConflict: 'key' },
+    );
+    lastUsersLoadedAt = Date.now();
+  } catch (err) {
+    console.error('Erro ao persistir usuários no Supabase:', err);
+  }
 }
