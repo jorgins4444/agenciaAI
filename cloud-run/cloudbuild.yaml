@@ -1,0 +1,93 @@
+# Deploy dos 6 serviços independentes no Google Cloud Run
+# Requer segredos previamente cadastrados no Google Secret Manager.
+# Execute com: gcloud builds submit --config cloud-run/cloudbuild.yaml .
+
+substitutions:
+  _REGION: southamerica-east1
+  _IMAGE: gcr.io/${PROJECT_ID}/agencia-digital-ia
+
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ['build', '-f', 'cloud-run/Dockerfile', '-t', '${_IMAGE}:${SHORT_SHA}', '.']
+
+  - name: gcr.io/cloud-builders/docker
+    args: ['push', '${_IMAGE}:${SHORT_SHA}']
+
+  # 1. API principal da plataforma
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - agencia-api
+      - --image=${_IMAGE}:${SHORT_SHA}
+      - --region=${_REGION}
+      - --platform=managed
+      - --allow-unauthenticated
+      - --set-env-vars=WORKER_ROLE=api,GEMINI_MODEL=gemini-helium,TZ=America/Sao_Paulo
+      - --set-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest,TAVILY_API_KEY=TAVILY_API_KEY:latest,SUPABASE_URL=SUPABASE_URL:latest,SUPABASE_SERVICE_ROLE_KEY=SUPABASE_SERVICE_ROLE_KEY:latest,WHATSAPP_ACCESS_TOKEN=WHATSAPP_ACCESS_TOKEN:latest,WHATSAPP_PHONE_NUMBER_ID=WHATSAPP_PHONE_NUMBER_ID:latest,WHATSAPP_VERIFY_TOKEN=WHATSAPP_VERIFY_TOKEN:latest,WHATSAPP_APP_SECRET=WHATSAPP_APP_SECRET:latest,WORKER_AUTH_SECRET=WORKER_AUTH_SECRET:latest,PAYMENT_WEBHOOK_SECRET=PAYMENT_WEBHOOK_SECRET:latest
+
+  # 2. Worker de prospecção (Tavily)
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - agencia-worker-prospecting
+      - --image=${_IMAGE}:${SHORT_SHA}
+      - --region=${_REGION}
+      - --no-allow-unauthenticated
+      - --set-env-vars=WORKER_ROLE=prospecting,GEMINI_MODEL=gemini-helium,TZ=America/Sao_Paulo
+      - --set-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest,TAVILY_API_KEY=TAVILY_API_KEY:latest,SUPABASE_URL=SUPABASE_URL:latest,SUPABASE_SERVICE_ROLE_KEY=SUPABASE_SERVICE_ROLE_KEY:latest,WORKER_AUTH_SECRET=WORKER_AUTH_SECRET:latest
+
+  # 3. Worker de geração de demonstrações
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - agencia-worker-demos
+      - --image=${_IMAGE}:${SHORT_SHA}
+      - --region=${_REGION}
+      - --no-allow-unauthenticated
+      - --set-env-vars=WORKER_ROLE=demos,GEMINI_MODEL=gemini-helium,TZ=America/Sao_Paulo
+      - --set-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest,SUPABASE_URL=SUPABASE_URL:latest,SUPABASE_SERVICE_ROLE_KEY=SUPABASE_SERVICE_ROLE_KEY:latest,WORKER_AUTH_SECRET=WORKER_AUTH_SECRET:latest
+
+  # 4. Worker de atendimento comercial WhatsApp
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - agencia-worker-whatsapp
+      - --image=${_IMAGE}:${SHORT_SHA}
+      - --region=${_REGION}
+      - --no-allow-unauthenticated
+      - --set-env-vars=WORKER_ROLE=sales_whatsapp,GEMINI_MODEL=gemini-helium,TZ=America/Sao_Paulo
+      - --set-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest,WHATSAPP_ACCESS_TOKEN=WHATSAPP_ACCESS_TOKEN:latest,WHATSAPP_PHONE_NUMBER_ID=WHATSAPP_PHONE_NUMBER_ID:latest,SUPABASE_URL=SUPABASE_URL:latest,SUPABASE_SERVICE_ROLE_KEY=SUPABASE_SERVICE_ROLE_KEY:latest,WORKER_AUTH_SECRET=WORKER_AUTH_SECRET:latest
+
+  # 5. Worker de acompanhamento de negociações (Follow-ups)
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - agencia-worker-followups
+      - --image=${_IMAGE}:${SHORT_SHA}
+      - --region=${_REGION}
+      - --no-allow-unauthenticated
+      - --set-env-vars=WORKER_ROLE=follow_ups,GEMINI_MODEL=gemini-helium,TZ=America/Sao_Paulo
+      - --set-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest,WHATSAPP_ACCESS_TOKEN=WHATSAPP_ACCESS_TOKEN:latest,WHATSAPP_PHONE_NUMBER_ID=WHATSAPP_PHONE_NUMBER_ID:latest,SUPABASE_URL=SUPABASE_URL:latest,SUPABASE_SERVICE_ROLE_KEY=SUPABASE_SERVICE_ROLE_KEY:latest,WORKER_AUTH_SECRET=WORKER_AUTH_SECRET:latest
+
+  # 6. Worker de relatórios e monitoramento
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - agencia-worker-reports
+      - --image=${_IMAGE}:${SHORT_SHA}
+      - --region=${_REGION}
+      - --no-allow-unauthenticated
+      - --set-env-vars=WORKER_ROLE=reports,GEMINI_MODEL=gemini-helium,TZ=America/Sao_Paulo
+      - --set-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest,SUPABASE_URL=SUPABASE_URL:latest,SUPABASE_SERVICE_ROLE_KEY=SUPABASE_SERVICE_ROLE_KEY:latest,WORKER_AUTH_SECRET=WORKER_AUTH_SECRET:latest

@@ -1,0 +1,985 @@
+import { GoogleGenAI } from '@google/genai';
+import crypto from 'node:crypto';
+import type {
+  AiAgentExecution,
+  Conversation,
+  Lead,
+  ToolCallRecord,
+} from '../src/types/domain.ts';
+import {
+  DEFAULT_COMPANY_ID,
+  computeOpportunityScore,
+  createSlug,
+  loadDb,
+  logActivity,
+  persistDb,
+} from './store.ts';
+import { enqueueTavilyJob, normalizeBrazilianPhone } from './tavilyService.ts';
+
+const DEPRECATED_MODELS = new Set([
+  'gemini-1.5-flash',
+  'gemini-1.5-pro',
+  'gemini-pro',
+  'gemini-2.0-flash',
+  'gemini-2.0-pro',
+  'gemini-2.0-flash-thinking',
+]);
+
+export const DEFAULT_GEMINI_MODEL = 'gemini-helium';
+
+export const ALLOWED_SALES_STAGES = [
+  'Novo contato',
+  'Primeiro atendimento',
+  'Aguardando resposta',
+  'Interessado',
+  'Demonstrativo enviado',
+  'Em negociação',
+  'Proposta enviada',
+  'Aguardando pagamento',
+  'Venda concluída',
+  'Perdido',
+  'Atendimento humano',
+] as const;
+
+export function resolveGeminiModel(requested?: string): string {
+  const candidate = (requested || process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim();
+  if (!candidate || DEPRECATED_MODELS.has(candidate)) {
+    return DEFAULT_GEMINI_MODEL;
+  }
+  if (!/^[a-z0-9][a-z0-9._-]{2,64}$/i.test(candidate)) {
+    return DEFAULT_GEMINI_MODEL;
+  }
+  return candidate;
+}
+
+export function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+export function isGeminiConfigured(): boolean {
+  const apiKey = process.env.GEMINI_API_KEY;
+  return Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+}
+
+function estimateTokens(chars: number): number {
+  return Math.max(0, Math.ceil(chars / 4));
+}
+
+function estimateCostBrl(promptChars: number, outputChars: number): number {
+  const inTokens = estimateTokens(promptChars);
+  const outTokens = estimateTokens(outputChars);
+  return Number((((inTokens * 0.15 + outTokens * 0.6) / 1_000_000) * 5.6).toFixed(5));
+}
+
+function addAgentLog(
+  companyId: string,
+  level: 'info' | 'aviso' | 'erro',
+  source: string,
+  message: string,
+): void {
+  const db = loadDb();
+  if (!db.ai_agent_logs) db.ai_agent_logs = [];
+  db.ai_agent_logs.unshift({
+    id: `aglog-${crypto.randomUUID().slice(0, 8)}`,
+    company_id: companyId,
+    level,
+    source,
+    message,
+    created_at: new Date().toISOString(),
+  });
+  if (db.ai_agent_logs.length > 250) {
+    db.ai_agent_logs = db.ai_agent_logs.slice(0, 250);
+  }
+}
+
+export const GEMINI_AGENT_TOOLS = [
+  {
+    type: 'function' as const,
+    name: 'search_businesses',
+    description: 'Inicia uma busca assíncrona de empresas públicas via Tavily Search API para cidade e nicho.',
+    parameters: {
+      type: 'object',
+      properties: {
+        state: { type: 'string', description: 'UF com 2 letras (ex.: MA, PI, SP).' },
+        city: { type: 'string', description: 'Nome da cidade.' },
+        niche: { type: 'string', description: 'Segmento/nicho (ex.: Pizzarias, Barbearias).' },
+        subcategory: { type: 'string', description: 'Subcategoria opcional.' },
+        max_results: { type: 'integer', description: 'Quantidade máxima (1 a 20).' },
+      },
+      required: ['state', 'city', 'niche'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'analyze_lead',
+    description: 'Calcula e explica a pontuação de oportunidade comercial de um lead do CRM.',
+    parameters: {
+      type: 'object',
+      properties: {
+        lead_id: { type: 'string', description: 'ID do lead no CRM.' },
+      },
+      required: ['lead_id'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'validate_business_phone',
+    description: 'Normaliza e valida um telefone comercial brasileiro com DDI 55.',
+    parameters: {
+      type: 'object',
+      properties: {
+        phone: { type: 'string', description: 'Número de telefone informado.' },
+      },
+      required: ['phone'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'get_lead_details',
+    description: 'Consulta os dados confirmados de um lead no CRM (isolado por empresa).',
+    parameters: {
+      type: 'object',
+      properties: {
+        lead_id: { type: 'string', description: 'ID do lead.' },
+      },
+      required: ['lead_id'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'update_lead',
+    description: 'Atualiza observações ou informações comerciais confirmadas de um lead no CRM.',
+    parameters: {
+      type: 'object',
+      properties: {
+        lead_id: { type: 'string', description: 'ID do lead.' },
+        notes_to_append: { type: 'string', description: 'Anotação comercial a registrar.' },
+        contact_name: { type: 'string', description: 'Nome do responsável confirmado.' },
+      },
+      required: ['lead_id'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'create_demonstration',
+    description: 'Cria uma página demonstrativa real não indexada para um lead usando o template compatível.',
+    parameters: {
+      type: 'object',
+      properties: {
+        lead_id: { type: 'string', description: 'ID do lead.' },
+      },
+      required: ['lead_id'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'get_demonstration_url',
+    description: 'Retorna o link real de uma demonstração publicada para o lead, se existir.',
+    parameters: {
+      type: 'object',
+      properties: {
+        lead_id: { type: 'string', description: 'ID do lead.' },
+      },
+      required: ['lead_id'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'get_product_pricing',
+    description: 'Consulta os preços e condições comerciais reais cadastrados no sistema (nunca invente valores).',
+    parameters: {
+      type: 'object',
+      properties: {
+        segment: { type: 'string', description: 'Opcional: food ou servicos.' },
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'create_proposal',
+    description: 'Cria uma proposta comercial oficial no CRM usando exclusivamente os preços cadastrados.',
+    parameters: {
+      type: 'object',
+      properties: {
+        lead_id: { type: 'string', description: 'ID do lead.' },
+        include_hosting: { type: 'boolean', description: 'Incluir hospedagem mensal.' },
+        include_domain: { type: 'boolean', description: 'Incluir registro de domínio anual.' },
+        include_maintenance: { type: 'boolean', description: 'Incluir manutenção mensal opcional.' },
+      },
+      required: ['lead_id'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'get_whatsapp_conversation',
+    description: 'Lê as mensagens recentes de uma conversa vinculada à empresa atual.',
+    parameters: {
+      type: 'object',
+      properties: {
+        conversation_id: { type: 'string', description: 'ID da conversa.' },
+      },
+      required: ['conversation_id'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'send_whatsapp_message',
+    description: 'Registra e envia mensagem pelo WhatsApp Cloud API somente quando houver autorização/janela válida.',
+    parameters: {
+      type: 'object',
+      properties: {
+        conversation_id: { type: 'string', description: 'ID da conversa.' },
+        text: { type: 'string', description: 'Texto comercial educado e objetivo.' },
+      },
+      required: ['conversation_id', 'text'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'schedule_follow_up',
+    description: 'Agenda um acompanhamento comercial respeitando consentimento e horário comercial.',
+    parameters: {
+      type: 'object',
+      properties: {
+        lead_id: { type: 'string', description: 'ID do lead.' },
+        conversation_id: { type: 'string', description: 'ID da conversa opcional.' },
+        follow_up_type: {
+          type: 'string',
+          description: 'lembrete_retorno | continuacao_negociacao | reenvio_proposta | confirmacao_interesse | encerramento',
+        },
+        hours_from_now: { type: 'integer', description: 'Daqui a quantas horas (1 a 168).' },
+        message_hint: { type: 'string', description: 'Resumo do objetivo do retorno.' },
+      },
+      required: ['lead_id', 'follow_up_type', 'hours_from_now'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'register_customer_response',
+    description: 'Registra objeção, interesse ou resposta relevante do cliente no histórico do lead.',
+    parameters: {
+      type: 'object',
+      properties: {
+        lead_id: { type: 'string', description: 'ID do lead.' },
+        summary: { type: 'string', description: 'Resumo objetivo do que o cliente informou.' },
+      },
+      required: ['lead_id', 'summary'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'update_sales_stage',
+    description: 'Atualiza o estágio da negociação da conversa conforme o andamento real.',
+    parameters: {
+      type: 'object',
+      properties: {
+        conversation_id: { type: 'string', description: 'ID da conversa.' },
+        sales_stage: {
+          type: 'string',
+          description: ALLOWED_SALES_STAGES.join(' | '),
+        },
+      },
+      required: ['conversation_id', 'sales_stage'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'request_human_handoff',
+    description: 'Solicita atendimento humano e pausa o agente automático na conversa.',
+    parameters: {
+      type: 'object',
+      properties: {
+        conversation_id: { type: 'string', description: 'ID da conversa.' },
+        reason: { type: 'string', description: 'Motivo objetivo da transferência.' },
+        priority: { type: 'string', description: 'baixa | media | alta | urgente' },
+      },
+      required: ['conversation_id', 'reason'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'generate_daily_report',
+    description: 'Gera um resumo real dos indicadores de leads, demos, conversas, propostas e vendas.',
+    parameters: {
+      type: 'object',
+      properties: {
+        scope: { type: 'string', description: 'Escopo opcional: hoje | semana | geral.' },
+      },
+    },
+  },
+];
+
+export interface ToolContext {
+  companyId: string;
+  actor: string;
+  sendWhatsApp?: (conversationId: string, text: string, senderType: 'ai_agent') => Promise<{ ok: boolean; error?: string; delivery_status?: string }>;
+}
+
+function getScopedLead(leadId: string, companyId: string): Lead | null {
+  const db = loadDb();
+  return (
+    db.leads.find(
+      (l) => l.id === leadId && !l.deleted_at && (l.company_id || DEFAULT_COMPANY_ID) === companyId,
+    ) || null
+  );
+}
+
+function getScopedConversation(convId: string, companyId: string): Conversation | null {
+  const db = loadDb();
+  return (
+    db.conversations.find(
+      (c) => c.id === convId && (c.company_id || DEFAULT_COMPANY_ID) === companyId,
+    ) || null
+  );
+}
+
+export async function executeAgentTool(
+  name: string,
+  rawArgs: unknown,
+  ctx: ToolContext,
+): Promise<{ ok: boolean; result: Record<string, unknown>; summary: string }> {
+  const args = (rawArgs && typeof rawArgs === 'object' ? rawArgs : {}) as Record<string, unknown>;
+  const db = loadDb();
+  const now = new Date().toISOString();
+
+  try {
+    switch (name) {
+      case 'search_businesses': {
+        const state = String(args.state || '').trim().toUpperCase().slice(0, 2);
+        const city = String(args.city || '').trim().slice(0, 80);
+        const niche = String(args.niche || '').trim().slice(0, 80);
+        if (!state || !city || !niche) {
+          return { ok: false, result: { error: 'Informe state, city e niche.' }, summary: 'Parâmetros ausentes em search_businesses' };
+        }
+        const job = enqueueTavilyJob(
+          {
+            state,
+            city,
+            niche,
+            subcategory: String(args.subcategory || '').slice(0, 80),
+            keywords: '',
+            segment: /pizz|restaur|hamburg|lanche|padaria|acai|açaí|cafet/i.test(niche) ? 'food' : 'servicos',
+            max_results: Math.min(20, Math.max(1, Number(args.max_results) || 8)),
+            search_depth: 'basic',
+            require_phone: false,
+            require_website: false,
+            require_instagram: false,
+          },
+          ctx.actor,
+        );
+        return {
+          ok: job.status !== 'erro',
+          result: { job_id: job.id, status: job.status, error: job.error_message },
+          summary: `Job Tavily ${job.id} (${job.status})`,
+        };
+      }
+
+      case 'analyze_lead': {
+        const lead = getScopedLead(String(args.lead_id || ''), ctx.companyId);
+        if (!lead) return { ok: false, result: { error: 'Lead não encontrado.' }, summary: 'Lead inexistente' };
+        const scored = computeOpportunityScore(lead);
+        lead.opportunity_score = scored.score;
+        lead.score_explanation = scored.explanation;
+        lead.updated_at = now;
+        persistDb();
+        return {
+          ok: true,
+          result: { lead_id: lead.id, company_name: lead.company_name, score: scored.score, factors: scored.explanation },
+          summary: `Score ${scored.score} para ${lead.company_name}`,
+        };
+      }
+
+      case 'validate_business_phone': {
+        const normalized = normalizeBrazilianPhone(String(args.phone || ''));
+        return {
+          ok: Boolean(normalized),
+          result: { valid: Boolean(normalized), phone_e164: normalized || null },
+          summary: normalized ? `Telefone válido: +${normalized}` : 'Telefone inválido',
+        };
+      }
+
+      case 'get_lead_details': {
+        const lead = getScopedLead(String(args.lead_id || ''), ctx.companyId);
+        if (!lead) return { ok: false, result: { error: 'Lead não encontrado.' }, summary: 'Lead inexistente' };
+        return {
+          ok: true,
+          result: {
+            id: lead.id,
+            company_name: lead.company_name,
+            contact_name: lead.contact_name,
+            niche: lead.niche,
+            city: lead.city,
+            state: lead.state,
+            status: lead.status,
+            website_status: lead.website_status,
+            current_website: lead.current_website,
+            consent_status: lead.consent_status,
+            data_quality: lead.data_quality || 'nao_classificado',
+            opportunity_score: lead.opportunity_score,
+          },
+          summary: `Consulta de ${lead.company_name}`,
+        };
+      }
+
+      case 'update_lead': {
+        const lead = getScopedLead(String(args.lead_id || ''), ctx.companyId);
+        if (!lead) return { ok: false, result: { error: 'Lead não encontrado.' }, summary: 'Lead inexistente' };
+        if (typeof args.contact_name === 'string' && args.contact_name.trim()) {
+          lead.contact_name = args.contact_name.trim().slice(0, 120);
+        }
+        if (typeof args.notes_to_append === 'string' && args.notes_to_append.trim()) {
+          const note = args.notes_to_append.trim().slice(0, 400);
+          lead.notes = lead.notes ? `${lead.notes}\n[Gemini] ${note}` : `[Gemini] ${note}`;
+          lead.history.unshift({ at: now, event: `Anotação registrada pelo agente: ${note}`, actor: ctx.actor });
+        }
+        lead.updated_at = now;
+        persistDb();
+        return {
+          ok: true,
+          result: { lead_id: lead.id, updated: true },
+          summary: `Lead ${lead.company_name} atualizado`,
+        };
+      }
+
+      case 'create_demonstration': {
+        const lead = getScopedLead(String(args.lead_id || ''), ctx.companyId);
+        if (!lead) return { ok: false, result: { error: 'Lead não encontrado.' }, summary: 'Lead inexistente' };
+        const existing = db.demonstrations.find((d) => d.lead_id === lead.id && d.status !== 'expirada');
+        if (existing) {
+          return {
+            ok: true,
+            result: { demo_id: existing.id, public_url: existing.public_url, reused: true },
+            summary: `Demo existente reutilizada: ${existing.slug}`,
+          };
+        }
+        const tpl =
+          db.templates.find((t) => t.niche.toLowerCase() === lead.niche.toLowerCase()) ||
+          db.templates.find((t) => t.segment === lead.segment) ||
+          db.templates[0];
+        if (!tpl) {
+          return { ok: false, result: { error: 'Nenhum template disponível.' }, summary: 'Sem template' };
+        }
+        const slug = `${createSlug(lead.company_name)}-${crypto.randomUUID().slice(0, 4)}`;
+        const baseUrl = process.env.APP_URL || '';
+        const publicUrl = baseUrl ? `${baseUrl.replace(/\/$/, '')}/demo/${slug}` : `/demo/${slug}`;
+        const demo = {
+          id: `demo-${crypto.randomUUID().slice(0, 8)}`,
+          lead_id: lead.id,
+          lead_name: lead.company_name,
+          template_id: tpl.id,
+          template_name: tpl.name,
+          niche: lead.niche,
+          segment: lead.segment,
+          slug,
+          public_url: publicUrl,
+          title: `Demonstração — ${lead.company_name}`,
+          status: 'publicada' as const,
+          noindex: true,
+          unofficial_notice: true,
+          accent_color: tpl.accent_color,
+          cover_image_url: tpl.cover_image_url,
+          content: {
+            headline: `${lead.company_name} — ${tpl.headline}`,
+            subheadline: tpl.subheadline,
+            about: `Prévia ilustrativa preparada para ${lead.company_name} em ${lead.city}/${lead.state}.`,
+            hours: 'Horário comercial a confirmar com o estabelecimento',
+            address: lead.address || `${lead.city}/${lead.state}`,
+            whatsapp: lead.whatsapp || '',
+            cta_label: lead.segment === 'food' ? 'Ver cardápio e pedir' : 'Solicitar atendimento',
+            items: tpl.offerings,
+          },
+          client_feedback: '',
+          expires_at: new Date(Date.now() + 14 * 86_400_000).toISOString(),
+          approved_at: null,
+          created_at: now,
+          updated_at: now,
+        };
+        db.demonstrations.unshift(demo);
+        lead.status = 'demo_criada';
+        lead.updated_at = now;
+        persistDb();
+        logActivity('demos', demo.id, 'criacao_ia', `Demonstração criada pelo agente Gemini para ${lead.company_name}`, ctx.actor);
+        return {
+          ok: true,
+          result: { demo_id: demo.id, slug: demo.slug, public_url: demo.public_url },
+          summary: `Demo criada: ${demo.slug}`,
+        };
+      }
+
+      case 'get_demonstration_url': {
+        const lead = getScopedLead(String(args.lead_id || ''), ctx.companyId);
+        if (!lead) return { ok: false, result: { error: 'Lead não encontrado.' }, summary: 'Lead inexistente' };
+        const demo = db.demonstrations.find(
+          (d) => d.lead_id === lead.id && (d.status === 'publicada' || d.status === 'aprovada'),
+        );
+        if (!demo) {
+          return {
+            ok: true,
+            result: { available: false, message: 'Nenhuma demonstração publicada para este lead ainda.' },
+            summary: 'Sem demo publicada',
+          };
+        }
+        return {
+          ok: true,
+          result: { available: true, public_url: demo.public_url, title: demo.title, status: demo.status },
+          summary: `Link real: ${demo.public_url}`,
+        };
+      }
+
+      case 'get_product_pricing': {
+        const agent = db.ai_agent;
+        return {
+          ok: true,
+          result: {
+            currency: 'BRL',
+            implantacao_unica: agent.initial_price,
+            hospedagem_mensal: agent.hosting_price,
+            dominio_anual: agent.domain_price,
+            manutencao_opcional_mensal: agent.maintenance_price,
+            max_discount_pct: agent.max_discount_pct,
+            observacao: 'Valores lidos diretamente do cadastro comercial do sistema.',
+          },
+          summary: `Preços lidos (implantação R$ ${agent.initial_price.toFixed(2)})`,
+        };
+      }
+
+      case 'create_proposal': {
+        const lead = getScopedLead(String(args.lead_id || ''), ctx.companyId);
+        if (!lead) return { ok: false, result: { error: 'Lead não encontrado.' }, summary: 'Lead inexistente' };
+        const agent = db.ai_agent;
+        const setup_fee = agent.initial_price;
+        const hosting_fee = args.include_hosting ? agent.hosting_price : 0;
+        const domain_fee = args.include_domain ? agent.domain_price : 0;
+        const maintenance_fee = args.include_maintenance ? agent.maintenance_price : 0;
+        const total_initial = Number((setup_fee + hosting_fee + domain_fee + maintenance_fee).toFixed(2));
+        const demo = db.demonstrations.find((d) => d.lead_id === lead.id);
+        const proposal = {
+          id: `prop-${crypto.randomUUID().slice(0, 8)}`,
+          lead_id: lead.id,
+          lead_name: lead.company_name,
+          demonstration_id: demo?.id || null,
+          title: `Proposta Comercial — ${lead.company_name}`,
+          setup_fee,
+          hosting_fee,
+          domain_fee,
+          maintenance_fee,
+          total_initial,
+          status: 'rascunho' as const,
+          valid_until: new Date(Date.now() + 10 * 86_400_000).toISOString(),
+          created_at: now,
+        };
+        db.proposals.unshift(proposal);
+        persistDb();
+        logActivity('proposals', proposal.id, 'criacao_ia', `Proposta (rascunho) criada pelo Gemini para ${lead.company_name} (R$ ${total_initial.toFixed(2)})`, ctx.actor);
+        return {
+          ok: true,
+          result: { proposal_id: proposal.id, total_initial, setup_fee, hosting_fee, domain_fee, maintenance_fee, status: proposal.status },
+          summary: `Proposta R$ ${total_initial.toFixed(2)} criada`,
+        };
+      }
+
+      case 'get_whatsapp_conversation': {
+        const conv = getScopedConversation(String(args.conversation_id || ''), ctx.companyId);
+        if (!conv) return { ok: false, result: { error: 'Conversa não encontrada.' }, summary: 'Conversa inexistente' };
+        const msgs = db.messages
+          .filter((m) => m.conversation_id === conv.id)
+          .sort((a, b) => a.created_at.localeCompare(b.created_at))
+          .slice(-15)
+          .map((m) => ({ direction: m.direction, sender: m.sender_type, body: m.body, at: m.created_at }));
+        return {
+          ok: true,
+          result: { conversation_id: conv.id, status: conv.status, sales_stage: conv.sales_stage, consent_status: conv.consent_status, messages: msgs },
+          summary: `${msgs.length} mensagens lidas`,
+        };
+      }
+
+      case 'send_whatsapp_message': {
+        const conv = getScopedConversation(String(args.conversation_id || ''), ctx.companyId);
+        const text = String(args.text || '').trim().slice(0, 1500);
+        if (!conv || !text) {
+          return { ok: false, result: { error: 'Conversa ou texto inválido.' }, summary: 'Parâmetros inválidos' };
+        }
+        if (conv.status === 'opt_out' || conv.consent_status === 'revogado') {
+          return { ok: false, result: { error: 'Contato em opt-out/consentimento revogado.' }, summary: 'Bloqueado (opt-out)' };
+        }
+        if (!ctx.sendWhatsApp) {
+          return { ok: false, result: { error: 'Envio direto indisponível neste contexto.' }, summary: 'Envio indisponível' };
+        }
+        const sendRes = await ctx.sendWhatsApp(conv.id, text, 'ai_agent');
+        return {
+          ok: sendRes.ok,
+          result: { sent: sendRes.ok, delivery_status: sendRes.delivery_status, error: sendRes.error || null },
+          summary: sendRes.ok ? 'Mensagem enviada via Cloud API' : `Falha/bloqueio: ${sendRes.error}`,
+        };
+      }
+
+      case 'schedule_follow_up': {
+        const lead = getScopedLead(String(args.lead_id || ''), ctx.companyId);
+        if (!lead) return { ok: false, result: { error: 'Lead não encontrado.' }, summary: 'Lead inexistente' };
+        const hours = Math.min(168, Math.max(1, Number(args.hours_from_now) || 24));
+        const validTypes = [
+          'lembrete_retorno',
+          'continuacao_negociacao',
+          'reenvio_proposta',
+          'confirmacao_interesse',
+          'encerramento',
+        ] as const;
+        const rawType = String(args.follow_up_type || 'lembrete_retorno');
+        const followUpType = (validTypes as readonly string[]).includes(rawType)
+          ? (rawType as (typeof validTypes)[number])
+          : 'lembrete_retorno';
+
+        const blocked = lead.consent_status !== 'autorizado';
+        if (!db.sales_follow_ups) db.sales_follow_ups = [];
+        const fu = {
+          id: `fu-${crypto.randomUUID().slice(0, 8)}`,
+          company_id: ctx.companyId,
+          lead_id: lead.id,
+          lead_name: lead.company_name,
+          conversation_id: typeof args.conversation_id === 'string' ? args.conversation_id : null,
+          follow_up_type: followUpType,
+          scheduled_for: new Date(Date.now() + hours * 3_600_000).toISOString(),
+          message_hint: String(args.message_hint || '').slice(0, 300),
+          status: blocked ? ('bloqueado_conformidade' as const) : ('agendado' as const),
+          block_reason: blocked ? 'Lead sem consentimento autorizado para envio proativo.' : null,
+          created_by: ctx.actor,
+          created_at: now,
+          executed_at: null,
+        };
+        db.sales_follow_ups.unshift(fu);
+        persistDb();
+        return {
+          ok: true,
+          result: { follow_up_id: fu.id, status: fu.status, scheduled_for: fu.scheduled_for, block_reason: fu.block_reason },
+          summary: `Follow-up ${fu.status} para ${lead.company_name}`,
+        };
+      }
+
+      case 'register_customer_response': {
+        const lead = getScopedLead(String(args.lead_id || ''), ctx.companyId);
+        if (!lead) return { ok: false, result: { error: 'Lead não encontrado.' }, summary: 'Lead inexistente' };
+        const summary = String(args.summary || '').trim().slice(0, 400);
+        lead.history.unshift({ at: now, event: `Resposta do cliente: ${summary}`, actor: ctx.actor });
+        lead.updated_at = now;
+        persistDb();
+        return { ok: true, result: { recorded: true }, summary: `Resposta registrada em ${lead.company_name}` };
+      }
+
+      case 'update_sales_stage': {
+        const conv = getScopedConversation(String(args.conversation_id || ''), ctx.companyId);
+        if (!conv) return { ok: false, result: { error: 'Conversa não encontrada.' }, summary: 'Conversa inexistente' };
+        const stage = String(args.sales_stage || '').trim();
+        const allowed = (ALLOWED_SALES_STAGES as readonly string[]).includes(stage);
+        if (!allowed) {
+          return { ok: false, result: { error: `Estágio inválido. Use: ${ALLOWED_SALES_STAGES.join(', ')}` }, summary: 'Estágio inválido' };
+        }
+        conv.sales_stage = stage;
+        conv.updated_at = now;
+        if (stage === 'Atendimento humano') {
+          conv.status = 'humano';
+          conv.agent_enabled = false;
+        }
+        persistDb();
+        return { ok: true, result: { conversation_id: conv.id, sales_stage: conv.sales_stage }, summary: `Estágio -> ${stage}` };
+      }
+
+      case 'request_human_handoff': {
+        const conv = getScopedConversation(String(args.conversation_id || ''), ctx.companyId);
+        if (!conv) return { ok: false, result: { error: 'Conversa não encontrada.' }, summary: 'Conversa inexistente' };
+        if (!db.human_handoffs) db.human_handoffs = [];
+        const handoff = {
+          id: `hoff-${crypto.randomUUID().slice(0, 8)}`,
+          company_id: ctx.companyId,
+          conversation_id: conv.id,
+          lead_id: conv.lead_id,
+          lead_name: conv.lead_name,
+          reason: String(args.reason || 'Solicitação do agente Gemini').slice(0, 300),
+          priority: (['baixa', 'media', 'alta', 'urgente'].includes(String(args.priority))
+            ? String(args.priority)
+            : 'media') as 'baixa' | 'media' | 'alta' | 'urgente',
+          status: 'aberto' as const,
+          assigned_to: null,
+          created_at: now,
+          resolved_at: null,
+        };
+        db.human_handoffs.unshift(handoff);
+        conv.status = 'humano';
+        conv.agent_enabled = false;
+        conv.sales_stage = 'Atendimento humano';
+        conv.updated_at = now;
+        persistDb();
+        logActivity('handoff', handoff.id, 'solicitado', `Atendimento humano solicitado para ${conv.lead_name}: ${handoff.reason}`, ctx.actor);
+        return { ok: true, result: { handoff_id: handoff.id, status: handoff.status }, summary: `Handoff aberto (${handoff.priority})` };
+      }
+
+      case 'generate_daily_report': {
+        const activeLeads = db.leads.filter((l) => !l.deleted_at && (l.company_id || DEFAULT_COMPANY_ID) === ctx.companyId);
+        const paidOrders = db.orders.filter((o) => o.status === 'pago');
+        const revenue = paidOrders.reduce((s, o) => s + o.amount, 0);
+        const report = {
+          generated_at: now,
+          total_leads: activeLeads.length,
+          qualified_leads: activeLeads.filter((l) => l.status === 'qualificado').length,
+          demos_created: db.demonstrations.length,
+          conversations_total: db.conversations.length,
+          proposals_total: db.proposals.length,
+          paid_orders: paidOrders.length,
+          revenue_brl: Number(revenue.toFixed(2)),
+        };
+        return { ok: true, result: report, summary: `Relatório gerado (${activeLeads.length} leads, R$ ${revenue.toFixed(2)})` };
+      }
+
+      default:
+        return { ok: false, result: { error: `Ferramenta não autorizada: ${name}` }, summary: `Bloqueada: ${name}` };
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, result: { error: msg }, summary: `Erro em ${name}: ${msg.slice(0, 80)}` };
+  }
+}
+
+export interface GeminiRunRequest {
+  companyId: string;
+  workerName: string;
+  taskType: string;
+  prompt: string;
+  systemInstruction?: string;
+  leadId?: string | null;
+  conversationId?: string | null;
+  model?: string;
+  thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
+  enableTools?: boolean;
+  maxToolTurns?: number;
+  actor?: string;
+  sendWhatsApp?: ToolContext['sendWhatsApp'];
+}
+
+export interface GeminiRunResult {
+  text: string;
+  model: string;
+  toolsCalled: ToolCallRecord[];
+  promptChars: number;
+  outputChars: number;
+  estimatedCostBrl: number;
+  execution: AiAgentExecution;
+}
+
+export const GeminiService = {
+  resolveModel: resolveGeminiModel,
+  isConfigured: isGeminiConfigured,
+
+  buildCommercialSystemInstruction(companyId: string): string {
+    const db = loadDb();
+    const agent = db.ai_agent;
+    return [
+      `Você é "${agent.name}", consultor comercial virtual oficial da ${db.system_settings.agency_name || 'Agência Digital IA'}.`,
+      'Idioma obrigatório: português brasileiro. Moeda: real brasileiro (R$). Fuso horário: America/Sao_Paulo.',
+      `Personalidade: ${agent.personality}`,
+      `Catálogo e preços OFICIAIS (sempre confirme usando get_product_pricing antes de fechar valores):`,
+      `- Implantação inicial do site/catálogo/cardápio: R$ ${agent.initial_price.toFixed(2)} (pagamento único)`,
+      `- Hospedagem gerenciada: R$ ${agent.hosting_price.toFixed(2)}/mês`,
+      `- Registro de domínio: R$ ${agent.domain_price.toFixed(2)}/ano`,
+      `- Manutenção opcional: R$ ${agent.maintenance_price.toFixed(2)}/mês`,
+      `- Desconto máximo autorizado: ${agent.max_discount_pct}%`,
+      `Regras inegociáveis: ${agent.rules.join(' | ')}`,
+      '- Nunca invente links de demonstração: consulte sempre get_demonstration_url ou create_demonstration.',
+      '- Nunca confirme pagamento sem validação do sistema financeiro.',
+      '- Nunca prometa descontos ou recursos não autorizados.',
+      '- Respeite opt-out imediato (SAIR, PARAR, CANCELAR) e nunca insista após recusa.',
+      '- Quando houver dúvida técnica complexa, pedido de desconto fora da regra ou solicitação de atendente humano, use request_human_handoff.',
+      `Escopo ativo: empresa=${companyId}.`,
+    ].join('\n');
+  },
+
+  async run(req: GeminiRunRequest): Promise<GeminiRunResult> {
+    const started = Date.now();
+    const db = loadDb();
+    const activeCfg = db.ai_providers.find((p) => p.provider === 'gemini');
+    const model = resolveGeminiModel(req.model || activeCfg?.model);
+    const systemInstruction =
+      req.systemInstruction || GeminiService.buildCommercialSystemInstruction(req.companyId);
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      const errMsg = 'A chave GEMINI_API_KEY não está configurada no servidor. Verifique Settings > Secrets.';
+      addAgentLog(req.companyId, 'erro', req.workerName, errMsg);
+      persistDb();
+      throw new Error(errMsg);
+    }
+
+    const toolCtx: ToolContext = {
+      companyId: req.companyId,
+      actor: req.actor || `Gemini (${req.workerName})`,
+      sendWhatsApp: req.sendWhatsApp,
+    };
+    const toolsCalled: ToolCallRecord[] = [];
+    const maxTurns = req.enableTools ? Math.min(4, Math.max(1, req.maxToolTurns || 3)) : 1;
+    let totalPromptChars = systemInstruction.length + req.prompt.length;
+    let totalOutputChars = 0;
+
+    try {
+      let currentInput: unknown = req.prompt;
+      const historySteps: unknown[] = [
+        { type: 'user_input', content: [{ type: 'text', text: req.prompt }] },
+      ];
+      let finalText = '';
+
+      for (let turn = 0; turn < maxTurns; turn++) {
+        const interaction = await ai.interactions.create({
+          model,
+          input: (turn === 0 ? currentInput : historySteps) as Parameters<typeof ai.interactions.create>[0]['input'],
+          system_instruction: systemInstruction,
+          ...(req.enableTools ? { tools: GEMINI_AGENT_TOOLS } : {}),
+          ...(req.thinkingLevel && model === 'gemini-helium'
+            ? { generation_config: { thinking_level: req.thinkingLevel } }
+            : {}),
+          store: false,
+        });
+
+        const steps = (interaction.steps || []) as Array<Record<string, unknown>>;
+        const functionCalls = steps.filter((s) => s.type === 'function_call');
+
+        if (functionCalls.length > 0 && req.enableTools && turn < maxTurns - 1) {
+          historySteps.push(...steps);
+          const resultSteps: Array<Record<string, unknown>> = [];
+          for (const call of functionCalls) {
+            const fnName = String(call.name || '');
+            const fnId = String(call.id || '');
+            const fnArgs = call.arguments || {};
+            const execRes = await executeAgentTool(fnName, fnArgs, toolCtx);
+            toolsCalled.push({
+              name: fnName,
+              args: (fnArgs && typeof fnArgs === 'object' ? fnArgs : {}) as Record<string, unknown>,
+              ok: execRes.ok,
+              summary: execRes.summary,
+            });
+            const serialized = JSON.stringify(execRes.result);
+            totalPromptChars += serialized.length;
+            resultSteps.push({
+              type: 'function_result',
+              call_id: fnId,
+              name: fnName,
+              result: serialized,
+            });
+          }
+          historySteps.push(...resultSteps);
+          continue;
+        }
+
+        finalText = interaction.output_text?.trim() || '';
+        totalOutputChars += finalText.length;
+        break;
+      }
+
+      if (!finalText && toolsCalled.length > 0) {
+        finalText = `Ferramentas executadas com sucesso: ${toolsCalled.map((t) => `${t.name} (${t.summary})`).join('; ')}.`;
+      }
+      if (!finalText) {
+        throw new Error('O Gemini não retornou conteúdo para esta solicitação.');
+      }
+
+      const estimatedCostBrl = estimateCostBrl(totalPromptChars, totalOutputChars);
+      const execution: AiAgentExecution = {
+        id: `exec-${crypto.randomUUID().slice(0, 8)}`,
+        company_id: req.companyId,
+        worker_name: req.workerName,
+        task_type: req.taskType,
+        model,
+        lead_id: req.leadId || null,
+        conversation_id: req.conversationId || null,
+        tools_called: toolsCalled,
+        prompt_tokens_est: estimateTokens(totalPromptChars),
+        output_tokens_est: estimateTokens(totalOutputChars),
+        estimated_cost_brl: estimatedCostBrl,
+        status: 'sucesso',
+        duration_ms: Date.now() - started,
+        created_at: new Date().toISOString(),
+      };
+
+      if (!db.ai_agent_executions) db.ai_agent_executions = [];
+      db.ai_agent_executions.unshift(execution);
+      if (db.ai_agent_executions.length > 200) db.ai_agent_executions = db.ai_agent_executions.slice(0, 200);
+
+      db.ai_usage_logs.unshift({
+        id: `ailog-${crypto.randomUUID().slice(0, 8)}`,
+        provider: 'gemini',
+        model,
+        task_type: req.taskType,
+        lead_id: req.leadId || null,
+        prompt_chars: totalPromptChars,
+        output_chars: totalOutputChars,
+        estimated_cost_brl: estimatedCostBrl,
+        status: 'sucesso',
+        created_at: execution.created_at,
+      });
+
+      addAgentLog(
+        req.companyId,
+        'info',
+        req.workerName,
+        `Execução "${req.taskType}" concluída via ${model} (${toolsCalled.length} ferramentas).`,
+      );
+      persistDb();
+
+      return {
+        text: finalText,
+        model,
+        toolsCalled,
+        promptChars: totalPromptChars,
+        outputChars: totalOutputChars,
+        estimatedCostBrl,
+        execution,
+      };
+    } catch (err: unknown) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      let friendly = rawMsg;
+      if (rawMsg.includes('PERMISSION_DENIED') || rawMsg.includes('API_KEY_INVALID') || rawMsg.includes('403')) {
+        friendly = 'A chave GEMINI_API_KEY parece inválida ou sem permissão. Verifique Settings > Secrets.';
+      } else if (rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('429')) {
+        friendly = 'Limite de cota atingido na API Gemini. Verifique seu plano em Settings > Secrets.';
+      }
+      const execution: AiAgentExecution = {
+        id: `exec-${crypto.randomUUID().slice(0, 8)}`,
+        company_id: req.companyId,
+        worker_name: req.workerName,
+        task_type: req.taskType,
+        model,
+        lead_id: req.leadId || null,
+        conversation_id: req.conversationId || null,
+        tools_called: toolsCalled,
+        prompt_tokens_est: estimateTokens(totalPromptChars),
+        output_tokens_est: 0,
+        estimated_cost_brl: 0,
+        status: 'erro',
+        error_message: friendly.slice(0, 300),
+        duration_ms: Date.now() - started,
+        created_at: new Date().toISOString(),
+      };
+      if (!db.ai_agent_executions) db.ai_agent_executions = [];
+      db.ai_agent_executions.unshift(execution);
+      db.ai_usage_logs.unshift({
+        id: `ailog-${crypto.randomUUID().slice(0, 8)}`,
+        provider: 'gemini',
+        model,
+        task_type: req.taskType,
+        lead_id: req.leadId || null,
+        prompt_chars: totalPromptChars,
+        output_chars: 0,
+        estimated_cost_brl: 0,
+        status: 'erro',
+        error_message: friendly.slice(0, 260),
+        created_at: execution.created_at,
+      });
+      addAgentLog(req.companyId, 'erro', req.workerName, friendly.slice(0, 260));
+      persistDb();
+      throw new Error(friendly);
+    }
+  },
+};

@@ -1,0 +1,589 @@
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  ActivityLog,
+  AiAgentConfig,
+  AiAgentExecution,
+  AiAgentLog,
+  AiAgentSchedule,
+  AiProviderConfig,
+  AiUsageLog,
+  AutomationTask,
+  Client,
+  Conversation,
+  Demonstration,
+  HostingSite,
+  HumanHandoff,
+  Lead,
+  LeadConsent,
+  Message,
+  Order,
+  Payment,
+  Proposal,
+  ProspectSearchLog,
+  SalesFollowUp,
+  SchedulerSettings,
+  SiteTemplate,
+  SuppressionEntry,
+  SupportTicket,
+  TavilyApiErrorLog,
+  TavilyApiKeyRecord,
+  TavilyRotationLog,
+  TavilySearchJob,
+  TavilySettings,
+  TavilyUsageLog,
+  UserProfile,
+  WhatsAppConnection,
+  WhatsAppTemplate,
+} from '../src/types/domain.ts';
+import {
+  DEFAULT_COMPANY_ID,
+  buildSeedAgent,
+  buildSeedAutomation,
+  buildSeedCommerce,
+  buildSeedConversations,
+  buildSeedDemos,
+  buildSeedLeads,
+  buildSeedProviders,
+  buildSeedTemplates,
+} from './seedData.ts';
+import { scheduleSupabaseSync } from './supabaseSync.ts';
+
+interface StoredUser extends UserProfile {
+  password_hash: string;
+}
+
+interface StoredSession {
+  token_hash: string;
+  user_id: string;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface AgencyDatabase {
+  users: StoredUser[];
+  sessions: StoredSession[];
+  leads: Lead[];
+  consents: LeadConsent[];
+  suppression_list: SuppressionEntry[];
+  templates: SiteTemplate[];
+  demonstrations: Demonstration[];
+  conversations: Conversation[];
+  messages: Message[];
+  whatsapp_connections?: WhatsAppConnection[];
+  whatsapp_templates?: WhatsAppTemplate[];
+  whatsapp_webhook_events?: Array<{ event_key: string; event_type: string; received_at: string; processed: boolean }>;
+  human_handoffs?: HumanHandoff[];
+  sales_follow_ups?: SalesFollowUp[];
+  ai_providers: AiProviderConfig[];
+  ai_agent: AiAgentConfig;
+  ai_usage_logs: AiUsageLog[];
+  ai_agent_executions?: AiAgentExecution[];
+  ai_agent_schedules?: AiAgentSchedule[];
+  ai_agent_logs?: AiAgentLog[];
+  proposals: Proposal[];
+  orders: Order[];
+  payments: Payment[];
+  clients: Client[];
+  hosting_sites: HostingSite[];
+  tickets: SupportTicket[];
+  prospect_searches: ProspectSearchLog[];
+  tavily_jobs?: TavilySearchJob[];
+  tavily_settings?: TavilySettings;
+  tavily_cache?: Record<string, { created_at: string; response: unknown }>;
+  tavily_api_keys?: TavilyApiKeyRecord[];
+  tavily_usage_logs?: TavilyUsageLog[];
+  tavily_rotation_logs?: TavilyRotationLog[];
+  tavily_api_errors?: TavilyApiErrorLog[];
+  tasks: AutomationTask[];
+  scheduler: SchedulerSettings;
+  activity_logs: ActivityLog[];
+  reset_requests: Array<{ email: string; code: string; expires_at: string }>;
+  system_settings: {
+    agency_name: string;
+    timezone: string;
+    currency: string;
+    default_demo_domain: string;
+    whatsapp_business_number: string;
+    payment_provider_name: string;
+  };
+}
+
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const DATA_FILE = path.join(DATA_DIR, 'agency_db.json');
+
+let memoryDb: AgencyDatabase | null = null;
+let supabaseClient: SupabaseClient | null = null;
+
+export function getSupabaseAdmin(): SupabaseClient | null {
+  if (supabaseClient) return supabaseClient;
+  const url = process.env.SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !key) return null;
+  supabaseClient = createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  return supabaseClient;
+}
+
+export function isSupabaseMode(): boolean {
+  return Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY);
+}
+
+export function buildDefaultSchedules(): AiAgentSchedule[] {
+  return [
+    {
+      id: 'sched-prospecting',
+      company_id: DEFAULT_COMPANY_ID,
+      worker_service: 'prospecting',
+      label: 'Pesquisa de novos leads (Tavily)',
+      cron_expression: '0 8 * * 1-5',
+      timezone: 'America/Sao_Paulo',
+      days_of_week: ['seg', 'ter', 'qua', 'qui', 'sex'],
+      run_hour: '08:00',
+      cities: ['Bacabal', 'Teresina', 'São Luís'],
+      niches: ['Pizzaria', 'Restaurante', 'Barbearia'],
+      lead_limit: 15,
+      max_daily_runs: 3,
+      allowed_contact_start: '09:00',
+      allowed_contact_end: '18:00',
+      auto_pause_on_error: true,
+      enabled: false,
+      last_run_at: null,
+      next_run_at: null,
+    },
+    {
+      id: 'sched-qualification',
+      company_id: DEFAULT_COMPANY_ID,
+      worker_service: 'qualification',
+      label: 'Validação e análise de oportunidades',
+      cron_expression: '0 10 * * 1-5',
+      timezone: 'America/Sao_Paulo',
+      days_of_week: ['seg', 'ter', 'qua', 'qui', 'sex'],
+      run_hour: '10:00',
+      cities: [],
+      niches: [],
+      lead_limit: 30,
+      max_daily_runs: 2,
+      allowed_contact_start: '09:00',
+      allowed_contact_end: '18:00',
+      auto_pause_on_error: true,
+      enabled: true,
+      last_run_at: null,
+      next_run_at: null,
+    },
+    {
+      id: 'sched-demos',
+      company_id: DEFAULT_COMPANY_ID,
+      worker_service: 'demos',
+      label: 'Geração de sites demonstrativos',
+      cron_expression: '0 13 * * 1-5',
+      timezone: 'America/Sao_Paulo',
+      days_of_week: ['seg', 'ter', 'qua', 'qui', 'sex'],
+      run_hour: '13:00',
+      cities: [],
+      niches: [],
+      lead_limit: 10,
+      max_daily_runs: 2,
+      allowed_contact_start: '09:00',
+      allowed_contact_end: '18:00',
+      auto_pause_on_error: true,
+      enabled: true,
+      last_run_at: null,
+      next_run_at: null,
+    },
+    {
+      id: 'sched-followups',
+      company_id: DEFAULT_COMPANY_ID,
+      worker_service: 'follow_ups',
+      label: 'Acompanhamento de negociações (Follow-up)',
+      cron_expression: '0 15 * * 1-5',
+      timezone: 'America/Sao_Paulo',
+      days_of_week: ['seg', 'ter', 'qua', 'qui', 'sex'],
+      run_hour: '15:00',
+      cities: [],
+      niches: [],
+      lead_limit: 20,
+      max_daily_runs: 2,
+      allowed_contact_start: '09:00',
+      allowed_contact_end: '18:00',
+      auto_pause_on_error: true,
+      enabled: true,
+      last_run_at: null,
+      next_run_at: null,
+    },
+    {
+      id: 'sched-reports',
+      company_id: DEFAULT_COMPANY_ID,
+      worker_service: 'reports',
+      label: 'Relatório de desempenho diário',
+      cron_expression: '0 18 * * 1-5',
+      timezone: 'America/Sao_Paulo',
+      days_of_week: ['seg', 'ter', 'qua', 'qui', 'sex'],
+      run_hour: '18:00',
+      cities: [],
+      niches: [],
+      lead_limit: 100,
+      max_daily_runs: 1,
+      allowed_contact_start: '09:00',
+      allowed_contact_end: '18:00',
+      auto_pause_on_error: true,
+      enabled: true,
+      last_run_at: null,
+      next_run_at: null,
+    },
+  ];
+}
+
+function buildInitialDb(): AgencyDatabase {
+  const convSeed = buildSeedConversations();
+  const commerce = buildSeedCommerce();
+  const automation = buildSeedAutomation();
+  return {
+    users: [],
+    sessions: [],
+    leads: buildSeedLeads(),
+    consents: [
+      {
+        id: 'cons-101',
+        lead_id: 'lead-101',
+        channel: 'whatsapp',
+        status: 'autorizado',
+        origin: 'Formulário de interesse (exemplo)',
+        evidence_note: 'Registro demonstrativo inicial.',
+        recorded_at: new Date().toISOString(),
+        recorded_by: 'Sistema',
+      },
+    ],
+    suppression_list: [],
+    templates: buildSeedTemplates(),
+    demonstrations: buildSeedDemos(),
+    conversations: convSeed.conversations,
+    messages: convSeed.messages,
+    whatsapp_connections: [],
+    whatsapp_templates: [
+      {
+        id: 'tpl-wa-apresentacao',
+        company_id: DEFAULT_COMPANY_ID,
+        connection_id: null,
+        name: 'apresentacao_demonstracao_site',
+        language: 'pt_BR',
+        category: 'UTILITY',
+        status: 'pendente',
+        body_text:
+          'Olá {{1}}! Tudo bem? Preparamos uma prévia demonstrativa para {{2}}. Caso tenha interesse em visualizar sem compromisso, responda esta mensagem. Para não receber mais contatos, responda SAIR.',
+        variables: ['contato', 'empresa'],
+        created_at: new Date().toISOString(),
+      },
+      {
+        id: 'tpl-wa-retorno',
+        company_id: DEFAULT_COMPANY_ID,
+        connection_id: null,
+        name: 'retorno_proposta_comercial',
+        language: 'pt_BR',
+        category: 'UTILITY',
+        status: 'pendente',
+        body_text:
+          'Olá {{1}}, passando para confirmar se conseguiu avaliar a proposta comercial da Agência Digital IA para {{2}}. Ficamos à disposição para dúvidas ou encerramento.',
+        variables: ['contato', 'empresa'],
+        created_at: new Date().toISOString(),
+      },
+    ],
+    whatsapp_webhook_events: [],
+    human_handoffs: [],
+    sales_follow_ups: [],
+    ai_providers: buildSeedProviders(),
+    ai_agent: buildSeedAgent(),
+    ai_usage_logs: [],
+    ai_agent_executions: [],
+    ai_agent_schedules: buildDefaultSchedules(),
+    ai_agent_logs: [],
+    proposals: commerce.proposals,
+    orders: commerce.orders,
+    payments: commerce.payments,
+    clients: commerce.clients,
+    hosting_sites: commerce.hosting_sites,
+    tickets: commerce.tickets,
+    prospect_searches: automation.searches,
+    tavily_jobs: [],
+    tavily_settings: {
+      max_searches_per_day: 30,
+      max_searches_per_month: 400,
+      cache_ttl_minutes: 15,
+      max_concurrent_jobs: 2,
+      stop_on_limit_error: true,
+    },
+    tavily_cache: {},
+    tavily_api_keys: [],
+    tavily_usage_logs: [],
+    tavily_rotation_logs: [],
+    tavily_api_errors: [],
+    tasks: automation.tasks,
+    scheduler: automation.scheduler,
+    activity_logs: [
+      {
+        id: 'act-1',
+        entity_type: 'system',
+        entity_id: null,
+        action: 'inicializacao',
+        description: 'Plataforma Agência Digital IA pronta para uso com catálogo de 16 nichos e migrations Supabase geradas.',
+        actor: 'Sistema',
+        created_at: new Date().toISOString(),
+      },
+    ],
+    reset_requests: [],
+    system_settings: {
+      agency_name: 'Agência Digital IA',
+      timezone: 'America/Sao_Paulo',
+      currency: 'BRL',
+      default_demo_domain: 'demo.suaagencia.com.br',
+      whatsapp_business_number: '',
+      payment_provider_name: 'Gateway compatível via webhook HMAC',
+    },
+  };
+}
+
+export function loadDb(): AgencyDatabase {
+  if (memoryDb) return memoryDb;
+  try {
+    if (fs.existsSync(DATA_FILE)) {
+      const raw = fs.readFileSync(DATA_FILE, 'utf-8');
+      const parsed = JSON.parse(raw) as AgencyDatabase;
+      if (!parsed.tavily_jobs) parsed.tavily_jobs = [];
+      if (!parsed.tavily_settings) {
+        parsed.tavily_settings = {
+          max_searches_per_day: 30,
+          max_searches_per_month: 400,
+          cache_ttl_minutes: 15,
+          max_concurrent_jobs: 2,
+          stop_on_limit_error: true,
+        };
+      }
+      if (!parsed.tavily_cache) parsed.tavily_cache = {};
+      if (!parsed.tavily_api_keys) parsed.tavily_api_keys = [];
+      if (!parsed.tavily_usage_logs) parsed.tavily_usage_logs = [];
+      if (!parsed.tavily_rotation_logs) parsed.tavily_rotation_logs = [];
+      if (!parsed.tavily_api_errors) parsed.tavily_api_errors = [];
+      if (!parsed.whatsapp_connections) parsed.whatsapp_connections = [];
+      if (!parsed.whatsapp_templates) parsed.whatsapp_templates = [];
+      if (!parsed.whatsapp_webhook_events) parsed.whatsapp_webhook_events = [];
+      if (!parsed.human_handoffs) parsed.human_handoffs = [];
+      if (!parsed.sales_follow_ups) parsed.sales_follow_ups = [];
+      if (!parsed.ai_agent_executions) parsed.ai_agent_executions = [];
+      if (!parsed.ai_agent_schedules || parsed.ai_agent_schedules.length === 0) {
+        parsed.ai_agent_schedules = buildDefaultSchedules();
+      }
+      if (!parsed.ai_agent_logs) parsed.ai_agent_logs = [];
+      // Remove configurações operacionais da Anthropic/provedores antigos mantendo logs históricos
+      const geminiOnly = (parsed.ai_providers || []).filter((p) => p.provider === 'gemini');
+      parsed.ai_providers = geminiOnly.length > 0 ? geminiOnly.map((p) => ({ ...p, is_active: true })) : buildSeedProviders();
+      // Normaliza company_id nas conversas existentes
+      parsed.conversations = (parsed.conversations || []).map((c) => ({
+        ...c,
+        company_id: c.company_id || DEFAULT_COMPANY_ID,
+        agent_enabled: c.agent_enabled ?? (c.status === 'ia_ativa'),
+        auto_messages_paused: c.auto_messages_paused ?? false,
+      }));
+      memoryDb = parsed;
+      return memoryDb;
+    }
+  } catch (err) {
+    console.error('Erro ao ler banco local, inicializando estado limpo:', err);
+  }
+  memoryDb = buildInitialDb();
+  persistDb();
+  return memoryDb;
+}
+
+export function persistDb(): void {
+  if (!memoryDb) return;
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const tmp = `${DATA_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(memoryDb, null, 2), 'utf-8');
+    fs.renameSync(tmp, DATA_FILE);
+    scheduleSupabaseSync(memoryDb);
+  } catch (err) {
+    console.error('Erro ao persistir banco local:', err);
+  }
+}
+
+export function logActivity(
+  entity_type: string,
+  entity_id: string | null,
+  action: string,
+  description: string,
+  actor: string,
+): void {
+  const db = loadDb();
+  db.activity_logs.unshift({
+    id: `act-${crypto.randomUUID().slice(0, 8)}`,
+    entity_type,
+    entity_id,
+    action,
+    description,
+    actor,
+    created_at: new Date().toISOString(),
+  });
+  if (db.activity_logs.length > 200) {
+    db.activity_logs = db.activity_logs.slice(0, 200);
+  }
+  persistDb();
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const keyBuf = Buffer.from(keyHex, 'hex');
+  if (derived.length !== keyBuf.length) return false;
+  return crypto.timingSafeEqual(derived, keyBuf);
+}
+
+export function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+export function createSession(userId: string): string {
+  const db = loadDb();
+  const token = crypto.randomBytes(32).toString('hex');
+  const now = Date.now();
+  db.sessions = db.sessions.filter((s) => new Date(s.expires_at).getTime() > now);
+  db.sessions.push({
+    token_hash: hashSessionToken(token),
+    user_id: userId,
+    created_at: new Date(now).toISOString(),
+    expires_at: new Date(now + 24 * 60 * 60 * 1000).toISOString(),
+  });
+  persistDb();
+  return token;
+}
+
+export function getUserBySessionToken(token: string): UserProfile | null {
+  const db = loadDb();
+  const tokenHash = hashSessionToken(token);
+  const now = Date.now();
+  const session = db.sessions.find(
+    (s) => s.token_hash === tokenHash && new Date(s.expires_at).getTime() > now,
+  );
+  if (!session) return null;
+  const user = db.users.find((u) => u.id === session.user_id && u.is_active);
+  if (!user) return null;
+  return sanitizeUser(user);
+}
+
+export function revokeSession(token: string): void {
+  const db = loadDb();
+  const tokenHash = hashSessionToken(token);
+  db.sessions = db.sessions.filter((s) => s.token_hash !== tokenHash);
+  persistDb();
+}
+
+export function sanitizeUser(u: StoredUser): UserProfile {
+  return {
+    id: u.id,
+    company_id: u.company_id,
+    full_name: u.full_name,
+    email: u.email,
+    role: u.role,
+    phone: u.phone,
+    is_active: u.is_active,
+    created_at: u.created_at,
+  };
+}
+
+export function createSlug(input: string): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+}
+
+export function computeOpportunityScore(lead: {
+  current_website?: string;
+  website_status?: string;
+  has_digital_menu?: boolean | null;
+  whatsapp?: string;
+  phone?: string;
+  email?: string;
+  instagram?: string;
+  segment?: 'food' | 'servicos';
+  niche?: string;
+}): { score: number; explanation: Array<{ criterion: string; points: number; note: string }> } {
+  const factors: Array<{ criterion: string; points: number; note: string }> = [];
+  if (lead.website_status === 'confirmado_inexistente') {
+    factors.push({
+      criterion: 'Ausência de site confirmada',
+      points: 35,
+      note: 'Confirmado no registro que a empresa ainda não possui site próprio.',
+    });
+  } else if (lead.website_status === 'nao_verificado' || !lead.current_website) {
+    factors.push({
+      criterion: 'Situação de site em aberto',
+      points: 22,
+      note: 'Site não informado na base; não afirmamos inexistência antes da confirmação.',
+    });
+  } else {
+    factors.push({
+      criterion: 'Presença web existente',
+      points: 12,
+      note: 'Empresa possui site/link; oportunidade voltada para modernização ou velocidade mobile.',
+    });
+  }
+
+  if (lead.segment === 'food' && lead.has_digital_menu === false) {
+    factors.push({
+      criterion: 'Cardápio digital',
+      points: 25,
+      note: 'Oportunidade clara para cardápio web próprio integrado ao WhatsApp.',
+    });
+  } else if (lead.segment === 'servicos') {
+    factors.push({
+      criterion: 'Conversão de agendamentos',
+      points: 20,
+      note: 'Página otimizada para orçamento ou agendamento direto no celular.',
+    });
+  } else {
+    factors.push({
+      criterion: 'Experiência digital',
+      points: 10,
+      note: 'Revisão de apresentação comercial e SEO local.',
+    });
+  }
+
+  const contactPoints =
+    (lead.whatsapp ? 10 : 0) +
+    (lead.phone ? 5 : 0) +
+    (lead.email ? 5 : 0) +
+    (lead.instagram ? 5 : 0);
+  factors.push({
+    criterion: 'Completude dos dados comerciais',
+    points: contactPoints,
+    note: 'Canais comerciais válidos para contato autorizado e personalização.',
+  });
+
+  factors.push({
+    criterion: 'Compatibilidade com template',
+    points: 15,
+    note: `Template dedicado disponível para o nicho ${lead.niche || 'selecionado'}.`,
+  });
+
+  const score = Math.min(100, factors.reduce((sum, f) => sum + f.points, 0));
+  return { score, explanation: factors };
+}
+
+export { DEFAULT_COMPANY_ID };

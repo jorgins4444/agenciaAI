@@ -1,0 +1,38 @@
+# Provisionamento dos agendamentos no Google Cloud Scheduler (America/Sao_Paulo)
+# Defina API_URL e WORKER_AUTH_SECRET antes de executar.
+
+jobs:
+  - name: agencia-prospecting-08h
+    schedule: "0 8 * * 1-5"
+    time_zone: "America/Sao_Paulo"
+    target: "POST ${CLOUD_RUN_WORKER_BASE_URL}/api/workers/prospecting/run"
+    headers:
+      X-Worker-Token: "${WORKER_AUTH_SECRET}"
+
+  - name: agencia-qualification-10h
+    schedule: "0 10 * * 1-5"
+    time_zone: "America/Sao_Paulo"
+    target: "POST ${CLOUD_RUN_WORKER_BASE_URL}/api/workers/qualification/run"
+    headers:
+      X-Worker-Token: "${WORKER_AUTH_SECRET}"
+
+  - name: agencia-demos-13h
+    schedule: "0 13 * * 1-5"
+    time_zone: "America/Sao_Paulo"
+    target: "POST ${CLOUD_RUN_WORKER_BASE_URL}/api/workers/demos/run"
+    headers:
+      X-Worker-Token: "${WORKER_AUTH_SECRET}"
+
+  - name: agencia-followups-15h
+    schedule: "0 15 * * 1-5"
+    time_zone: "America/Sao_Paulo"
+    target: "POST ${CLOUD_RUN_WORKER_BASE_URL}/api/workers/follow_ups/run"
+    headers:
+      X-Worker-Token: "${WORKER_AUTH_SECRET}"
+
+  - name: agencia-reports-18h
+    schedule: "0 18 * * 1-5"
+    time_zone: "America/Sao_Paulo"
+    target: "POST ${CLOUD_RUN_WORKER_BASE_URL}/api/workers/reports/run"
+    headers:
+      X-Worker-Token: "${WORKER_AUTH_SECRET}"

@@ -1,0 +1,807 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Compass,
+  ExternalLink,
+  Loader2,
+  Save,
+  Search,
+  ShieldAlert,
+} from 'lucide-react';
+import { apiRequest } from '../lib/api';
+import {
+  BRAZIL_STATES,
+  FOOD_NICHES,
+  SERVICE_NICHES,
+  formatDateBR,
+  safeExternalUrl,
+} from '../lib/formatters';
+import type {
+  LeadDataQuality,
+  ProspectSearchLog,
+  TavilyCandidate,
+  TavilySearchJob,
+  TavilySettings,
+} from '../types/domain';
+import { TavilyKeyManagerPanel } from './TavilyKeyManagerPanel';
+
+interface TavilyAnalytics {
+  total_searches: number;
+  searches_today: number;
+  searches_month: number;
+  total_results_found: number;
+  total_leads_imported: number;
+  total_errors: number;
+  credits_reported_total: number | null;
+  by_city: Array<{ city: string; searches: number; results: number; imported: number }>;
+  by_niche: Array<{ niche: string; searches: number; results: number; imported: number }>;
+}
+
+interface ProspectingViewProps {
+  onDataChanged: () => void;
+}
+
+const QUALITY_META: Record<LeadDataQuality, { label: string; color: string }> = {
+  excelente: { label: 'Excelente', color: 'text-emerald-400' },
+  bom: { label: 'Bom', color: 'text-[#8EA2FF]' },
+  regular: { label: 'Regular', color: 'text-amber-300' },
+  incompleto: { label: 'Incompleto', color: 'text-slate-400' },
+};
+
+export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged }) => {
+  const [segment, setSegment] = useState<'food' | 'servicos'>('food');
+  const [niche, setNiche] = useState<string>(FOOD_NICHES[0]);
+  const [subcategory, setSubcategory] = useState('');
+  const [keywords, setKeywords] = useState('');
+  const [stateUf, setStateUf] = useState('MA');
+  const [city, setCity] = useState('Bacabal');
+  const [maxResults, setMaxResults] = useState(10);
+  const [searchDepth, setSearchDepth] = useState<'basic' | 'advanced'>('advanced');
+  const [requirePhone, setRequirePhone] = useState(false);
+  const [requireWebsite, setRequireWebsite] = useState(false);
+  const [requireInstagram, setRequireInstagram] = useState(false);
+
+  const [tab, setTab] = useState<'search' | 'control' | 'keys'>('search');
+  const [tavilyConfigured, setTavilyConfigured] = useState(false);
+  const [tavilyAllUnavailable, setTavilyAllUnavailable] = useState(false);
+  const [geminiConfigured, setGeminiConfigured] = useState(false);
+  const [history, setHistory] = useState<ProspectSearchLog[]>([]);
+  const [analytics, setAnalytics] = useState<TavilyAnalytics | null>(null);
+  const [settings, setSettings] = useState<TavilySettings>({
+    max_searches_per_day: 30,
+    max_searches_per_month: 400,
+    cache_ttl_minutes: 15,
+    max_concurrent_jobs: 2,
+    stop_on_limit_error: true,
+  });
+
+  const [activeJob, setActiveJob] = useState<TavilySearchJob | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [starting, setStarting] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  const pollTimer = useRef<number | null>(null);
+  const niches = segment === 'food' ? FOOD_NICHES : SERVICE_NICHES;
+
+  const loadDashboard = () => {
+    apiRequest<{
+      searches: ProspectSearchLog[];
+      jobs: TavilySearchJob[];
+      tavily_configured: boolean;
+      tavily_summary?: { all_unavailable?: boolean };
+      gemini_configured: boolean;
+      settings: TavilySettings;
+      analytics: TavilyAnalytics;
+    }>('/api/prospecting/history')
+      .then((res) => {
+        setHistory(res.searches);
+        setTavilyConfigured(res.tavily_configured);
+        setTavilyAllUnavailable(Boolean(res.tavily_summary?.all_unavailable));
+        setGeminiConfigured(res.gemini_configured);
+        setSettings(res.settings);
+        setAnalytics(res.analytics);
+        if (!activeJob && res.jobs.length > 0 && res.jobs[0].status === 'concluido') {
+          setActiveJob(res.jobs[0]);
+        }
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadDashboard();
+    return () => {
+      if (pollTimer.current) window.clearInterval(pollTimer.current);
+    };
+  }, []);
+
+  const stopPolling = () => {
+    if (pollTimer.current) {
+      window.clearInterval(pollTimer.current);
+      pollTimer.current = null;
+    }
+  };
+
+  const pollJob = (jobId: string) => {
+    stopPolling();
+    pollTimer.current = window.setInterval(async () => {
+      try {
+        const res = await apiRequest<{ job: TavilySearchJob }>(`/api/prospecting/jobs/${jobId}`);
+        setActiveJob(res.job);
+        if (['concluido', 'erro', 'limite_atingido'].includes(res.job.status)) {
+          stopPolling();
+          loadDashboard();
+          if (res.job.status === 'concluido') {
+            const defaults = new Set<string>(
+              res.job.candidates
+                .filter((c) => !c.duplicate_in_crm && !c.duplicate_in_batch)
+                .map((c) => c.temp_id),
+            );
+            setSelectedIds(defaults);
+          }
+          if (res.job.error_message) {
+            setError(res.job.error_message);
+          }
+        }
+      } catch {
+        stopPolling();
+      }
+    }, 1500);
+  };
+
+  const handleSegmentChange = (next: 'food' | 'servicos') => {
+    setSegment(next);
+    setNiche(next === 'food' ? FOOD_NICHES[0] : SERVICE_NICHES[0]);
+  };
+
+  const handleStartProspecting = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setSelectedIds(new Set());
+    setStarting(true);
+    try {
+      const res = await apiRequest<{ job: TavilySearchJob }>('/api/prospecting/jobs', {
+        method: 'POST',
+        body: JSON.stringify({
+          state: stateUf,
+          city,
+          niche,
+          subcategory,
+          keywords,
+          segment,
+          max_results: Number(maxResults),
+          search_depth: searchDepth,
+          require_phone: requirePhone,
+          require_website: requireWebsite,
+          require_instagram: requireInstagram,
+        }),
+      });
+      setActiveJob(res.job);
+      pollJob(res.job.id);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao iniciar prospecção.');
+      loadDashboard();
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const toggleSelect = (tempId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(tempId)) next.delete(tempId);
+      else next.add(tempId);
+      return next;
+    });
+  };
+
+  const handleImportSelected = async () => {
+    if (!activeJob) return;
+    const chosen = activeJob.candidates.filter((c) => selectedIds.has(c.temp_id));
+    if (chosen.length === 0) {
+      setError('Selecione ao menos uma empresa para importar ao CRM.');
+      return;
+    }
+    setError(null);
+    setFeedback(null);
+    setImporting(true);
+    try {
+      const res = await apiRequest<{
+        imported: number;
+        skipped: number;
+        imported_external_ids: string[];
+      }>('/api/prospecting/import', {
+        method: 'POST',
+        body: JSON.stringify({ job_id: activeJob.id, candidates: chosen }),
+      });
+
+      const importedSet = new Set(res.imported_external_ids);
+      setActiveJob((prev) =>
+        prev
+          ? {
+              ...prev,
+              imported_count: prev.imported_count + res.imported,
+              candidates: prev.candidates.map((c) =>
+                importedSet.has(c.source_external_id) ? { ...c, duplicate_in_crm: true } : c,
+              ),
+            }
+          : prev,
+      );
+      setSelectedIds(new Set());
+      setFeedback(
+        `${res.imported} lead(s) importado(s) para o CRM (${res.skipped} ignorado(s) por duplicidade).`,
+      );
+      loadDashboard();
+      onDataChanged();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao importar leads.');
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest('/api/prospecting/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          max_searches_per_day: Number(settings.max_searches_per_day),
+          max_searches_per_month: Number(settings.max_searches_per_month),
+          cache_ttl_minutes: Number(settings.cache_ttl_minutes),
+          max_concurrent_jobs: Number(settings.max_concurrent_jobs),
+          stop_on_limit_error: settings.stop_on_limit_error,
+        }),
+      });
+      setFeedback('Limites de consumo e cache da Tavily atualizados.');
+      loadDashboard();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao salvar limites.');
+    }
+  };
+
+  const isRunning =
+    activeJob && ['enfileirado', 'pesquisando', 'extraindo'].includes(activeJob.status);
+
+  return (
+    <div className="space-y-8">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-white">
+            Prospecção de empresas
+          </h1>
+          <p className="text-sm text-slate-400">
+            Pesquisa web inteligente via Tavily Search API com extração estruturada por IA, normalização de telefone (DDI 55) e revisão antes da importação ao CRM.
+          </p>
+        </div>
+
+        <div className="inline-flex p-1 rounded-lg bg-[#0E1117] border border-white/[0.07]">
+          <button
+            type="button"
+            onClick={() => setTab('search')}
+            className={`px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+              tab === 'search' ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Nova prospecção
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('control')}
+            className={`px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+              tab === 'control' ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Controle Tavily
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('keys')}
+            className={`px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+              tab === 'keys' ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            APIs Tavily
+          </button>
+        </div>
+      </div>
+
+      {!tavilyConfigured && tab !== 'keys' && (
+        <div className="p-4 rounded-xl bg-amber-500/8 border border-amber-500/20 flex items-start gap-3 text-xs text-amber-200 leading-relaxed">
+          <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+          <div>
+            Nenhuma API Key da Tavily está cadastrada. Adicione uma ou mais chaves autorizadas na aba{' '}
+            <button
+              type="button"
+              onClick={() => setTab('keys')}
+              className="underline font-semibold hover:text-white cursor-pointer"
+            >
+              APIs Tavily
+            </button>{' '}
+            ou configure <span className="font-mono">TAVILY_API_KEY</span> em <strong>Settings &gt; Secrets</strong>. Extração por IA:{' '}
+            <strong className={geminiConfigured ? 'text-emerald-300' : 'text-amber-200'}>
+              {geminiConfigured ? 'Gemini disponível' : 'Fallback determinístico'}
+            </strong>
+            .
+          </div>
+        </div>
+      )}
+
+      {tavilyConfigured && tavilyAllUnavailable && tab !== 'keys' && (
+        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-start gap-3 text-xs text-rose-200 leading-relaxed">
+          <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+          <div>
+            <strong>Todas as API Keys ativas da Tavily estão indisponíveis.</strong> Novas pesquisas estão suspensas com segurança. Acesse a aba{' '}
+            <button
+              type="button"
+              onClick={() => setTab('keys')}
+              className="underline font-semibold hover:text-white cursor-pointer"
+            >
+              APIs Tavily
+            </button>{' '}
+            para conferir os erros, reabilitar chaves ou cadastrar uma nova.
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg p-3.5">
+          {error}
+        </div>
+      )}
+      {feedback && (
+        <div className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg p-3.5 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{feedback}</span>
+        </div>
+      )}
+
+      {tab === 'keys' ? (
+        <TavilyKeyManagerPanel onKeysChanged={loadDashboard} />
+      ) : tab === 'search' ? (
+        <>
+          {/* Formulário completo de prospecção */}
+          <form
+            onSubmit={handleStartProspecting}
+            className="p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="inline-flex p-1 rounded-lg bg-[#08090C] border border-white/[0.07]">
+                <button
+                  type="button"
+                  onClick={() => handleSegmentChange('food')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+                    segment === 'food' ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Food (8 nichos)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSegmentChange('servicos')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+                    segment === 'servicos' ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Serviços (8 nichos)
+                </button>
+              </div>
+              <span className="text-[11px] text-slate-500">
+                Publicação de telefone não autoriza disparo automático (LGPD).
+              </span>
+            </div>
+
+            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="space-y-1.5">
+                <label className="text-xs text-slate-300">Estado (UF)</label>
+                <select
+                  value={stateUf}
+                  onChange={(e) => setStateUf(e.target.value)}
+                  className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white"
+                >
+                  {BRAZIL_STATES.map((uf) => (
+                    <option key={uf} value={uf}>{uf}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs text-slate-300">Cidade</label>
+                <input
+                  type="text"
+                  required
+                  value={city}
+                  onChange={(e) => setCity(e.target.value)}
+                  placeholder="Ex.: Bacabal"
+                  className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs text-slate-300">Nicho empresarial</label>
+                <select
+                  value={niche}
+                  onChange={(e) => setNiche(e.target.value)}
+                  className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white"
+                >
+                  {niches.map((n) => (
+                    <option key={n} value={n}>{n}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs text-slate-300">Subcategoria (opcional)</label>
+                <input
+                  type="text"
+                  value={subcategory}
+                  onChange={(e) => setSubcategory(e.target.value)}
+                  placeholder="Ex.: Forno a lenha, delivery"
+                  className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white placeholder:text-slate-600"
+                />
+              </div>
+
+              <div className="space-y-1.5 lg:col-span-2">
+                <label className="text-xs text-slate-300">Palavras-chave adicionais</label>
+                <input
+                  type="text"
+                  value={keywords}
+                  onChange={(e) => setKeywords(e.target.value)}
+                  placeholder="Ex.: 24 horas, centro, artesanal"
+                  className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white placeholder:text-slate-600"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs text-slate-300">Máximo de resultados</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={maxResults}
+                  onChange={(e) => setMaxResults(Number(e.target.value))}
+                  className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm font-mono tabular-nums text-white"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs text-slate-300">Profundidade</label>
+                <select
+                  value={searchDepth}
+                  onChange={(e) => setSearchDepth(e.target.value as 'basic' | 'advanced')}
+                  className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white"
+                >
+                  <option value="basic">Básica (mais rápida)</option>
+                  <option value="advanced">Avançada (mais variações e conteúdo)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-white/[0.06]">
+              <div className="flex flex-wrap items-center gap-5 text-xs text-slate-300">
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={requirePhone} onChange={(e) => setRequirePhone(e.target.checked)} />
+                  Com telefone publicado
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={requireWebsite} onChange={(e) => setRequireWebsite(e.target.checked)} />
+                  Com site
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={requireInstagram} onChange={(e) => setRequireInstagram(e.target.checked)} />
+                  Com Instagram
+                </label>
+              </div>
+
+              <button
+                type="submit"
+                disabled={starting || Boolean(isRunning)}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] disabled:opacity-60 text-white text-xs font-semibold tracking-wide cursor-pointer whitespace-nowrap"
+              >
+                {starting || isRunning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                {isRunning ? 'PROCESSANDO...' : 'INICIAR PROSPECÇÃO'}
+              </button>
+            </div>
+          </form>
+
+          {/* Status do job assíncrono */}
+          {activeJob && (
+            <section className="p-5 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-2">
+                  {isRunning && <Loader2 className="w-4 h-4 animate-spin text-[#6D85FF]" />}
+                  <span className="font-semibold text-white">{activeJob.progress_message}</span>
+                </div>
+                <div className="text-slate-400 font-mono tabular-nums">
+                  {activeJob.from_cache ? 'Cache local' : 'API ao vivo'} · IA:{' '}
+                  {activeJob.ai_extraction_used ? 'Gemini' : 'Fallback'} · Créditos retornados:{' '}
+                  {activeJob.credits_reported !== null ? activeJob.credits_reported : 'n/d'}
+                </div>
+              </div>
+              <div className="text-[11px] text-slate-500">
+                Consultas geradas: {activeJob.queries_used.join(' · ')}
+              </div>
+            </section>
+          )}
+
+          {/* Revisão e importação para o CRM */}
+          {activeJob && activeJob.candidates.length > 0 && (
+            <section className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-base font-semibold text-white">
+                    Revisão de resultados ({activeJob.candidates.length})
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    A classificação (Excelente, Bom, Regular, Incompleto) avalia a qualidade dos dados — não representa autorização para contato.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={importing || selectedIds.size === 0}
+                  onClick={handleImportSelected}
+                  className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  {importing
+                    ? 'Importando...'
+                    : `Importar selecionados para o CRM (${selectedIds.size})`}
+                </button>
+              </div>
+
+              <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="text-left text-xs text-slate-500 border-b border-white/[0.07]">
+                        <th className="px-4 py-3 w-10" />
+                        <th className="px-4 py-3 font-medium">Empresa · Atividade</th>
+                        <th className="px-4 py-3 font-medium">Telefone / WhatsApp</th>
+                        <th className="px-4 py-3 font-medium">Site / Redes</th>
+                        <th className="px-4 py-3 font-medium">Qualidade</th>
+                        <th className="px-4 py-3 font-medium">Validação</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/[0.05]">
+                      {activeJob.candidates.map((c: TavilyCandidate) => {
+                        const qMeta = QUALITY_META[c.data_quality];
+                        const srcHref = safeExternalUrl(c.source_url);
+                        const siteHref = safeExternalUrl(c.current_website);
+                        const isBlocked = c.duplicate_in_crm || c.duplicate_in_batch;
+                        return (
+                          <tr key={c.temp_id} className="hover:bg-white/[0.02]">
+                            <td className="px-4 py-3 align-top">
+                              <input
+                                type="checkbox"
+                                checked={selectedIds.has(c.temp_id)}
+                                disabled={c.duplicate_in_crm}
+                                onChange={() => toggleSelect(c.temp_id)}
+                              />
+                            </td>
+                            <td className="px-4 py-3 align-top max-w-xs">
+                              <div className="font-medium text-white text-xs">{c.company_name}</div>
+                              <div className="text-[11px] text-slate-400 line-clamp-2 mt-0.5">
+                                {c.activity_description || `${c.niche} em ${c.city}/${c.state}`}
+                              </div>
+                              {c.address && (
+                                <div className="text-[11px] text-slate-500 mt-0.5">{c.address}</div>
+                              )}
+                              {srcHref && (
+                                <a
+                                  href={srcHref}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex items-center gap-1 text-[11px] text-[#8EA2FF] hover:text-white mt-1"
+                                >
+                                  Fonte original
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 align-top font-mono text-xs text-slate-200">
+                              <div>{c.phone || '—'}</div>
+                              {c.whatsapp && (
+                                <div className="text-[11px] text-emerald-400 mt-0.5">
+                                  WhatsApp: {c.whatsapp}
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 align-top text-xs space-y-0.5">
+                              {siteHref ? (
+                                <a href={siteHref} target="_blank" rel="noreferrer" className="text-slate-200 hover:text-white block truncate max-w-[180px]">
+                                  {c.current_website}
+                                </a>
+                              ) : (
+                                <span className="text-slate-500 block">Sem site identificado</span>
+                              )}
+                              {c.instagram && (
+                                <span className="text-[11px] text-slate-400 block truncate max-w-[180px]">
+                                  IG: {c.instagram}
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 align-top text-xs">
+                              <span className={`font-medium ${qMeta.color}`}>{qMeta.label}</span>
+                              <div className="text-[11px] text-slate-500 max-w-[170px] mt-0.5">
+                                {c.quality_reason}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 align-top text-xs">
+                              {isBlocked ? (
+                                <span className="text-amber-300">{c.duplicate_reason || 'Duplicado'}</span>
+                              ) : (
+                                <span className="text-slate-300">Pronto p/ importar</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+          )}
+        </>
+      ) : (
+        /* Painel de Controle Tavily */
+        <div className="space-y-6">
+          {analytics && (
+            <section className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+              <div className="p-4 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+                <div className="text-xs text-slate-400">Pesquisas realizadas</div>
+                <div className="font-mono tabular-nums text-2xl font-semibold text-white mt-1">{analytics.total_searches}</div>
+              </div>
+              <div className="p-4 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+                <div className="text-xs text-slate-400">Resultados encontrados</div>
+                <div className="font-mono tabular-nums text-2xl font-semibold text-white mt-1">{analytics.total_results_found}</div>
+              </div>
+              <div className="p-4 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+                <div className="text-xs text-slate-400">Leads importados</div>
+                <div className="font-mono tabular-nums text-2xl font-semibold text-emerald-400 mt-1">{analytics.total_leads_imported}</div>
+              </div>
+              <div className="p-4 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+                <div className="text-xs text-slate-400">Créditos retornados</div>
+                <div className="font-mono tabular-nums text-xl font-semibold text-white mt-1">
+                  {analytics.credits_reported_total !== null
+                    ? analytics.credits_reported_total
+                    : 'Não informado'}
+                </div>
+              </div>
+              <div className="p-4 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+                <div className="text-xs text-slate-400">Erros / limites</div>
+                <div className="font-mono tabular-nums text-2xl font-semibold text-rose-400 mt-1">{analytics.total_errors}</div>
+              </div>
+            </section>
+          )}
+
+          {/* Limites configuráveis */}
+          <form onSubmit={handleSaveSettings} className="p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4">
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 text-[#6D85FF]" />
+              <h2 className="font-display text-base font-semibold text-white">Controle de consumo e cache</h2>
+            </div>
+            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+              <div className="space-y-1">
+                <label className="text-slate-400">Limite diário de buscas</label>
+                <input type="number" min={1} max={500} value={settings.max_searches_per_day} onChange={(e) => setSettings({ ...settings, max_searches_per_day: Number(e.target.value) })} className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono tabular-nums text-white" />
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-400">Limite mensal de buscas</label>
+                <input type="number" min={1} max={10000} value={settings.max_searches_per_month} onChange={(e) => setSettings({ ...settings, max_searches_per_month: Number(e.target.value) })} className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono tabular-nums text-white" />
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-400">Cache de consultas (min)</label>
+                <input type="number" min={0} max={1440} value={settings.cache_ttl_minutes} onChange={(e) => setSettings({ ...settings, cache_ttl_minutes: Number(e.target.value) })} className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono tabular-nums text-white" />
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-400">Concorrência máxima</label>
+                <input type="number" min={1} max={5} value={settings.max_concurrent_jobs} onChange={(e) => setSettings({ ...settings, max_concurrent_jobs: Number(e.target.value) })} className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono tabular-nums text-white" />
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <button type="submit" className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-semibold cursor-pointer">
+                <Save className="w-3.5 h-3.5" />
+                Salvar limites
+              </button>
+            </div>
+          </form>
+
+          {/* Resumo por cidade e nicho */}
+          {analytics && (
+            <div className="grid lg:grid-cols-2 gap-6">
+              <section className="p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-3">
+                <h2 className="font-display text-base font-semibold text-white">Histórico por cidade</h2>
+                <div className="divide-y divide-white/[0.05] text-xs">
+                  {analytics.by_city.length === 0 ? (
+                    <p className="py-4 text-slate-500">Nenhuma consulta Tavily registrada ainda.</p>
+                  ) : (
+                    analytics.by_city.map((row) => (
+                      <div key={row.city} className="py-2.5 flex items-center justify-between">
+                        <span className="text-slate-200">{row.city}</span>
+                        <span className="font-mono tabular-nums text-slate-400">
+                          {row.searches} buscas · {row.results} achados · {row.imported} importados
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+              <section className="p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-3">
+                <h2 className="font-display text-base font-semibold text-white">Histórico por nicho</h2>
+                <div className="divide-y divide-white/[0.05] text-xs">
+                  {analytics.by_niche.length === 0 ? (
+                    <p className="py-4 text-slate-500">Nenhuma consulta Tavily registrada ainda.</p>
+                  ) : (
+                    analytics.by_niche.map((row) => (
+                      <div key={row.niche} className="py-2.5 flex items-center justify-between">
+                        <span className="text-slate-200">{row.niche}</span>
+                        <span className="font-mono tabular-nums text-slate-400">
+                          {row.searches} buscas · {row.results} achados · {row.imported} importados
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Histórico completo */}
+      {tab !== 'keys' && (
+      <section className="p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4">
+        <div className="flex items-center gap-2">
+          <Compass className="w-4 h-4 text-[#6D85FF]" />
+          <h2 className="font-display text-base font-semibold text-white">
+            Histórico de consultas
+          </h2>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-left text-xs text-slate-500 border-b border-white/[0.06]">
+                <th className="pb-2.5 font-medium">Data e hora</th>
+                <th className="pb-2.5 font-medium">Cidade / UF</th>
+                <th className="pb-2.5 font-medium">Nicho</th>
+                <th className="pb-2.5 font-medium">Status</th>
+                <th className="pb-2.5 font-medium text-right">Achados</th>
+                <th className="pb-2.5 font-medium text-right">Importados</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/[0.05]">
+              {history.map((h) => (
+                <tr key={h.id}>
+                  <td className="py-3 pr-3 font-mono tabular-nums text-xs text-slate-400">
+                    {formatDateBR(h.created_at, true)}
+                  </td>
+                  <td className="py-3 pr-3 text-xs text-slate-200">
+                    {h.city}/{h.state}
+                  </td>
+                  <td className="py-3 pr-3 text-xs text-slate-300">
+                    {h.niche}{h.subcategory ? ` · ${h.subcategory}` : ''}
+                  </td>
+                  <td className={`py-3 pr-3 text-xs ${h.status === 'erro' || h.status === 'limite_atingido' ? 'text-rose-400' : 'text-emerald-400'}`}>
+                    {h.status || 'registrado'}
+                  </td>
+                  <td className="py-3 pr-3 text-right font-mono tabular-nums text-xs text-slate-200">
+                    {h.results_count}
+                  </td>
+                  <td className="py-3 text-right font-mono tabular-nums text-xs text-slate-200">
+                    {h.imported_count ?? 0}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      )}
+    </div>
+  );
+};

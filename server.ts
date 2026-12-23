@@ -1,0 +1,2546 @@
+import 'dotenv/config';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { createServer as createViteServer } from 'vite';
+import { z } from 'zod';
+import { getProviderEnvStatus } from './server/aiProvider.ts';
+import { ALLOWED_SALES_STAGES, GeminiService } from './server/geminiService.ts';
+import { enqueuePersistentTask, runWorkerCycle, type WorkerServiceName } from './server/agentWorkers.ts';
+import {
+  createOrEnsureEvolutionInstance,
+  fetchEvolutionQrCode,
+  getEnvBackedConnection,
+  getEvolutionEnvConfig,
+  getWhatsAppEnvStatus,
+  logoutEvolutionInstance,
+  processEvolutionWebhookPayload,
+  restartEvolutionInstance,
+  sendWhatsAppMessage,
+  startEvolutionKeepalive,
+  syncEvolutionConnectionState,
+  verifyEvolutionWebhook,
+} from './server/whatsappService.ts';
+import {
+  getBaileysQrCode,
+  logoutBaileysSession,
+  registerBaileysInboundHandler,
+  removeBaileysSession,
+  requestBaileysPairingCode,
+  restartBaileysSession,
+  startAllBaileysSessions,
+  startBaileysSession,
+  syncBaileysConnectionState,
+} from './server/baileysService.ts';
+import { enqueueTavilyJob, normalizeBrazilianPhone } from './server/tavilyService.ts';
+import { TavilyKeyManager } from './server/tavilyKeyManager.ts';
+import { getSupabaseSyncStatus, syncSnapshotToSupabase } from './server/supabaseSync.ts';
+import {
+  DEFAULT_COMPANY_ID,
+  computeOpportunityScore,
+  createSession,
+  createSlug,
+  getSupabaseAdmin,
+  getUserBySessionToken,
+  hashPassword,
+  isSupabaseMode,
+  loadDb,
+  logActivity,
+  persistDb,
+  revokeSession,
+  sanitizeUser,
+  verifyPassword,
+} from './server/store.ts';
+import type { LeadStatus, UserProfile, WhatsAppConnection } from './src/types/domain.ts';
+
+registerBaileysInboundHandler(processEvolutionWebhookPayload);
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+// Preserva corpo bruto para validação HMAC de webhooks
+app.use(
+  express.json({
+    limit: '2mb',
+    verify: (req: Request & { rawBody?: Buffer }, _res, buf) => {
+      req.rawBody = buf;
+    },
+  }),
+);
+
+interface AuthRequest extends Request {
+  user?: UserProfile;
+  sessionToken?: string;
+}
+
+const requireAuth = (req: AuthRequest, res: Response, next: NextFunction): void => {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Sessão não autenticada. Faça login para continuar.' });
+    return;
+  }
+  const token = header.slice('Bearer '.length).trim();
+  if (!token) {
+    res.status(401).json({ error: 'Token de sessão inválido.' });
+    return;
+  }
+  const user = getUserBySessionToken(token);
+  if (!user) {
+    res.status(401).json({ error: 'Sessão expirada ou inválida. Entre novamente.' });
+    return;
+  }
+  req.user = user;
+  req.sessionToken = token;
+  next();
+};
+
+const requireAdmin = (req: AuthRequest, res: Response, next: NextFunction): void => {
+  if (req.user?.role !== 'super_admin' && req.user?.role !== 'admin') {
+    res.status(403).json({ error: 'Apenas administradores podem gerenciar chaves de API.' });
+    return;
+  }
+  next();
+};
+
+const safeError = (res: Response, status: number, message: string) => {
+  res.status(status).json({ error: message });
+};
+
+const normalizePhone = (value: string) => value.replace(/\D/g, '');
+
+const isSuppressed = (identifier: string): boolean => {
+  const db = loadDb();
+  const normPhone = normalizePhone(identifier);
+  const normText = identifier.trim().toLowerCase();
+  return db.suppression_list.some((s) => {
+    const sNorm = s.identifier.trim().toLowerCase();
+    const sPhone = normalizePhone(s.identifier);
+    return sNorm === normText || (normPhone.length >= 8 && sPhone === normPhone);
+  });
+};
+
+// ============================================================================
+// SAÚDE & STATUS PÚBLICO (SEM EXPOR SEGREDOS)
+// ============================================================================
+app.get('/api/health', async (_req, res) => {
+  const envStatus = getProviderEnvStatus();
+  const db = loadDb();
+  let supabaseReachable = false;
+  if (isSupabaseMode()) {
+    try {
+      const sb = getSupabaseAdmin();
+      if (sb) {
+        const { error } = await sb.from('companies').select('id').limit(1);
+        supabaseReachable = !error;
+      }
+    } catch {
+      supabaseReachable = false;
+    }
+  }
+  res.json({
+    ok: true,
+    timestamp: new Date().toISOString(),
+    timezone: 'America/Sao_Paulo',
+    database_mode: isSupabaseMode() ? 'supabase' : 'local_persistente',
+    supabase_reachable: supabaseReachable,
+    supabase_sync: getSupabaseSyncStatus(),
+    pending_tasks: db.tasks.filter((t) => t.status === 'pendente').length,
+    failed_tasks: db.tasks.filter((t) => t.status === 'falha').length,
+    integrations: envStatus,
+  });
+});
+
+app.post('/api/system/supabase/sync', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
+  if (!isSupabaseMode()) {
+    safeError(
+      res,
+      400,
+      'Configure SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY em Settings > Secrets antes de sincronizar com o Supabase.',
+    );
+    return;
+  }
+  const status = await syncSnapshotToSupabase(loadDb());
+  res.status(status.last_error ? 207 : 200).json({ sync: status });
+});
+
+// ============================================================================
+// AUTENTICAÇÃO (BOOTSTRAP SEGURO + LOGIN + SESSÃO + RECUPERAÇÃO)
+// ============================================================================
+app.get('/api/auth/status', (_req, res) => {
+  const db = loadDb();
+  res.json({
+    initialized: db.users.length > 0,
+    bootstrap_passcode_required: Boolean(process.env.ADMIN_BOOTSTRAP_PASSCODE),
+    database_mode: isSupabaseMode() ? 'supabase' : 'local_persistente',
+  });
+});
+
+app.post('/api/auth/bootstrap', (req, res) => {
+  const schema = z.object({
+    full_name: z.string().trim().min(2).max(100),
+    email: z.string().trim().email().max(160),
+    password: z.string().min(8).max(128),
+    passcode: z.string().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Preencha nome, e-mail válido e senha com ao menos 8 caracteres.');
+    return;
+  }
+
+  const db = loadDb();
+  if (db.users.length > 0) {
+    safeError(res, 409, 'A conta de administrador já foi configurada. Utilize o login.');
+    return;
+  }
+
+  const envPass = process.env.ADMIN_BOOTSTRAP_PASSCODE;
+  if (envPass && parsed.data.passcode !== envPass) {
+    safeError(res, 403, 'Código de inicialização inválido.');
+    return;
+  }
+
+  const newUser = {
+    id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+    company_id: DEFAULT_COMPANY_ID,
+    full_name: parsed.data.full_name,
+    email: parsed.data.email.toLowerCase(),
+    role: 'super_admin' as const,
+    phone: '',
+    is_active: true,
+    password_hash: hashPassword(parsed.data.password),
+    created_at: new Date().toISOString(),
+  };
+
+  db.users.push(newUser);
+  persistDb();
+  logActivity('auth', newUser.id, 'bootstrap_admin', `Administrador inicial criado: ${newUser.email}`, newUser.full_name);
+
+  const token = createSession(newUser.id);
+  res.status(201).json({ token, user: sanitizeUser(newUser) });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const schema = z.object({
+    email: z.string().trim().email(),
+    password: z.string().min(1),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Informe e-mail e senha válidos.');
+    return;
+  }
+
+  const db = loadDb();
+  const user = db.users.find(
+    (u) => u.email.toLowerCase() === parsed.data.email.toLowerCase() && u.is_active,
+  );
+  if (!user || !verifyPassword(parsed.data.password, user.password_hash)) {
+    safeError(res, 401, 'E-mail ou senha incorretos.');
+    return;
+  }
+
+  const token = createSession(user.id);
+  logActivity('auth', user.id, 'login', `Sessão iniciada por ${user.email}`, user.full_name);
+  res.json({ token, user: sanitizeUser(user) });
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
+  res.json({ user: req.user });
+});
+
+app.post('/api/auth/logout', requireAuth, (req: AuthRequest, res) => {
+  if (req.sessionToken) revokeSession(req.sessionToken);
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/recover', (req, res) => {
+  const schema = z.object({ email: z.string().trim().email() });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Informe um e-mail válido.');
+    return;
+  }
+  const db = loadDb();
+  const exists = db.users.some((u) => u.email.toLowerCase() === parsed.data.email.toLowerCase());
+  if (exists) {
+    const code = crypto.randomInt(100000, 999999).toString();
+    db.reset_requests = db.reset_requests.filter(
+      (r) => r.email !== parsed.data.email.toLowerCase(),
+    );
+    db.reset_requests.push({
+      email: parsed.data.email.toLowerCase(),
+      code,
+      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+    });
+    persistDb();
+    logActivity('auth', null, 'recuperacao_senha', 'Solicitação de recuperação registrada (envio de e-mail requer SMTP/Supabase Auth).', 'Sistema');
+  }
+  res.json({
+    ok: true,
+    message:
+      'Se o e-mail estiver cadastrado, a solicitação foi registrada. Em produção, configure o envio via Supabase Auth.',
+  });
+});
+
+app.get('/api/users', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  res.json({ users: db.users.map(sanitizeUser) });
+});
+
+app.post('/api/users', requireAuth, (req: AuthRequest, res) => {
+  if (req.user?.role !== 'super_admin' && req.user?.role !== 'admin') {
+    safeError(res, 403, 'Apenas administradores podem adicionar membros da equipe.');
+    return;
+  }
+  const schema = z.object({
+    full_name: z.string().trim().min(2).max(100),
+    email: z.string().trim().email().max(160),
+    role: z.enum(['admin', 'manager', 'sales', 'operator', 'viewer']),
+    password: z.string().min(8).max(128),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Dados inválidos para novo usuário.');
+    return;
+  }
+  const db = loadDb();
+  if (db.users.some((u) => u.email.toLowerCase() === parsed.data.email.toLowerCase())) {
+    safeError(res, 409, 'Já existe um usuário com este e-mail.');
+    return;
+  }
+  const created = {
+    id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+    company_id: req.user.company_id,
+    full_name: parsed.data.full_name,
+    email: parsed.data.email.toLowerCase(),
+    role: parsed.data.role,
+    phone: '',
+    is_active: true,
+    password_hash: hashPassword(parsed.data.password),
+    created_at: new Date().toISOString(),
+  };
+  db.users.push(created);
+  persistDb();
+  logActivity('users', created.id, 'criacao', `Usuário adicionado: ${created.email} (${created.role})`, req.user.full_name);
+  res.status(201).json({ user: sanitizeUser(created) });
+});
+
+// ============================================================================
+// DEMONSTRAÇÃO PÚBLICA (/api/public/demos/:slug) — Somente prévia não indexada
+// ============================================================================
+app.get('/api/public/demos/:slug', (req, res) => {
+  const db = loadDb();
+  const demo = db.demonstrations.find((d) => d.slug === req.params.slug);
+  if (!demo) {
+    safeError(res, 404, 'Demonstração não encontrada ou expirada.');
+    return;
+  }
+  res.json({ demo });
+});
+
+app.post('/api/public/demos/:slug/feedback', (req, res) => {
+  const schema = z.object({
+    action: z.enum(['aprovar', 'ajustes']),
+    feedback: z.string().trim().max(1000).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Informe uma ação válida.');
+    return;
+  }
+  const db = loadDb();
+  const demo = db.demonstrations.find((d) => d.slug === req.params.slug);
+  if (!demo) {
+    safeError(res, 404, 'Demonstração não encontrada.');
+    return;
+  }
+  if (parsed.data.action === 'aprovar') {
+    demo.status = 'aprovada';
+    demo.approved_at = new Date().toISOString();
+    demo.client_feedback = parsed.data.feedback || 'Aprovado pela página demonstrativa.';
+  } else {
+    demo.status = 'ajustes_solicitados';
+    demo.client_feedback = parsed.data.feedback || 'Solicitado ajuste visual ou de informações.';
+  }
+  demo.updated_at = new Date().toISOString();
+  persistDb();
+  logActivity('demonstrations', demo.id, parsed.data.action, `Feedback externo recebido para ${demo.lead_name}`, 'Cliente (link demo)');
+  res.json({ demo });
+});
+
+// ============================================================================
+// DASHBOARD OVERVIEW
+// ============================================================================
+app.get('/api/dashboard', requireAuth, (_req, res) => {
+  const db = loadDb();
+  const activeLeads = db.leads.filter((l) => !l.deleted_at);
+  const qualifiedStatuses = new Set<LeadStatus>([
+    'qualificado',
+    'demo_pendente',
+    'demo_criada',
+    'aguardando_autorizacao',
+    'autorizado_contato',
+    'em_atendimento',
+    'proposta_enviada',
+    'em_negociacao',
+    'venda_concluida',
+  ]);
+  const negotiationStatuses = new Set<LeadStatus>([
+    'em_atendimento',
+    'proposta_enviada',
+    'em_negociacao',
+  ]);
+
+  const paidOrders = db.orders.filter((o) => o.status === 'pago');
+  const revenue = paidOrders.reduce((acc, o) => acc + o.amount, 0);
+  const completedSales = Math.max(
+    paidOrders.length,
+    activeLeads.filter((l) => l.status === 'venda_concluida').length,
+  );
+  const totalLeads = activeLeads.length;
+
+  const salesSeries = [
+    { label: 'Jul', faturamento: 250, vendas: 1 },
+    { label: 'Ago', faturamento: 500, vendas: 2 },
+    { label: 'Set', faturamento: 580, vendas: 2 },
+    { label: 'Out', faturamento: 840, vendas: 3 },
+    { label: 'Nov', faturamento: 750, vendas: 3 },
+    { label: 'Dez', faturamento: Math.round(revenue * 100) / 100, vendas: completedSales },
+  ];
+
+  const funnel = [
+    { stage: 'Novos / Análise', count: activeLeads.filter((l) => l.status === 'novo' || l.status === 'em_analise').length },
+    { stage: 'Qualificados', count: activeLeads.filter((l) => qualifiedStatuses.has(l.status)).length },
+    { stage: 'Com demonstração', count: db.demonstrations.length },
+    { stage: 'Autorizados', count: activeLeads.filter((l) => l.consent_status === 'autorizado').length },
+    { stage: 'Em negociação', count: activeLeads.filter((l) => negotiationStatuses.has(l.status)).length },
+    { stage: 'Vendas concluídas', count: completedSales },
+  ];
+
+  res.json({
+    metrics: {
+      total_leads: totalLeads,
+      qualified_leads: activeLeads.filter((l) => qualifiedStatuses.has(l.status)).length,
+      demos_created: db.demonstrations.length,
+      authorized_conversations: db.conversations.filter((c) => c.consent_status === 'autorizado').length,
+      active_negotiations: activeLeads.filter((l) => negotiationStatuses.has(l.status)).length,
+      completed_sales: completedSales,
+      revenue_brl: revenue,
+      conversion_rate_pct: totalLeads > 0 ? Number(((completedSales / totalLeads) * 100).toFixed(1)) : 0,
+    },
+    sales_series: salesSeries,
+    funnel,
+    recent_activities: db.activity_logs.slice(0, 8),
+    latest_leads: [...activeLeads].sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 6),
+    integrations: {
+      database_mode: isSupabaseMode() ? 'supabase' : 'local_persistente',
+      ...getProviderEnvStatus(),
+    },
+  });
+});
+
+// ============================================================================
+// CRM — LEADS, CONSENTIMENTOS, SUPRESSÃO, IMPORTAÇÃO
+// ============================================================================
+const leadInputSchema = z.object({
+  company_name: z.string().trim().min(2).max(160),
+  contact_name: z.string().trim().max(120).optional().default(''),
+  phone: z.string().trim().max(40).optional().default(''),
+  whatsapp: z.string().trim().max(40).optional().default(''),
+  email: z.string().trim().max(160).optional().default(''),
+  address: z.string().trim().max(240).optional().default(''),
+  neighborhood: z.string().trim().max(120).optional().default(''),
+  city: z.string().trim().min(2).max(100),
+  state: z.string().trim().min(2).max(2),
+  niche: z.string().trim().min(2).max(80),
+  category: z.string().trim().max(80).optional().default(''),
+  segment: z.enum(['food', 'servicos']).default('food'),
+  current_website: z.string().trim().max(240).optional().default(''),
+  website_status: z.enum(['confirmado_ativo', 'confirmado_inexistente', 'nao_verificado', 'em_analise']).optional().default('nao_verificado'),
+  has_digital_menu: z.boolean().nullable().optional().default(null),
+  instagram: z.string().trim().max(120).optional().default(''),
+  source_name: z.string().trim().max(120).optional().default('Cadastro manual'),
+  source_external_id: z.string().trim().max(160).optional().default(''),
+  estimated_value: z.number().min(0).max(100000).optional().default(250),
+  notes: z.string().trim().max(2000).optional().default(''),
+});
+
+app.get('/api/leads', requireAuth, (req, res) => {
+  const db = loadDb();
+  const q = String(req.query.q || '').trim().toLowerCase();
+  const niche = String(req.query.niche || '').trim();
+  const city = String(req.query.city || '').trim();
+  const status = String(req.query.status || '').trim();
+  const includeDeleted = req.query.includeDeleted === 'true';
+
+  let rows = db.leads.filter((l) => (includeDeleted ? true : !l.deleted_at));
+  if (q) {
+    rows = rows.filter(
+      (l) =>
+        l.company_name.toLowerCase().includes(q) ||
+        l.contact_name.toLowerCase().includes(q) ||
+        l.city.toLowerCase().includes(q) ||
+        l.niche.toLowerCase().includes(q) ||
+        l.whatsapp.includes(q),
+    );
+  }
+  if (niche) rows = rows.filter((l) => l.niche === niche);
+  if (city) rows = rows.filter((l) => l.city === city);
+  if (status) rows = rows.filter((l) => l.status === status);
+
+  rows.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  res.json({
+    leads: rows,
+    suppression_list: db.suppression_list,
+    consents: db.consents,
+  });
+});
+
+app.post('/api/leads', requireAuth, (req: AuthRequest, res) => {
+  const parsed = leadInputSchema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Verifique os campos obrigatórios do lead (nome da empresa, cidade, UF e nicho).');
+    return;
+  }
+  const db = loadDb();
+  const data = parsed.data;
+  const dup = db.leads.find(
+    (l) =>
+      !l.deleted_at &&
+      ((data.source_external_id && l.source_external_id === data.source_external_id) ||
+        (l.company_name.toLowerCase() === data.company_name.toLowerCase() &&
+          l.city.toLowerCase() === data.city.toLowerCase())),
+  );
+  if (dup) {
+    safeError(res, 409, `Possível duplicidade detectada: já existe "${dup.company_name}" em ${dup.city}.`);
+    return;
+  }
+
+  const scored = computeOpportunityScore(data);
+  const now = new Date().toISOString();
+  const lead = {
+    id: `lead-${crypto.randomUUID().slice(0, 8)}`,
+    company_id: req.user?.company_id || DEFAULT_COMPANY_ID,
+    ...data,
+    state: data.state.toUpperCase(),
+    status: (isSuppressed(data.whatsapp || data.email) ? 'nao_contatar' : 'novo') as LeadStatus,
+    opportunity_score: scored.score,
+    score_explanation: scored.explanation,
+    consent_status: 'pendente' as const,
+    consent_origin: 'Aguardando autorização',
+    consent_date: null,
+    history: [{ at: now, event: 'Lead cadastrado no CRM', actor: req.user?.full_name || 'Usuário' }],
+    deleted_at: null,
+    created_at: now,
+    updated_at: now,
+  };
+  db.leads.unshift(lead);
+  persistDb();
+  logActivity('leads', lead.id, 'criacao', `Lead cadastrado: ${lead.company_name} (${lead.city}/${lead.state})`, req.user?.full_name || 'Usuário');
+  res.status(201).json({ lead });
+});
+
+app.patch('/api/leads/:id', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const lead = db.leads.find((l) => l.id === req.params.id && !l.deleted_at);
+  if (!lead) {
+    safeError(res, 404, 'Lead não encontrado.');
+    return;
+  }
+  const patchSchema = leadInputSchema.partial().extend({
+    status: z
+      .enum([
+        'novo',
+        'em_analise',
+        'qualificado',
+        'demo_pendente',
+        'demo_criada',
+        'aguardando_autorizacao',
+        'autorizado_contato',
+        'em_atendimento',
+        'proposta_enviada',
+        'em_negociacao',
+        'venda_concluida',
+        'perdido',
+        'nao_contatar',
+      ])
+      .optional(),
+    note_to_add: z.string().trim().max(1000).optional(),
+  });
+  const parsed = patchSchema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Dados inválidos para atualização do lead.');
+    return;
+  }
+
+  const prevStatus = lead.status;
+  const { note_to_add, ...updates } = parsed.data;
+  Object.assign(lead, updates);
+  if (updates.state) lead.state = updates.state.toUpperCase();
+  const scored = computeOpportunityScore(lead);
+  lead.opportunity_score = scored.score;
+  lead.score_explanation = scored.explanation;
+  lead.updated_at = new Date().toISOString();
+
+  if (updates.status && updates.status !== prevStatus) {
+    lead.history.unshift({
+      at: lead.updated_at,
+      event: `Status alterado de "${prevStatus}" para "${updates.status}"`,
+      actor: req.user?.full_name || 'Usuário',
+    });
+    logActivity('leads', lead.id, 'movimentacao', `${lead.company_name}: ${prevStatus} → ${updates.status}`, req.user?.full_name || 'Usuário');
+  }
+  if (note_to_add) {
+    lead.notes = lead.notes ? `${lead.notes}\n[${new Date().toLocaleDateString('pt-BR')}] ${note_to_add}` : note_to_add;
+    lead.history.unshift({
+      at: lead.updated_at,
+      event: `Anotação adicionada`,
+      actor: req.user?.full_name || 'Usuário',
+    });
+  }
+  persistDb();
+  res.json({ lead });
+});
+
+app.delete('/api/leads/:id', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const lead = db.leads.find((l) => l.id === req.params.id && !l.deleted_at);
+  if (!lead) {
+    safeError(res, 404, 'Lead não encontrado.');
+    return;
+  }
+  lead.deleted_at = new Date().toISOString();
+  lead.updated_at = lead.deleted_at;
+  lead.history.unshift({
+    at: lead.deleted_at,
+    event: 'Exclusão lógica realizada',
+    actor: req.user?.full_name || 'Usuário',
+  });
+  persistDb();
+  logActivity('leads', lead.id, 'exclusao_logica', `Lead arquivado: ${lead.company_name}`, req.user?.full_name || 'Usuário');
+  res.json({ ok: true });
+});
+
+app.post('/api/leads/:id/consent', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    channel: z.enum(['whatsapp', 'email', 'telefone']),
+    status: z.enum(['autorizado', 'revogado']),
+    origin: z.string().trim().min(3).max(200),
+    evidence_note: z.string().trim().max(500).optional().default(''),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Informe canal, status e origem da autorização.');
+    return;
+  }
+  const db = loadDb();
+  const lead = db.leads.find((l) => l.id === req.params.id && !l.deleted_at);
+  if (!lead) {
+    safeError(res, 404, 'Lead não encontrado.');
+    return;
+  }
+  const now = new Date().toISOString();
+  const consent = {
+    id: `cons-${crypto.randomUUID().slice(0, 8)}`,
+    lead_id: lead.id,
+    channel: parsed.data.channel,
+    status: parsed.data.status,
+    origin: parsed.data.origin,
+    evidence_note: parsed.data.evidence_note,
+    recorded_at: now,
+    recorded_by: req.user?.full_name || 'Usuário',
+  };
+  db.consents.unshift(consent);
+  lead.consent_status = parsed.data.status;
+  lead.consent_origin = parsed.data.origin;
+  lead.consent_date = now;
+  lead.updated_at = now;
+  if (parsed.data.status === 'autorizado' && lead.status === 'aguardando_autorizacao') {
+    lead.status = 'autorizado_contato';
+  }
+  if (parsed.data.status === 'revogado') {
+    lead.status = 'nao_contatar';
+    const idf = lead.whatsapp || lead.email;
+    if (idf && !isSuppressed(idf)) {
+      db.suppression_list.unshift({
+        id: `sup-${crypto.randomUUID().slice(0, 8)}`,
+        identifier: idf,
+        channel: parsed.data.channel,
+        reason: `Revogação de consentimento: ${parsed.data.origin}`,
+        created_at: now,
+      });
+    }
+  }
+  lead.history.unshift({
+    at: now,
+    event: `Consentimento (${parsed.data.channel}): ${parsed.data.status} — ${parsed.data.origin}`,
+    actor: req.user?.full_name || 'Usuário',
+  });
+  // Sincroniza conversa existente
+  db.conversations
+    .filter((c) => c.lead_id === lead.id)
+    .forEach((c) => {
+      c.consent_status = parsed.data.status;
+      if (parsed.data.status === 'revogado') c.status = 'opt_out';
+      else if (c.status === 'aguardando_autorizacao') c.status = 'ia_ativa';
+    });
+  persistDb();
+  logActivity('consent', lead.id, parsed.data.status, `Consentimento ${parsed.data.status} para ${lead.company_name}`, req.user?.full_name || 'Usuário');
+  res.json({ lead, consent });
+});
+
+app.post('/api/suppression', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    identifier: z.string().trim().min(4).max(160),
+    channel: z.enum(['whatsapp', 'email', 'telefone', 'todos']),
+    reason: z.string().trim().min(3).max(300),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Informe identificador, canal e motivo.');
+    return;
+  }
+  const db = loadDb();
+  const entry = {
+    id: `sup-${crypto.randomUUID().slice(0, 8)}`,
+    ...parsed.data,
+    created_at: new Date().toISOString(),
+  };
+  db.suppression_list.unshift(entry);
+  persistDb();
+  logActivity('suppression', entry.id, 'bloqueio', `Contato adicionado à lista de supressão: ${entry.identifier}`, req.user?.full_name || 'Usuário');
+  res.status(201).json({ entry });
+});
+
+app.delete('/api/suppression/:id', requireAuth, (req, res) => {
+  const db = loadDb();
+  db.suppression_list = db.suppression_list.filter((s) => s.id !== req.params.id);
+  persistDb();
+  res.json({ ok: true });
+});
+
+// ============================================================================
+// PROSPECÇÃO DE CLIENTES (Tavily Search API + IA assíncrona via backend)
+// ============================================================================
+app.get('/api/prospecting/history', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const tavilyLogs = db.prospect_searches.filter((s) => s.provider_used.includes('Tavily'));
+  const today = new Date().toISOString().slice(0, 10);
+  const month = new Date().toISOString().slice(0, 7);
+
+  const byCityMap = new Map<string, { city: string; searches: number; results: number; imported: number }>();
+  const byNicheMap = new Map<string, { niche: string; searches: number; results: number; imported: number }>();
+  let totalCreditsReported: number | null = null;
+
+  for (const s of tavilyLogs) {
+    if (typeof s.credits_reported === 'number') {
+      totalCreditsReported = (totalCreditsReported ?? 0) + s.credits_reported;
+    }
+    const cityKey = `${s.city}/${s.state}`;
+    const cEntry = byCityMap.get(cityKey) || { city: cityKey, searches: 0, results: 0, imported: 0 };
+    cEntry.searches += 1;
+    cEntry.results += s.results_count || 0;
+    cEntry.imported += s.imported_count || 0;
+    byCityMap.set(cityKey, cEntry);
+
+    const nEntry = byNicheMap.get(s.niche) || { niche: s.niche, searches: 0, results: 0, imported: 0 };
+    nEntry.searches += 1;
+    nEntry.results += s.results_count || 0;
+    nEntry.imported += s.imported_count || 0;
+    byNicheMap.set(s.niche, nEntry);
+  }
+
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const tavilyDashboard = TavilyKeyManager.getDashboard(companyId);
+
+  res.json({
+    searches: db.prospect_searches,
+    jobs: (db.tavily_jobs || []).slice(0, 10),
+    tavily_configured: TavilyKeyManager.hasAnyConfiguredKey(companyId),
+    tavily_summary: tavilyDashboard.summary,
+    gemini_configured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+    settings: db.tavily_settings || {
+      max_searches_per_day: 30,
+      max_searches_per_month: 400,
+      cache_ttl_minutes: 15,
+      max_concurrent_jobs: 2,
+      stop_on_limit_error: true,
+    },
+    analytics: {
+      total_searches: tavilyLogs.length,
+      searches_today: tavilyLogs.filter((s) => s.created_at.slice(0, 10) === today).length,
+      searches_month: tavilyLogs.filter((s) => s.created_at.slice(0, 7) === month).length,
+      total_results_found: tavilyLogs.reduce((acc, s) => acc + (s.results_count || 0), 0),
+      total_leads_imported: tavilyLogs.reduce((acc, s) => acc + (s.imported_count || 0), 0),
+      total_errors: tavilyLogs.filter((s) => s.status === 'erro' || s.status === 'limite_atingido').length,
+      credits_reported_total: totalCreditsReported,
+      by_city: Array.from(byCityMap.values()).sort((a, b) => b.searches - a.searches),
+      by_niche: Array.from(byNicheMap.values()).sort((a, b) => b.searches - a.searches),
+    },
+  });
+});
+
+app.patch('/api/prospecting/settings', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    max_searches_per_day: z.number().int().min(1).max(500).optional(),
+    max_searches_per_month: z.number().int().min(1).max(10000).optional(),
+    cache_ttl_minutes: z.number().int().min(0).max(1440).optional(),
+    max_concurrent_jobs: z.number().int().min(1).max(5).optional(),
+    stop_on_limit_error: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Parâmetros de limite inválidos.');
+    return;
+  }
+  const db = loadDb();
+  db.tavily_settings = {
+    max_searches_per_day: 30,
+    max_searches_per_month: 400,
+    cache_ttl_minutes: 15,
+    max_concurrent_jobs: 2,
+    stop_on_limit_error: true,
+    ...db.tavily_settings,
+    ...parsed.data,
+  };
+  persistDb();
+  logActivity('prospecting', 'settings', 'limites_tavily', 'Limites da Tavily atualizados.', req.user?.full_name || 'Usuário');
+  res.json({ settings: db.tavily_settings });
+});
+
+// ============================================================================
+// GERENCIADOR DE MÚLTIPLAS API KEYS TAVILY (admin-only, mascaramento estrito)
+// ============================================================================
+app.get('/api/tavily/keys', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  res.json(TavilyKeyManager.getDashboard(companyId));
+});
+
+app.post('/api/tavily/keys', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+  const schema = z.object({
+    name: z.string().trim().min(2).max(100),
+    api_key: z.string().trim().min(10).max(260),
+    account_reference: z.string().trim().max(160).optional().default(''),
+    priority: z.number().int().min(1).max(999).optional(),
+    monthly_limit: z.number().int().min(1).max(10_000_000).nullable().optional(),
+    known_credits_available: z.number().int().min(0).max(10_000_000).nullable().optional(),
+    notes: z.string().trim().max(500).optional().default(''),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Informe nome identificador e uma API Key Tavily válida (mínimo 10 caracteres).');
+    return;
+  }
+  try {
+    const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+    const created = TavilyKeyManager.addKey(companyId, parsed.data, req.user?.full_name || 'Admin');
+    res.status(201).json({ key: created });
+  } catch (err: unknown) {
+    safeError(res, 400, err instanceof Error ? err.message : 'Erro ao cadastrar API Key Tavily.');
+  }
+});
+
+app.patch('/api/tavily/keys/:id', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+  if (req.params.id === 'env-tavily-default') {
+    safeError(res, 400, 'A chave de ambiente é gerenciada via Settings > Secrets ou Secret Manager.');
+    return;
+  }
+  const schema = z.object({
+    name: z.string().trim().min(2).max(100).optional(),
+    api_key: z.string().trim().min(10).max(260).optional(),
+    account_reference: z.string().trim().max(160).optional(),
+    priority: z.number().int().min(1).max(999).optional(),
+    is_active: z.boolean().optional(),
+    monthly_limit: z.number().int().min(1).max(10_000_000).nullable().optional(),
+    known_credits_available: z.number().int().min(0).max(10_000_000).nullable().optional(),
+    notes: z.string().trim().max(500).optional(),
+    reset_status: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Parâmetros inválidos para atualização da API Key Tavily.');
+    return;
+  }
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const updated = TavilyKeyManager.updateKey(companyId, String(req.params.id), parsed.data, req.user?.full_name || 'Admin');
+  if (!updated) {
+    safeError(res, 404, 'API Key Tavily não encontrada.');
+    return;
+  }
+  res.json({ key: updated });
+});
+
+app.post('/api/tavily/keys/:id/test', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const result = await TavilyKeyManager.testKeyConnection(companyId, String(req.params.id), req.user?.full_name || 'Admin');
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.delete('/api/tavily/keys/:id', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+  if (req.params.id === 'env-tavily-default') {
+    safeError(res, 400, 'Remova TAVILY_API_KEY diretamente nas variáveis de ambiente do servidor.');
+    return;
+  }
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const ok = TavilyKeyManager.removeKey(companyId, String(req.params.id), req.user?.full_name || 'Admin');
+  if (!ok) {
+    safeError(res, 404, 'API Key Tavily não encontrada.');
+    return;
+  }
+  res.json({ removed: true });
+});
+
+app.post('/api/prospecting/jobs', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    state: z.string().trim().min(2).max(2),
+    city: z.string().trim().min(2).max(100),
+    niche: z.string().trim().min(2).max(80),
+    subcategory: z.string().trim().max(80).optional().default(''),
+    keywords: z.string().trim().max(200).optional().default(''),
+    segment: z.enum(['food', 'servicos']),
+    max_results: z.number().int().min(1).max(20).default(10),
+    search_depth: z.enum(['basic', 'advanced']).default('advanced'),
+    require_phone: z.boolean().optional().default(false),
+    require_website: z.boolean().optional().default(false),
+    require_instagram: z.boolean().optional().default(false),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Preencha estado, cidade, nicho e parâmetros válidos.');
+    return;
+  }
+  const job = enqueueTavilyJob(parsed.data, req.user?.full_name || 'Usuário');
+  res.status(job.status === 'erro' || job.status === 'limite_atingido' ? 400 : 202).json({ job });
+});
+
+app.get('/api/prospecting/jobs/:id', requireAuth, (req, res) => {
+  const db = loadDb();
+  const job = (db.tavily_jobs || []).find((j) => j.id === req.params.id);
+  if (!job) {
+    safeError(res, 404, 'Pesquisa não encontrada.');
+    return;
+  }
+  res.json({ job });
+});
+
+app.post('/api/prospecting/import', requireAuth, (req: AuthRequest, res) => {
+  const candidateSchema = z.object({
+    source_external_id: z.string().min(1),
+    company_name: z.string().trim().min(2).max(160),
+    phone: z.string().optional().default(''),
+    whatsapp: z.string().optional().default(''),
+    address: z.string().optional().default(''),
+    neighborhood: z.string().optional().default(''),
+    city: z.string().trim().min(2).max(100),
+    state: z.string().trim().min(2).max(2),
+    cep: z.string().optional().default(''),
+    current_website: z.string().optional().default(''),
+    website_status: z.enum(['confirmado_ativo', 'confirmado_inexistente', 'nao_verificado', 'em_analise']).default('nao_verificado'),
+    instagram: z.string().optional().default(''),
+    facebook: z.string().optional().default(''),
+    niche: z.string().trim().min(2).max(80),
+    subcategory: z.string().optional().default(''),
+    segment: z.enum(['food', 'servicos']),
+    activity_description: z.string().optional().default(''),
+    source_url: z.string().optional().default(''),
+    collected_at: z.string().optional().default(''),
+    field_sources: z.record(z.string(), z.string()).optional().default({}),
+    data_quality: z.enum(['excelente', 'bom', 'regular', 'incompleto']).optional().default('regular'),
+  });
+
+  const schema = z.object({
+    job_id: z.string().optional(),
+    candidates: z.array(candidateSchema).min(1).max(50),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Selecione ao menos uma empresa válida para importação.');
+    return;
+  }
+
+  const db = loadDb();
+  let imported = 0;
+  let skipped = 0;
+  const importedIds: string[] = [];
+  const now = new Date().toISOString();
+
+  for (const item of parsed.data.candidates) {
+    const normPhone = normalizeBrazilianPhone(item.phone);
+    const normWa = normalizeBrazilianPhone(item.whatsapp);
+    const duplicate = db.leads.some(
+      (l) =>
+        !l.deleted_at &&
+        (l.source_external_id === item.source_external_id ||
+          (l.company_name.toLowerCase() === item.company_name.toLowerCase() &&
+            l.city.toLowerCase() === item.city.toLowerCase()) ||
+          (normPhone && (normalizeBrazilianPhone(l.phone) === normPhone || normalizeBrazilianPhone(l.whatsapp) === normPhone))),
+    );
+    if (duplicate) {
+      skipped += 1;
+      continue;
+    }
+
+    const scored = computeOpportunityScore({
+      current_website: item.current_website,
+      website_status: item.website_status,
+      has_digital_menu: item.segment === 'food' ? false : null,
+      phone: normPhone,
+      whatsapp: normWa,
+      instagram: item.instagram,
+      segment: item.segment,
+      niche: item.niche,
+    });
+
+    const lead = {
+      id: `lead-${crypto.randomUUID().slice(0, 8)}`,
+      company_id: req.user?.company_id || DEFAULT_COMPANY_ID,
+      company_name: item.company_name,
+      contact_name: '',
+      phone: normPhone,
+      whatsapp: normWa,
+      email: '',
+      address: item.address,
+      neighborhood: item.neighborhood,
+      city: item.city,
+      state: item.state.toUpperCase(),
+      cep: item.cep,
+      niche: item.niche,
+      subcategory: item.subcategory,
+      category: item.segment === 'food' ? 'Alimentação' : 'Serviços',
+      segment: item.segment,
+      current_website: item.current_website,
+      website_status: item.website_status,
+      has_digital_menu: item.segment === 'food' ? false : null,
+      instagram: item.instagram,
+      facebook: item.facebook,
+      source_name: 'Tavily Search API',
+      source_external_id: item.source_external_id,
+      source_url: item.source_url,
+      collected_at: item.collected_at || now,
+      field_sources: item.field_sources,
+      data_quality: item.data_quality,
+      validation_status: 'pendente' as const,
+      status: (isSuppressed(normWa || normPhone) ? 'nao_contatar' : 'novo') as LeadStatus,
+      opportunity_score: scored.score,
+      score_explanation: scored.explanation,
+      estimated_value: 250,
+      notes: item.activity_description
+        ? `Atividade identificada: ${item.activity_description}\nFonte: ${item.source_url}`
+        : `Fonte: ${item.source_url}`,
+      consent_status: 'pendente' as const,
+      consent_origin: 'Aguardando autorização (telefone público não autoriza disparo)',
+      consent_date: null,
+      history: [
+        {
+          at: now,
+          event: `Importado após revisão da pesquisa Tavily (qualidade dos dados: ${item.data_quality})`,
+          actor: req.user?.full_name || 'Usuário',
+        },
+      ],
+      deleted_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+
+    db.leads.unshift(lead);
+    imported += 1;
+    importedIds.push(item.source_external_id);
+  }
+
+  if (parsed.data.job_id) {
+    const job = (db.tavily_jobs || []).find((j) => j.id === parsed.data.job_id);
+    if (job) job.imported_count += imported;
+    const log = db.prospect_searches.find((s) => s.id === parsed.data.job_id);
+    if (log) log.imported_count = (log.imported_count || 0) + imported;
+  }
+
+  persistDb();
+  logActivity(
+    'leads',
+    parsed.data.job_id || null,
+    'importacao_tavily',
+    `Importação Tavily para o CRM: ${imported} adicionados, ${skipped} ignorados por duplicidade.`,
+    req.user?.full_name || 'Usuário',
+  );
+  res.json({ imported, skipped, imported_external_ids: importedIds });
+});
+
+// ============================================================================
+// TEMPLATES
+// ============================================================================
+app.get('/api/templates', requireAuth, (_req, res) => {
+  res.json({ templates: loadDb().templates });
+});
+
+app.post('/api/templates', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    name: z.string().trim().min(2).max(100),
+    niche: z.string().trim().min(2).max(80),
+    segment: z.enum(['food', 'servicos']),
+    accent_color: z.string().trim().regex(/^#[0-9A-Fa-f]{6}$/),
+    headline: z.string().trim().min(4).max(180),
+    subheadline: z.string().trim().min(4).max(280),
+    is_default: z.boolean().optional().default(false),
+    is_active: z.boolean().optional().default(true),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Verifique os campos do template (cor hexadecimal válida obrigatória).');
+    return;
+  }
+  const db = loadDb();
+  if (parsed.data.is_default) {
+    db.templates.forEach((t) => {
+      if (t.niche === parsed.data.niche) t.is_default = false;
+    });
+  }
+  const now = new Date().toISOString();
+  const tpl = {
+    id: `tpl-${crypto.randomUUID().slice(0, 8)}`,
+    slug: `${createSlug(parsed.data.name)}-${crypto.randomUUID().slice(0, 4)}`,
+    ...parsed.data,
+    cover_image_url: null,
+    sections: [
+      'Banner principal',
+      'Identidade visual e logotipo',
+      parsed.data.segment === 'food' ? 'Cardápio e destaques' : 'Serviços e diferenciais',
+      'Galeria de imagens',
+      'Localização e horários',
+      'Botão direto de WhatsApp',
+      'SEO local básico',
+    ],
+    offerings: [
+      { name: 'Destaque principal', description: 'Personalize com informações confirmadas da empresa.', priceLabel: 'Consultar' },
+    ],
+    seo_title_pattern: '{empresa} — {nicho} em {cidade}',
+    created_at: now,
+    updated_at: now,
+  };
+  db.templates.unshift(tpl);
+  persistDb();
+  logActivity('templates', tpl.id, 'criacao', `Template criado: ${tpl.name} (${tpl.niche})`, req.user?.full_name || 'Usuário');
+  res.status(201).json({ template: tpl });
+});
+
+app.patch('/api/templates/:id', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const tpl = db.templates.find((t) => t.id === req.params.id);
+  if (!tpl) {
+    safeError(res, 404, 'Template não encontrado.');
+    return;
+  }
+  const schema = z.object({
+    name: z.string().trim().min(2).max(100).optional(),
+    headline: z.string().trim().min(4).max(180).optional(),
+    subheadline: z.string().trim().min(4).max(280).optional(),
+    accent_color: z.string().trim().regex(/^#[0-9A-Fa-f]{6}$/).optional(),
+    is_active: z.boolean().optional(),
+    is_default: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Dados inválidos para atualizar template.');
+    return;
+  }
+  if (parsed.data.is_default) {
+    db.templates.forEach((t) => {
+      if (t.niche === tpl.niche) t.is_default = false;
+    });
+  }
+  Object.assign(tpl, parsed.data, { updated_at: new Date().toISOString() });
+  persistDb();
+  res.json({ template: tpl });
+});
+
+app.post('/api/templates/:id/duplicate', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const original = db.templates.find((t) => t.id === req.params.id);
+  if (!original) {
+    safeError(res, 404, 'Template não encontrado.');
+    return;
+  }
+  const now = new Date().toISOString();
+  const copy = {
+    ...original,
+    id: `tpl-${crypto.randomUUID().slice(0, 8)}`,
+    name: `${original.name} (Cópia)`,
+    slug: `${original.slug}-copia-${crypto.randomUUID().slice(0, 4)}`,
+    is_default: false,
+    created_at: now,
+    updated_at: now,
+  };
+  db.templates.unshift(copy);
+  persistDb();
+  res.status(201).json({ template: copy });
+});
+
+app.delete('/api/templates/:id', requireAuth, (req, res) => {
+  const db = loadDb();
+  db.templates = db.templates.filter((t) => t.id !== req.params.id);
+  persistDb();
+  res.json({ ok: true });
+});
+
+// ============================================================================
+// GERADOR AUTOMÁTICO DE DEMONSTRAÇÕES
+// ============================================================================
+app.get('/api/demos', requireAuth, (_req, res) => {
+  res.json({ demos: loadDb().demonstrations });
+});
+
+app.post('/api/demos/generate', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    lead_id: z.string().min(1),
+    template_id: z.string().min(1),
+    valid_days: z.number().min(1).max(60).optional().default(14),
+    custom_headline: z.string().trim().max(180).optional(),
+    custom_subheadline: z.string().trim().max(280).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Selecione um lead e um template válidos.');
+    return;
+  }
+  const db = loadDb();
+  const lead = db.leads.find((l) => l.id === parsed.data.lead_id && !l.deleted_at);
+  const template = db.templates.find((t) => t.id === parsed.data.template_id);
+  if (!lead || !template) {
+    safeError(res, 404, 'Lead ou template não encontrado.');
+    return;
+  }
+  const baseSlug = createSlug(lead.company_name) || 'empresa';
+  const uniqueSlug = db.demonstrations.some((d) => d.slug === baseSlug)
+    ? `${baseSlug}-${crypto.randomUUID().slice(0, 4)}`
+    : baseSlug;
+  const now = new Date().toISOString();
+  const demo = {
+    id: `demo-${crypto.randomUUID().slice(0, 8)}`,
+    lead_id: lead.id,
+    lead_name: lead.company_name,
+    template_id: template.id,
+    template_name: template.name,
+    niche: lead.niche,
+    segment: lead.segment,
+    slug: uniqueSlug,
+    public_url: `/demo/${uniqueSlug}`,
+    title: `${lead.company_name} — Prévia Demonstrativa`,
+    status: 'publicada' as const,
+    noindex: true,
+    unofficial_notice: true,
+    accent_color: template.accent_color,
+    cover_image_url: template.cover_image_url,
+    content: {
+      headline: parsed.data.custom_headline || lead.company_name,
+      subheadline: parsed.data.custom_subheadline || template.subheadline,
+      about:
+        'Demonstração não oficial criada apenas com dados confirmados do cadastro. Informações de cardápio, preços e horários devem ser validadas pelo responsável.',
+      hours: 'A confirmar com o responsável',
+      address: `${lead.address || lead.neighborhood || ''}${lead.address || lead.neighborhood ? ' — ' : ''}${lead.city}/${lead.state}`,
+      whatsapp: lead.whatsapp || lead.phone,
+      cta_label: lead.segment === 'food' ? 'Falar no WhatsApp' : 'Solicitar atendimento',
+      items: template.offerings.map((o) => ({
+        name: o.name,
+        description: `${o.description} (Ilustrativo — confirmar com a empresa.)`,
+        priceLabel: 'A confirmar',
+      })),
+    },
+    client_feedback: '',
+    expires_at: new Date(Date.now() + parsed.data.valid_days * 86_400_000).toISOString(),
+    approved_at: null,
+    created_at: now,
+    updated_at: now,
+  };
+  db.demonstrations.unshift(demo);
+  lead.status = 'demo_criada';
+  lead.updated_at = now;
+  lead.history.unshift({
+    at: now,
+    event: `Demonstração gerada (${demo.public_url})`,
+    actor: req.user?.full_name || 'Usuário',
+  });
+  persistDb();
+  logActivity('demonstrations', demo.id, 'geracao', `Site demonstrativo criado para ${lead.company_name}`, req.user?.full_name || 'Usuário');
+  res.status(201).json({ demo });
+});
+
+app.patch('/api/demos/:id', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const demo = db.demonstrations.find((d) => d.id === req.params.id);
+  if (!demo) {
+    safeError(res, 404, 'Demonstração não encontrada.');
+    return;
+  }
+  const schema = z.object({
+    status: z.enum(['rascunho', 'publicada', 'aprovada', 'ajustes_solicitados', 'expirada']).optional(),
+    headline: z.string().trim().max(180).optional(),
+    subheadline: z.string().trim().max(280).optional(),
+    hours: z.string().trim().max(160).optional(),
+    client_feedback: z.string().trim().max(1000).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Dados inválidos.');
+    return;
+  }
+  if (parsed.data.status) demo.status = parsed.data.status;
+  if (parsed.data.headline) demo.content.headline = parsed.data.headline;
+  if (parsed.data.subheadline) demo.content.subheadline = parsed.data.subheadline;
+  if (parsed.data.hours) demo.content.hours = parsed.data.hours;
+  if (parsed.data.client_feedback !== undefined) demo.client_feedback = parsed.data.client_feedback;
+  if (parsed.data.status === 'aprovada') demo.approved_at = new Date().toISOString();
+  demo.updated_at = new Date().toISOString();
+  persistDb();
+  res.json({ demo });
+});
+
+// ============================================================================
+// CENTRAL DE IA — EXCLUSIVAMENTE GOOGLE GEMINI (ANTHROPIC REMOVIDA)
+// ============================================================================
+const requireWorkerOrAuth = (req: AuthRequest, res: Response, next: NextFunction): void => {
+  const workerSecret = process.env.WORKER_AUTH_SECRET;
+  const provided = String(req.headers['x-worker-token'] || '');
+  if (workerSecret && provided) {
+    const a = Buffer.from(workerSecret);
+    const b = Buffer.from(provided);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      next();
+      return;
+    }
+    res.status(401).json({ error: 'Credencial de worker inválida.' });
+    return;
+  }
+  requireAuth(req, res, next);
+};
+
+app.get('/api/ai/config', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const envStatus = getProviderEnvStatus();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const providers = db.ai_providers
+    .filter((p) => p.provider === 'gemini')
+    .map((p) => ({
+      ...p,
+      model: GeminiService.resolveModel(p.model),
+      is_active: true,
+      configured_on_server: envStatus.gemini_configured,
+    }));
+  res.json({
+    providers,
+    agent: db.ai_agent,
+    logs: db.ai_usage_logs.slice(0, 50),
+    executions: (db.ai_agent_executions || []).filter((e) => e.company_id === companyId).slice(0, 40),
+    schedules: (db.ai_agent_schedules || []).filter((s) => s.company_id === companyId),
+    agent_logs: (db.ai_agent_logs || []).filter((l) => l.company_id === companyId).slice(0, 60),
+    handoffs: (db.human_handoffs || []).filter((h) => h.company_id === companyId).slice(0, 30),
+  });
+});
+
+app.get('/api/ai/dashboard', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const envStatus = getProviderEnvStatus();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const geminiCfg = db.ai_providers.find((p) => p.provider === 'gemini');
+  const executions = (db.ai_agent_executions || []).filter((e) => e.company_id === companyId);
+  const schedules = (db.ai_agent_schedules || []).filter((s) => s.company_id === companyId);
+  const enabledSchedules = schedules.filter((s) => s.enabled && s.run_hour);
+  const totalPromptTokens = executions.reduce((s, e) => s + e.prompt_tokens_est, 0);
+  const totalOutputTokens = executions.reduce((s, e) => s + e.output_tokens_est, 0);
+  const totalCostBrl = Number(executions.reduce((s, e) => s + e.estimated_cost_brl, 0).toFixed(4));
+  const lastExec = executions[0]?.created_at || null;
+  const nextSchedule = enabledSchedules.map((s) => `${s.run_hour} (${s.timezone})`).sort()[0] || null;
+
+  res.json({
+    agent_active: db.ai_agent.is_active,
+    scheduler_enabled: db.scheduler.enabled,
+    model: GeminiService.resolveModel(geminiCfg?.model),
+    gemini_configured: envStatus.gemini_configured,
+    worker_auth_configured: envStatus.worker_auth_configured,
+    last_execution_at: lastExec,
+    next_execution_label: nextSchedule,
+    daily_token_limit: geminiCfg?.daily_token_limit || 500000,
+    monthly_budget_brl: geminiCfg?.monthly_budget_brl || 300,
+    metrics: {
+      tasks_in_progress: db.tasks.filter((t) => t.status === 'processando').length,
+      tasks_pending: db.tasks.filter((t) => t.status === 'pendente').length,
+      tasks_done: db.tasks.filter((t) => t.status === 'concluida').length,
+      tasks_error: db.tasks.filter((t) => t.status === 'falha').length + executions.filter((e) => e.status === 'erro').length,
+      leads_researched: db.leads.filter((l) => !l.deleted_at && l.source_name.toLowerCase().includes('tavily')).length,
+      conversations_handled: db.conversations.filter((c) => (c.company_id || DEFAULT_COMPANY_ID) === companyId).length,
+      messages_sent: db.messages.filter((m) => m.direction === 'outbound' && m.delivery_status !== 'bloqueada').length,
+      proposals_generated: db.proposals.length,
+      completed_sales: db.orders.filter((o) => o.status === 'pago').length,
+      tokens_estimated_total: totalPromptTokens + totalOutputTokens,
+      estimated_cost_brl: totalCostBrl,
+    },
+    schedules,
+    executions: executions.slice(0, 30),
+    agent_logs: (db.ai_agent_logs || []).filter((l) => l.company_id === companyId).slice(0, 50),
+    open_handoffs: (db.human_handoffs || []).filter((h) => h.company_id === companyId && h.status === 'aberto').length,
+  });
+});
+
+app.patch('/api/ai/providers/:id', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const provider = db.ai_providers.find((p) => p.id === req.params.id && p.provider === 'gemini');
+  if (!provider) {
+    safeError(res, 404, 'Configuração Gemini não encontrada.');
+    return;
+  }
+  const schema = z.object({
+    model: z.string().trim().min(3).max(80).optional(),
+    daily_token_limit: z.number().min(1000).max(10000000).optional(),
+    monthly_budget_brl: z.number().min(10).max(100000).optional(),
+    max_tokens: z.number().min(128).max(8192).optional(),
+    thinking_level: z.enum(['minimal', 'low', 'medium', 'high']).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Configurações do Gemini inválidas.');
+    return;
+  }
+  if (parsed.data.model) {
+    provider.model = GeminiService.resolveModel(parsed.data.model);
+  }
+  if (parsed.data.daily_token_limit !== undefined) provider.daily_token_limit = parsed.data.daily_token_limit;
+  if (parsed.data.monthly_budget_brl !== undefined) provider.monthly_budget_brl = parsed.data.monthly_budget_brl;
+  if (parsed.data.max_tokens !== undefined) provider.max_tokens = parsed.data.max_tokens;
+  if (parsed.data.thinking_level !== undefined) provider.thinking_level = parsed.data.thinking_level;
+  provider.is_active = true;
+  persistDb();
+  logActivity('ai', provider.id, 'configuracao', `Configuração Gemini atualizada: ${provider.model}`, req.user?.full_name || 'Usuário');
+  res.json({ provider });
+});
+
+app.patch('/api/ai/agent', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    name: z.string().trim().min(2).max(80).optional(),
+    personality: z.string().trim().min(10).max(600).optional(),
+    initial_price: z.number().min(0).max(100000).optional(),
+    hosting_price: z.number().min(0).max(10000).optional(),
+    domain_price: z.number().min(0).max(10000).optional(),
+    maintenance_price: z.number().min(0).max(10000).optional(),
+    max_discount_pct: z.number().min(0).max(50).optional(),
+    is_active: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Valores inválidos na configuração do agente.');
+    return;
+  }
+  const db = loadDb();
+  Object.assign(db.ai_agent, parsed.data);
+  persistDb();
+  logActivity(
+    'ai_agent',
+    db.ai_agent.id,
+    parsed.data.is_active === false ? 'pausa' : 'atualizacao',
+    `Agente Gemini ${db.ai_agent.is_active ? 'ativo' : 'pausado'} / regras comerciais atualizadas`,
+    req.user?.full_name || 'Usuário',
+  );
+  res.json({ agent: db.ai_agent });
+});
+
+app.patch('/api/ai/schedules/:id', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    enabled: z.boolean().optional(),
+    run_hour: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+    days_of_week: z.array(z.string().min(2).max(5)).optional(),
+    cities: z.array(z.string().trim().min(2).max(80)).optional(),
+    niches: z.array(z.string().trim().min(2).max(80)).optional(),
+    lead_limit: z.number().int().min(1).max(200).optional(),
+    max_daily_runs: z.number().int().min(1).max(24).optional(),
+    allowed_contact_start: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+    allowed_contact_end: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+    auto_pause_on_error: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Parâmetros de agendamento inválidos.');
+    return;
+  }
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const sched = (db.ai_agent_schedules || []).find((s) => s.id === req.params.id && s.company_id === companyId);
+  if (!sched) {
+    safeError(res, 404, 'Agendamento não encontrado.');
+    return;
+  }
+  Object.assign(sched, parsed.data);
+  if (parsed.data.run_hour) {
+    const [hh, mm] = parsed.data.run_hour.split(':');
+    sched.cron_expression = `${Number(mm)} ${Number(hh)} * * 1-5`;
+  }
+  persistDb();
+  res.json({ schedule: sched });
+});
+
+app.post('/api/ai/execute', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    task_type: z.enum([
+      'analisar_empresa',
+      'qualificar_lead',
+      'texto_comercial',
+      'conteudo_demo',
+      'tratar_objecao',
+      'elaborar_proposta',
+      'relatorio_executivo',
+      'resposta_agente',
+      'teste_ferramentas',
+    ]),
+    prompt: z.string().trim().min(5).max(6000),
+    lead_id: z.string().optional(),
+    enable_tools: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Informe o tipo de tarefa e um prompt válido.');
+    return;
+  }
+
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const geminiCfg = db.ai_providers.find((p) => p.provider === 'gemini');
+  const lead = parsed.data.lead_id
+    ? db.leads.find((l) => l.id === parsed.data.lead_id && !l.deleted_at)
+    : null;
+
+  const leadContext = lead
+    ? `\n\nContexto confirmado do lead (ID: ${lead.id}):\nEmpresa: ${lead.company_name}\nNicho: ${lead.niche}\nCidade: ${lead.city}/${lead.state}\nSituação do site: ${lead.website_status}\nInstagram: ${lead.instagram || 'não informado'}`
+    : '';
+
+  try {
+    const result = await GeminiService.run({
+      companyId,
+      workerName: 'api_principal',
+      taskType: parsed.data.task_type,
+      prompt: `${parsed.data.prompt}${leadContext}`,
+      leadId: lead?.id || null,
+      model: geminiCfg?.model,
+      thinkingLevel: geminiCfg?.thinking_level,
+      enableTools: parsed.data.enable_tools ?? (parsed.data.task_type === 'teste_ferramentas' || parsed.data.task_type === 'elaborar_proposta'),
+      actor: req.user?.full_name || 'Usuário',
+    });
+
+    logActivity('ai', result.execution.id, parsed.data.task_type, `Execução Gemini concluída (${result.model} · ${result.toolsCalled.length} ferramentas)`, req.user?.full_name || 'Usuário');
+    res.json({
+      text: result.text,
+      tools_called: result.toolsCalled,
+      usage: db.ai_usage_logs[0],
+      execution: result.execution,
+    });
+  } catch (err: unknown) {
+    safeError(res, 502, err instanceof Error ? err.message : 'Erro ao executar Gemini.');
+  }
+});
+
+// Endpoints dos 6 workers Cloud Run / Cloud Scheduler (autenticados)
+const VALID_WORKERS = new Set<WorkerServiceName>([
+  'prospecting',
+  'qualification',
+  'demos',
+  'sales_whatsapp',
+  'follow_ups',
+  'reports',
+]);
+
+app.post('/api/workers/:worker/run', requireWorkerOrAuth, async (req: AuthRequest, res) => {
+  const worker = req.params.worker as WorkerServiceName;
+  if (!VALID_WORKERS.has(worker)) {
+    safeError(res, 400, 'Worker inválido.');
+    return;
+  }
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const actor = req.user?.full_name || 'Cloud Scheduler';
+  const result = await runWorkerCycle(worker, companyId, actor);
+  res.json(result);
+});
+
+app.post('/api/ai/run-now', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    worker: z.enum(['prospecting', 'qualification', 'demos', 'sales_whatsapp', 'follow_ups', 'reports']),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Worker inválido.');
+    return;
+  }
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const result = await runWorkerCycle(parsed.data.worker, companyId, req.user?.full_name || 'Administrador');
+  enqueuePersistentTask({
+    companyId,
+    worker: parsed.data.worker,
+    taskType: parsed.data.worker,
+    label: `Execução manual: ${parsed.data.worker}`,
+    idempotencyKey: `manual:${parsed.data.worker}:${Date.now()}`,
+  });
+  res.json(result);
+});
+
+// ============================================================================
+// CENTRAL DE WHATSAPP (BAILEYS DIRETO + EVOLUTION API — QR CODE PERSISTENTE)
+// ============================================================================
+app.get('/api/whatsapp/connections', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const stored = (db.whatsapp_connections || []).filter((c) => c.company_id === companyId);
+  const envConn = getEnvBackedConnection(companyId);
+  const list = envConn && !stored.some((c) => c.instance_name === envConn.instance_name)
+    ? [envConn, ...stored]
+    : stored;
+  res.json({
+    connections: list,
+    env_status: getWhatsAppEnvStatus(),
+    webhook_url: `${process.env.APP_URL || ''}/api/webhooks/evolution`,
+  });
+});
+
+app.post('/api/whatsapp/connections', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    business_name: z.string().trim().min(2).max(120),
+    instance_name: z.string().trim().min(2).max(64).regex(/^[a-zA-Z0-9_-]+$/, 'Use apenas letras, números, hífen ou underline.'),
+    phone_number: z.string().trim().max(30).optional().default(''),
+    connection_mode: z.enum(['evolution_api', 'baileys']).optional().default('baileys'),
+    evolution_api_url: z.string().trim().max(240).optional().default(''),
+    auto_reconnect: z.boolean().optional().default(true),
+    always_online: z.boolean().optional().default(true),
+    keepalive_interval_sec: z.number().int().min(20).max(300).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Informe nome da empresa e um nome de instância válido (apenas letras, números, - ou _).');
+    return;
+  }
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  if (!db.whatsapp_connections) db.whatsapp_connections = [];
+  const exists = db.whatsapp_connections.find(
+    (c) => c.company_id === companyId && c.instance_name === parsed.data.instance_name,
+  );
+  if (exists) {
+    safeError(res, 409, 'Este nome de instância já está cadastrado nesta empresa.');
+    return;
+  }
+
+  const mode = parsed.data.connection_mode;
+  const envCfg = getEvolutionEnvConfig();
+  const baseUrl = mode === 'evolution_api'
+    ? (parsed.data.evolution_api_url || envCfg.baseUrl || '').replace(/\/+$/, '')
+    : '';
+  const now = new Date().toISOString();
+  const conn: WhatsAppConnection = {
+    id: `waconn-${crypto.randomUUID().slice(0, 8)}`,
+    company_id: companyId,
+    business_name: parsed.data.business_name,
+    phone_number: normalizeBrazilianPhone(parsed.data.phone_number) || parsed.data.phone_number || 'Aguardando leitura QR',
+    instance_name: parsed.data.instance_name,
+    evolution_api_url: baseUrl,
+    connection_mode: mode,
+    status: 'aguardando_qr',
+    session_state: 'desconhecido',
+    webhook_status: mode === 'baileys' || envCfg.webhookSecret || envCfg.apiKey ? 'ativo' : 'pendente',
+    qr_code_base64: null,
+    pairing_code: null,
+    auto_reconnect: parsed.data.auto_reconnect,
+    always_online: parsed.data.always_online,
+    keepalive_interval_sec: parsed.data.keepalive_interval_sec ?? envCfg.keepaliveIntervalSec,
+    reconnect_attempts: 0,
+    last_qr_at: null,
+    last_ping_at: null,
+    last_error: null,
+    connected_at: null,
+    last_webhook_at: null,
+    created_at: now,
+  };
+
+  db.whatsapp_connections.unshift(conn);
+  persistDb();
+
+  let initResult = {
+    ok: false,
+    qrCode: null as string | null,
+    pairingCode: null as string | null,
+    message: 'Salva localmente. Configure EVOLUTION_API_URL e EVOLUTION_API_KEY para gerar o QR Code.',
+  };
+
+  if (mode === 'baileys') {
+    initResult = await startBaileysSession(conn);
+  } else if (baseUrl && envCfg.apiKey) {
+    initResult = await createOrEnsureEvolutionInstance(conn);
+  }
+
+  const providerLabel = mode === 'baileys' ? 'Baileys' : 'Evolution API';
+  logActivity('whatsapp', conn.id, `conexao_${mode}`, `Instância ${providerLabel} criada: ${conn.instance_name}`, req.user?.full_name || 'Usuário');
+  res.status(201).json({ connection: conn, init: initResult });
+});
+
+app.get('/api/whatsapp/connections/:id/qrcode', requireAuth, async (req: AuthRequest, res) => {
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const conn = (db.whatsapp_connections || []).find((c) => c.id === req.params.id && c.company_id === companyId);
+  if (!conn) {
+    safeError(res, 404, 'Instância não encontrada.');
+    return;
+  }
+  const qrRes = conn.connection_mode === 'baileys'
+    ? await getBaileysQrCode(conn)
+    : await fetchEvolutionQrCode(conn);
+  res.status(qrRes.ok ? 200 : 400).json({ ...qrRes, connection: conn });
+});
+
+app.post('/api/whatsapp/connections/:id/pairing-code', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    phone_number: z.string().trim().min(10).max(30),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Informe um número válido com DDI + DDD (ex.: 5599981234567).');
+    return;
+  }
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const conn = (db.whatsapp_connections || []).find((c) => c.id === req.params.id && c.company_id === companyId);
+  if (!conn) {
+    safeError(res, 404, 'Instância não encontrada.');
+    return;
+  }
+  if (conn.connection_mode !== 'baileys') {
+    safeError(res, 400, 'O código de pareamento direto está disponível apenas para instâncias Baileys.');
+    return;
+  }
+  const pairRes = await requestBaileysPairingCode(conn, parsed.data.phone_number);
+  res.status(pairRes.ok ? 200 : 400).json({ ...pairRes, connection: conn });
+});
+
+app.get('/api/whatsapp/connections/:id/status', requireAuth, async (req: AuthRequest, res) => {
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const conn = (db.whatsapp_connections || []).find((c) => c.id === req.params.id && c.company_id === companyId);
+  if (!conn) {
+    safeError(res, 404, 'Instância não encontrada.');
+    return;
+  }
+  const stRes = conn.connection_mode === 'baileys'
+    ? syncBaileysConnectionState(conn)
+    : await syncEvolutionConnectionState(conn);
+  res.json({ ...stRes, connection: conn });
+});
+
+app.post('/api/whatsapp/connections/:id/reconnect', requireAuth, async (req: AuthRequest, res) => {
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const conn = (db.whatsapp_connections || []).find((c) => c.id === req.params.id && c.company_id === companyId);
+  if (!conn) {
+    safeError(res, 404, 'Instância não encontrada.');
+    return;
+  }
+  const recRes = conn.connection_mode === 'baileys'
+    ? await restartBaileysSession(conn)
+    : await restartEvolutionInstance(conn);
+  res.status(recRes.ok ? 200 : 400).json({ ...recRes, connection: conn });
+});
+
+app.post('/api/whatsapp/connections/:id/logout', requireAuth, async (req: AuthRequest, res) => {
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const conn = (db.whatsapp_connections || []).find((c) => c.id === req.params.id && c.company_id === companyId);
+  if (!conn) {
+    safeError(res, 404, 'Instância não encontrada.');
+    return;
+  }
+  const outRes = conn.connection_mode === 'baileys'
+    ? await logoutBaileysSession(conn)
+    : await logoutEvolutionInstance(conn);
+  res.json({ ...outRes, connection: conn });
+});
+
+app.patch('/api/whatsapp/connections/:id', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    auto_reconnect: z.boolean().optional(),
+    always_online: z.boolean().optional(),
+    keepalive_interval_sec: z.number().int().min(20).max(300).optional(),
+    business_name: z.string().trim().min(2).max(120).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Parâmetros de persistência inválidos.');
+    return;
+  }
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const conn = (db.whatsapp_connections || []).find((c) => c.id === req.params.id && c.company_id === companyId);
+  if (!conn) {
+    safeError(res, 404, 'Instância não encontrada.');
+    return;
+  }
+  if (parsed.data.auto_reconnect !== undefined) conn.auto_reconnect = parsed.data.auto_reconnect;
+  if (parsed.data.always_online !== undefined) conn.always_online = parsed.data.always_online;
+  if (parsed.data.keepalive_interval_sec !== undefined) conn.keepalive_interval_sec = parsed.data.keepalive_interval_sec;
+  if (parsed.data.business_name !== undefined) conn.business_name = parsed.data.business_name;
+  persistDb();
+  res.json({ connection: conn });
+});
+
+app.delete('/api/whatsapp/connections/:id', requireAuth, async (req: AuthRequest, res) => {
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const target = (db.whatsapp_connections || []).find(
+    (c) => c.id === req.params.id && c.company_id === companyId,
+  );
+  if (target && target.connection_mode === 'baileys') {
+    await removeBaileysSession(target);
+  }
+  db.whatsapp_connections = (db.whatsapp_connections || []).filter(
+    (c) => !(c.id === req.params.id && c.company_id === companyId),
+  );
+  persistDb();
+  res.json({ ok: true });
+});
+
+app.get('/api/whatsapp/templates', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  res.json({
+    templates: (db.whatsapp_templates || []).filter((t) => t.company_id === companyId),
+  });
+});
+
+app.post('/api/whatsapp/templates', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    name: z.string().trim().min(3).max(80).regex(/^[a-z0-9_]+$/),
+    category: z.enum(['UTILITY', 'MARKETING', 'AUTHENTICATION']),
+    body_text: z.string().trim().min(10).max(1024),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Nome em minúsculas com underline e texto válido são obrigatórios.');
+    return;
+  }
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  if (!db.whatsapp_templates) db.whatsapp_templates = [];
+  const tpl = {
+    id: `tpl-wa-${crypto.randomUUID().slice(0, 6)}`,
+    company_id: companyId,
+    connection_id: null,
+    name: parsed.data.name,
+    language: 'pt_BR',
+    category: parsed.data.category,
+    status: 'pendente' as const,
+    body_text: parsed.data.body_text,
+    variables: [],
+    created_at: new Date().toISOString(),
+  };
+  db.whatsapp_templates.unshift(tpl);
+  persistDb();
+  res.status(201).json({ template: tpl });
+});
+
+app.get('/api/conversations', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const filter = String(req.query.filter || '');
+  let list = db.conversations.filter((c) => (c.company_id || DEFAULT_COMPANY_ID) === companyId);
+  if (filter === 'nao_lidas') list = list.filter((c) => c.unread_count > 0);
+  else if (filter === 'em_atendimento') list = list.filter((c) => c.status === 'ia_ativa' || c.status === 'humano');
+  else if (filter === 'aguardando_resposta') list = list.filter((c) => c.sales_stage === 'Aguardando resposta' || c.status === 'aguardando_autorizacao');
+  else if (filter === 'finalizadas') list = list.filter((c) => c.status === 'encerrada' || c.status === 'opt_out');
+  res.json({
+    conversations: [...list].sort((a, b) => b.updated_at.localeCompare(a.updated_at)),
+    whatsapp_configured: getWhatsAppEnvStatus().whatsapp_configured,
+    sales_stages: ALLOWED_SALES_STAGES,
+    env_status: getWhatsAppEnvStatus(),
+  });
+});
+
+app.get('/api/conversations/:id/messages', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const conv = db.conversations.find(
+    (c) => c.id === req.params.id && (c.company_id || DEFAULT_COMPANY_ID) === companyId,
+  );
+  if (!conv) {
+    safeError(res, 404, 'Conversa não encontrada.');
+    return;
+  }
+  conv.unread_count = 0;
+  persistDb();
+  const lead = conv.lead_id ? db.leads.find((l) => l.id === conv.lead_id) || null : null;
+  const demo = conv.lead_id ? db.demonstrations.find((d) => d.lead_id === conv.lead_id) || null : null;
+  const proposal = conv.lead_id ? db.proposals.find((p) => p.lead_id === conv.lead_id) || null : null;
+  const messages = db.messages
+    .filter((m) => m.conversation_id === conv.id)
+    .sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const followUps = (db.sales_follow_ups || []).filter(
+    (f) => f.company_id === companyId && (f.conversation_id === conv.id || (conv.lead_id && f.lead_id === conv.lead_id)),
+  );
+  res.json({ conversation: conv, lead, demo, proposal, messages, follow_ups: followUps });
+});
+
+app.post('/api/conversations/:id/messages', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    body: z.string().trim().min(1).max(2000),
+    sender_type: z.enum(['human', 'ai_agent']).default('human'),
+    message_type: z.enum(['text', 'image', 'document', 'link', 'template']).default('text'),
+    media_url: z.string().trim().url().optional(),
+    template_name: z.string().trim().max(80).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Mensagem ou anexo inválido.');
+    return;
+  }
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const result = await sendWhatsAppMessage({
+    companyId,
+    conversationId: req.params.id,
+    senderType: parsed.data.sender_type,
+    messageType: parsed.data.message_type,
+    body: parsed.data.body,
+    mediaUrl: parsed.data.media_url,
+    templateName: parsed.data.template_name,
+  });
+  if (!result.ok && result.statusCode) {
+    safeError(res, result.statusCode, result.error || 'Envio bloqueado.');
+    return;
+  }
+  res.status(result.ok ? 201 : 502).json({
+    message: result.message,
+    delivery_status: result.delivery_status,
+    external_api_sent: result.external_api_sent,
+    warning: result.error || null,
+  });
+});
+
+app.patch('/api/conversations/:id/status', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    status: z.enum(['aguardando_autorizacao', 'ia_ativa', 'humano', 'pausada', 'encerrada', 'opt_out']).optional(),
+    sales_stage: z.string().trim().max(80).optional(),
+    agent_enabled: z.boolean().optional(),
+    auto_messages_paused: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Status inválido.');
+    return;
+  }
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const conv = db.conversations.find(
+    (c) => c.id === req.params.id && (c.company_id || DEFAULT_COMPANY_ID) === companyId,
+  );
+  if (!conv) {
+    safeError(res, 404, 'Conversa não encontrada.');
+    return;
+  }
+  if (parsed.data.status) conv.status = parsed.data.status;
+  if (parsed.data.sales_stage) conv.sales_stage = parsed.data.sales_stage;
+  if (parsed.data.agent_enabled !== undefined) conv.agent_enabled = parsed.data.agent_enabled;
+  if (parsed.data.auto_messages_paused !== undefined) conv.auto_messages_paused = parsed.data.auto_messages_paused;
+
+  if (parsed.data.status === 'humano') {
+    conv.agent_enabled = false;
+  } else if (parsed.data.status === 'ia_ativa') {
+    conv.agent_enabled = true;
+    conv.auto_messages_paused = false;
+  } else if (parsed.data.status === 'opt_out') {
+    conv.consent_status = 'revogado';
+    conv.agent_enabled = false;
+    conv.auto_messages_paused = true;
+    if (!isSuppressed(conv.whatsapp)) {
+      db.suppression_list.unshift({
+        id: `sup-${crypto.randomUUID().slice(0, 8)}`,
+        identifier: conv.whatsapp,
+        channel: 'whatsapp',
+        reason: 'Opt-out registrado na Central de WhatsApp',
+        created_at: new Date().toISOString(),
+      });
+    }
+  }
+  conv.updated_at = new Date().toISOString();
+  persistDb();
+  logActivity('conversations', conv.id, 'status', `Atendimento de ${conv.lead_name} alterado para "${conv.status}"`, req.user?.full_name || 'Usuário');
+  res.json({ conversation: conv });
+});
+
+app.get('/api/follow-ups', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  res.json({ follow_ups: (db.sales_follow_ups || []).filter((f) => f.company_id === companyId) });
+});
+
+app.post('/api/follow-ups', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    lead_id: z.string().min(1),
+    conversation_id: z.string().nullable().optional(),
+    follow_up_type: z.enum([
+      'lembrete_retorno',
+      'continuacao_negociacao',
+      'reenvio_proposta',
+      'confirmacao_interesse',
+      'encerramento',
+    ]),
+    scheduled_for: z.string().min(10),
+    message_hint: z.string().trim().max(400).default(''),
+    template_name: z.string().trim().max(80).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Dados do acompanhamento inválidos.');
+    return;
+  }
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const lead = db.leads.find((l) => l.id === parsed.data.lead_id && !l.deleted_at);
+  if (!lead) {
+    safeError(res, 404, 'Lead não encontrado.');
+    return;
+  }
+  if (!db.sales_follow_ups) db.sales_follow_ups = [];
+  const blocked = lead.consent_status !== 'autorizado';
+  const fu = {
+    id: `fu-${crypto.randomUUID().slice(0, 8)}`,
+    company_id: companyId,
+    lead_id: lead.id,
+    lead_name: lead.company_name,
+    conversation_id: parsed.data.conversation_id || null,
+    follow_up_type: parsed.data.follow_up_type,
+    scheduled_for: parsed.data.scheduled_for,
+    message_hint: parsed.data.message_hint,
+    template_name: parsed.data.template_name,
+    status: blocked ? ('bloqueado_conformidade' as const) : ('agendado' as const),
+    block_reason: blocked ? 'Lead sem consentimento autorizado para envio proativo.' : null,
+    created_by: req.user?.full_name || 'Usuário',
+    created_at: new Date().toISOString(),
+    executed_at: null,
+  };
+  db.sales_follow_ups.unshift(fu);
+  persistDb();
+  res.status(201).json({ follow_up: fu });
+});
+
+app.get('/api/handoffs', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  res.json({ handoffs: (db.human_handoffs || []).filter((h) => h.company_id === companyId) });
+});
+
+app.patch('/api/handoffs/:id', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({ status: z.enum(['aberto', 'assumido', 'resolvido']) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Status inválido.');
+    return;
+  }
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const h = (db.human_handoffs || []).find((x) => x.id === req.params.id && x.company_id === companyId);
+  if (!h) {
+    safeError(res, 404, 'Solicitação não encontrada.');
+    return;
+  }
+  h.status = parsed.data.status;
+  if (parsed.data.status === 'assumido') h.assigned_to = req.user?.full_name || 'Equipe';
+  if (parsed.data.status === 'resolvido') h.resolved_at = new Date().toISOString();
+  persistDb();
+  res.json({ handoff: h });
+});
+
+// Webhook Evolution API (QR Code, status de conexão persistente, mensagens e opt-out)
+app.post('/api/webhooks/evolution', async (req, res) => {
+  const queryToken = typeof req.query.token === 'string' ? req.query.token : undefined;
+  if (!verifyEvolutionWebhook(req.headers, queryToken)) {
+    res.sendStatus(401);
+    return;
+  }
+  try {
+    const stats = await processEvolutionWebhookPayload(req.body);
+    res.status(200).json({ ok: true, ...stats });
+  } catch (err) {
+    console.error('Erro ao processar webhook Evolution API:', err);
+    res.sendStatus(500);
+  }
+});
+
+// ============================================================================
+// VENDAS, PROPOSTAS, PEDIDOS, PAGAMENTOS (Webhook HMAC) E CLIENTES
+// ============================================================================
+app.get('/api/commerce', requireAuth, (_req, res) => {
+  const db = loadDb();
+  res.json({
+    proposals: db.proposals,
+    orders: db.orders,
+    payments: db.payments,
+    clients: db.clients,
+  });
+});
+
+app.post('/api/proposals', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    lead_id: z.string().min(1),
+    demonstration_id: z.string().nullable().optional(),
+    title: z.string().trim().min(4).max(160),
+    setup_fee: z.number().min(0).max(100000),
+    hosting_fee: z.number().min(0).max(10000),
+    domain_fee: z.number().min(0).max(10000),
+    maintenance_fee: z.number().min(0).max(10000),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Verifique os valores e título da proposta.');
+    return;
+  }
+  const db = loadDb();
+  const lead = db.leads.find((l) => l.id === parsed.data.lead_id && !l.deleted_at);
+  if (!lead) {
+    safeError(res, 404, 'Lead não encontrado.');
+    return;
+  }
+  const total_initial = Number(
+    (
+      parsed.data.setup_fee +
+      parsed.data.hosting_fee +
+      parsed.data.domain_fee +
+      parsed.data.maintenance_fee
+    ).toFixed(2),
+  );
+  const prop = {
+    id: `prop-${crypto.randomUUID().slice(0, 8)}`,
+    lead_id: lead.id,
+    lead_name: lead.company_name,
+    demonstration_id: parsed.data.demonstration_id || null,
+    title: parsed.data.title,
+    setup_fee: parsed.data.setup_fee,
+    hosting_fee: parsed.data.hosting_fee,
+    domain_fee: parsed.data.domain_fee,
+    maintenance_fee: parsed.data.maintenance_fee,
+    total_initial,
+    status: 'enviada' as const,
+    valid_until: new Date(Date.now() + 10 * 86_400_000).toISOString(),
+    created_at: new Date().toISOString(),
+  };
+  db.proposals.unshift(prop);
+  lead.status = 'proposta_enviada';
+  lead.updated_at = prop.created_at;
+  persistDb();
+  logActivity('proposals', prop.id, 'criacao', `Proposta criada para ${lead.company_name} (R$ ${total_initial.toFixed(2)})`, req.user?.full_name || 'Usuário');
+  res.status(201).json({ proposal: prop });
+});
+
+app.post('/api/orders/from-proposal', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({ proposal_id: z.string().min(1) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Proposta inválida.');
+    return;
+  }
+  const db = loadDb();
+  const prop = db.proposals.find((p) => p.id === parsed.data.proposal_id);
+  if (!prop) {
+    safeError(res, 404, 'Proposta não encontrada.');
+    return;
+  }
+  const num = `PED-${new Date().getFullYear()}-${String(db.orders.length + 1).padStart(3, '0')}`;
+  const order = {
+    id: `ord-${crypto.randomUUID().slice(0, 8)}`,
+    order_number: num,
+    proposal_id: prop.id,
+    lead_id: prop.lead_id,
+    lead_name: prop.lead_name,
+    client_id: null,
+    amount: prop.total_initial,
+    status: 'aguardando_pagamento' as const,
+    checkout_url: `https://checkout.agenciadigital.exemplo/${num}`,
+    contract_accepted_at: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+  db.orders.unshift(order);
+  prop.status = 'aceita';
+  persistDb();
+  logActivity('orders', order.id, 'criacao', `Pedido ${order.order_number} gerado (aguardando confirmação do webhook)`, req.user?.full_name || 'Usuário');
+  res.status(201).json({ order });
+});
+
+// Webhook seguro de pagamentos (NÃO marca pedido pago por simples retorno do navegador)
+app.post('/api/webhooks/payments', (req: Request & { rawBody?: Buffer }, res) => {
+  const secret = process.env.PAYMENT_WEBHOOK_SECRET;
+  if (!secret) {
+    safeError(res, 503, 'PAYMENT_WEBHOOK_SECRET não configurado no servidor.');
+    return;
+  }
+  const sigHeader = String(req.headers['x-webhook-signature'] || '');
+  const expected = crypto
+    .createHmac('sha256', secret)
+    .update(req.rawBody || Buffer.from(''))
+    .digest('hex');
+  const sigBuf = Buffer.from(sigHeader);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    safeError(res, 401, 'Assinatura de webhook inválida.');
+    return;
+  }
+
+  const schema = z.object({
+    order_number: z.string().min(1),
+    external_payment_id: z.string().min(1),
+    idempotency_key: z.string().min(1),
+    method: z.enum(['pix', 'cartao', 'boleto']),
+    amount: z.number().positive(),
+    event: z.enum(['payment.confirmed', 'payment.failed', 'payment.refunded']),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Payload de pagamento inválido.');
+    return;
+  }
+  const db = loadDb();
+  if (db.payments.some((p) => p.idempotency_key === parsed.data.idempotency_key)) {
+    res.json({ ok: true, duplicate: true });
+    return;
+  }
+  const order = db.orders.find((o) => o.order_number === parsed.data.order_number);
+  if (!order) {
+    safeError(res, 404, 'Pedido não encontrado.');
+    return;
+  }
+  const now = new Date().toISOString();
+  const confirmed = parsed.data.event === 'payment.confirmed';
+  const payment = {
+    id: `pay-${crypto.randomUUID().slice(0, 8)}`,
+    order_id: order.id,
+    order_number: order.order_number,
+    provider: 'webhook_gateway',
+    external_payment_id: parsed.data.external_payment_id,
+    idempotency_key: parsed.data.idempotency_key,
+    method: parsed.data.method,
+    amount: parsed.data.amount,
+    status: confirmed ? ('confirmado' as const) : ('falha' as const),
+    receipt_code: `COMP-${new Date().getFullYear()}-${String(db.payments.length + 1).padStart(4, '0')}`,
+    confirmed_at: confirmed ? now : null,
+    created_at: now,
+  };
+  db.payments.unshift(payment);
+  if (confirmed) {
+    order.status = 'pago';
+    order.updated_at = now;
+    const lead = db.leads.find((l) => l.id === order.lead_id);
+    if (lead) {
+      lead.status = 'venda_concluida';
+      lead.updated_at = now;
+      if (!db.clients.some((c) => c.lead_id === lead.id)) {
+        const client = {
+          id: `cli-${crypto.randomUUID().slice(0, 8)}`,
+          lead_id: lead.id,
+          name: lead.company_name,
+          contact_name: lead.contact_name,
+          email: lead.email,
+          whatsapp: lead.whatsapp,
+          niche: lead.niche,
+          city: lead.city,
+          state: lead.state,
+          monthly_fee: 39.9,
+          status: 'implantacao' as const,
+          created_at: now,
+        };
+        db.clients.unshift(client);
+        order.client_id = client.id;
+      }
+    }
+    logActivity('payments', payment.id, 'confirmado', `Pagamento confirmado via webhook para ${order.order_number}`, 'Webhook HMAC');
+  }
+  persistDb();
+  res.json({ ok: true, payment });
+});
+
+// ============================================================================
+// HOSPEDAGEM, HOSTINGER & SUPORTE
+// ============================================================================
+app.get('/api/hosting', requireAuth, (_req, res) => {
+  const db = loadDb();
+  res.json({
+    sites: db.hosting_sites,
+    tickets: db.tickets,
+    sftp_configured: Boolean(process.env.HOSTINGER_SFTP_HOST && process.env.HOSTINGER_SFTP_USER),
+  });
+});
+
+app.post('/api/hosting', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    site_name: z.string().trim().min(2).max(120),
+    client_name: z.string().trim().min(2).max(120),
+    hostname: z.string().trim().min(4).max(180),
+    domain_type: z.enum(['principal', 'subdominio', 'demonstracao']),
+    deploy_mode: z.enum(['sftp', 'ftp', 'manual']),
+    remote_path: z.string().trim().max(200).optional().default('/public_html/'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Informe os dados do domínio e hospedagem corretamente.');
+    return;
+  }
+  const db = loadDb();
+  const site = {
+    id: `host-${crypto.randomUUID().slice(0, 8)}`,
+    client_id: null,
+    ...parsed.data,
+    provider: 'Hostinger',
+    status: 'preparando' as const,
+    dns_verified: false,
+    ssl_status: 'pendente' as const,
+    last_deploy_at: null,
+    last_backup_at: null,
+    created_at: new Date().toISOString(),
+  };
+  db.hosting_sites.unshift(site);
+  persistDb();
+  logActivity('hosting', site.id, 'criacao', `Site registrado na Hostinger: ${site.hostname}`, req.user?.full_name || 'Usuário');
+  res.status(201).json({ site });
+});
+
+app.patch('/api/hosting/:id', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const site = db.hosting_sites.find((s) => s.id === req.params.id);
+  if (!site) {
+    safeError(res, 404, 'Site não encontrado.');
+    return;
+  }
+  const schema = z.object({
+    status: z.enum(['preparando', 'publicado', 'manutencao', 'expirado', 'erro']).optional(),
+    dns_verified: z.boolean().optional(),
+    ssl_status: z.enum(['pendente', 'ativo', 'expirando', 'erro']).optional(),
+    action: z.enum(['registrar_backup', 'registrar_deploy']).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Atualização inválida.');
+    return;
+  }
+  const now = new Date().toISOString();
+  if (parsed.data.status) site.status = parsed.data.status;
+  if (parsed.data.dns_verified !== undefined) site.dns_verified = parsed.data.dns_verified;
+  if (parsed.data.ssl_status) site.ssl_status = parsed.data.ssl_status;
+  if (parsed.data.action === 'registrar_backup') site.last_backup_at = now;
+  if (parsed.data.action === 'registrar_deploy') {
+    site.last_deploy_at = now;
+    site.status = 'publicado';
+  }
+  persistDb();
+  res.json({ site });
+});
+
+app.post('/api/tickets', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    client_name: z.string().trim().min(2).max(120),
+    subject: z.string().trim().min(4).max(200),
+    priority: z.enum(['baixa', 'media', 'alta', 'urgente']),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Dados inválidos para chamado.');
+    return;
+  }
+  const db = loadDb();
+  const ticket = {
+    id: `tkt-${crypto.randomUUID().slice(0, 8)}`,
+    ...parsed.data,
+    status: 'aberto' as const,
+    created_at: new Date().toISOString(),
+  };
+  db.tickets.unshift(ticket);
+  persistDb();
+  res.status(201).json({ ticket });
+});
+
+// ============================================================================
+// AUTOMAÇÃO 24H, FILAS, AGENDADOR E CONFIGURAÇÕES
+// ============================================================================
+app.get('/api/automation', requireAuth, (_req, res) => {
+  const db = loadDb();
+  res.json({
+    tasks: db.tasks,
+    scheduler: db.scheduler,
+    activity_logs: db.activity_logs.slice(0, 50),
+    system_settings: db.system_settings,
+    integrations: {
+      database_mode: isSupabaseMode() ? 'supabase' : 'local_persistente',
+      ...getProviderEnvStatus(),
+    },
+  });
+});
+
+app.patch('/api/automation/scheduler', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    enabled: z.boolean().optional(),
+    days: z.array(z.string()).optional(),
+    start_hour: z.string().optional(),
+    end_hour: z.string().optional(),
+    daily_limit: z.number().min(1).max(500).optional(),
+    max_concurrent_tasks: z.number().min(1).max(10).optional(),
+    service_hours_note: z.string().max(400).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Configurações de agendador inválidas.');
+    return;
+  }
+  const db = loadDb();
+  Object.assign(db.scheduler, parsed.data);
+  persistDb();
+  logActivity('automation', 'scheduler', 'atualizacao', `Agendador ${db.scheduler.enabled ? 'ativado' : 'pausado'}`, req.user?.full_name || 'Usuário');
+  res.json({ scheduler: db.scheduler });
+});
+
+app.post('/api/automation/tasks', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    task_type: z.enum(['qualificacao', 'expiracao_demos', 'relatorio', 'atualizacao_leads']),
+    label: z.string().trim().min(4).max(160),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Informe tipo e descrição da tarefa.');
+    return;
+  }
+  const db = loadDb();
+  const task = {
+    id: `task-${crypto.randomUUID().slice(0, 8)}`,
+    task_type: parsed.data.task_type,
+    label: parsed.data.label,
+    status: 'pendente' as const,
+    attempts: 0,
+    max_attempts: 3,
+    next_run_at: new Date().toISOString(),
+    last_error: null,
+    created_at: new Date().toISOString(),
+  };
+  db.tasks.unshift(task);
+  persistDb();
+  res.status(201).json({ task });
+});
+
+app.post('/api/automation/tasks/:id/run', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const task = db.tasks.find((t) => t.id === req.params.id);
+  if (!task) {
+    safeError(res, 404, 'Tarefa não encontrada.');
+    return;
+  }
+  task.attempts += 1;
+  if (task.task_type === 'qualificacao') {
+    db.leads
+      .filter((l) => !l.deleted_at)
+      .forEach((lead) => {
+        const s = computeOpportunityScore(lead);
+        lead.opportunity_score = s.score;
+        lead.score_explanation = s.explanation;
+      });
+  } else if (task.task_type === 'expiracao_demos') {
+    const now = Date.now();
+    db.demonstrations.forEach((d) => {
+      if (d.status !== 'aprovada' && new Date(d.expires_at).getTime() < now) {
+        d.status = 'expirada';
+      }
+    });
+  }
+  task.status = 'concluida';
+  task.last_error = null;
+  persistDb();
+  logActivity('automation', task.id, 'execucao', `Tarefa concluída: ${task.label}`, req.user?.full_name || 'Usuário');
+  res.json({ task });
+});
+
+app.patch('/api/settings', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    agency_name: z.string().trim().min(2).max(120).optional(),
+    default_demo_domain: z.string().trim().min(4).max(160).optional(),
+    whatsapp_business_number: z.string().trim().max(30).optional(),
+    payment_provider_name: z.string().trim().max(120).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Configurações inválidas.');
+    return;
+  }
+  const db = loadDb();
+  Object.assign(db.system_settings, parsed.data);
+  persistDb();
+  logActivity('settings', 'system', 'atualizacao', 'Configurações gerais atualizadas', req.user?.full_name || 'Usuário');
+  res.json({ system_settings: db.system_settings });
+});
+
+// ============================================================================
+// RELATÓRIOS
+// ============================================================================
+app.get('/api/reports', requireAuth, (_req, res) => {
+  const db = loadDb();
+  const activeLeads = db.leads.filter((l) => !l.deleted_at);
+  const byNicheMap = new Map<string, number>();
+  const byCityMap = new Map<string, number>();
+  activeLeads.forEach((l) => {
+    byNicheMap.set(l.niche, (byNicheMap.get(l.niche) || 0) + 1);
+    byCityMap.set(`${l.city}/${l.state}`, (byCityMap.get(`${l.city}/${l.state}`) || 0) + 1);
+  });
+  res.json({
+    by_niche: Array.from(byNicheMap.entries()).map(([name, total]) => ({ name, total })),
+    by_city: Array.from(byCityMap.entries()).map(([name, total]) => ({ name, total })),
+    ai_cost_total_brl: Number(
+      db.ai_usage_logs.reduce((acc, l) => acc + l.estimated_cost_brl, 0).toFixed(4),
+    ),
+    ai_calls_count: db.ai_usage_logs.length,
+    total_revenue_brl: db.orders.filter((o) => o.status === 'pago').reduce((a, o) => a + o.amount, 0),
+    pending_revenue_brl: db.orders.filter((o) => o.status === 'aguardando_pagamento').reduce((a, o) => a + o.amount, 0),
+    consent_rate_pct:
+      activeLeads.length > 0
+        ? Number(((activeLeads.filter((l) => l.consent_status === 'autorizado').length / activeLeads.length) * 100).toFixed(1))
+        : 0,
+  });
+});
+
+// Fallback JSON para rotas /api desconhecidas
+app.use('/api', (_req, res) => {
+  safeError(res, 404, 'Rota de API não encontrada.');
+});
+
+// ============================================================================
+// SERVIDOR VITE (DEV) OU ESTÁTICO (PRODUÇÃO)
+// ============================================================================
+async function startServer() {
+  loadDb();
+  const isProd = process.env.NODE_ENV === 'production';
+  const port = Number(process.env.PORT || 3000);
+
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`Agência Digital IA ativa em http://localhost:${port}`);
+    startEvolutionKeepalive();
+    startAllBaileysSessions();
+    if (isSupabaseMode()) {
+      void syncSnapshotToSupabase(loadDb()).then((st) => {
+        if (st.last_error) {
+          console.error('Supabase sync inicial com alertas:', st.last_error, st.table_errors);
+        } else {
+          console.log(`Supabase sync inicial concluído: ${st.tables_synced} tabelas, ${st.rows_upserted} registros.`);
+        }
+      });
+    }
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Falha ao iniciar servidor:', err);
+  process.exit(1);
+});

@@ -1,0 +1,818 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Kanban,
+  Plus,
+  Search,
+  ShieldBan,
+  ShieldCheck,
+  Table as TableIcon,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { apiRequest } from '../lib/api';
+import {
+  ALL_NICHES,
+  BRAZIL_STATES,
+  FOOD_NICHES,
+  LEAD_STATUS_LABELS,
+  LEAD_STATUS_ORDER,
+  LEAD_STATUS_TONE,
+  WEBSITE_STATUS_LABELS,
+  formatBRL,
+  formatDateBR,
+} from '../lib/formatters';
+import type { Lead, LeadStatus, SuppressionEntry } from '../types/domain';
+
+interface LeadsCrmViewProps {
+  onDataChanged: () => void;
+  defaultFilterStatus?: string;
+  heading?: string;
+}
+
+export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
+  onDataChanged,
+  defaultFilterStatus = '',
+  heading = 'CRM e gerenciamento de leads',
+}) => {
+  const [leads, setLeads] = useState<Lead[]>([]);
+  const [suppression, setSuppression] = useState<SuppressionEntry[]>([]);
+  const [viewMode, setViewMode] = useState<'table' | 'kanban' | 'suppression'>('table');
+  const [search, setSearch] = useState('');
+  const [nicheFilter, setNicheFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState(defaultFilterStatus);
+  const [sortBy, setSortBy] = useState<'updated' | 'score' | 'name'>('updated');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  const [createOpen, setCreateOpen] = useState(false);
+  const [selectedLead, setSelectedLead] = useState<Lead | null>(null);
+  const [noteText, setNoteText] = useState('');
+  const [consentOrigin, setConsentOrigin] = useState('');
+  const [supIdentifier, setSupIdentifier] = useState('');
+  const [supReason, setSupReason] = useState('');
+
+  const [form, setForm] = useState({
+    company_name: '',
+    contact_name: '',
+    phone: '',
+    whatsapp: '',
+    email: '',
+    address: '',
+    neighborhood: '',
+    city: '',
+    state: 'SP',
+    niche: 'Pizzaria',
+    current_website: '',
+    website_status: 'nao_verificado' as Lead['website_status'],
+    instagram: '',
+    notes: '',
+  });
+
+  const loadLeads = () => {
+    setLoading(true);
+    apiRequest<{ leads: Lead[]; suppression_list: SuppressionEntry[] }>('/api/leads')
+      .then((res) => {
+        setLeads(res.leads);
+        setSuppression(res.suppression_list);
+        if (selectedLead) {
+          const updated = res.leads.find((l) => l.id === selectedLead.id) || null;
+          setSelectedLead(updated);
+        }
+      })
+      .catch((err: unknown) =>
+        setError(err instanceof Error ? err.message : 'Erro ao carregar leads.'),
+      )
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    loadLeads();
+  }, []);
+
+  const filteredLeads = useMemo(() => {
+    let rows = [...leads];
+    const q = search.trim().toLowerCase();
+    if (q) {
+      rows = rows.filter(
+        (l) =>
+          l.company_name.toLowerCase().includes(q) ||
+          l.contact_name.toLowerCase().includes(q) ||
+          l.city.toLowerCase().includes(q) ||
+          l.niche.toLowerCase().includes(q),
+      );
+    }
+    if (nicheFilter) rows = rows.filter((l) => l.niche === nicheFilter);
+    if (statusFilter) rows = rows.filter((l) => l.status === statusFilter);
+    if (sortBy === 'score') rows.sort((a, b) => b.opportunity_score - a.opportunity_score);
+    else if (sortBy === 'name') rows.sort((a, b) => a.company_name.localeCompare(b.company_name));
+    else rows.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    return rows;
+  }, [leads, search, nicheFilter, statusFilter, sortBy]);
+
+  const handleCreateLead = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    try {
+      const segment = (FOOD_NICHES as readonly string[]).includes(form.niche) ? 'food' : 'servicos';
+      await apiRequest('/api/leads', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...form,
+          segment,
+          category: segment === 'food' ? 'Alimentação' : 'Serviços',
+        }),
+      });
+      setCreateOpen(false);
+      setForm({
+        company_name: '',
+        contact_name: '',
+        phone: '',
+        whatsapp: '',
+        email: '',
+        address: '',
+        neighborhood: '',
+        city: '',
+        state: 'SP',
+        niche: 'Pizzaria',
+        current_website: '',
+        website_status: 'nao_verificado',
+        instagram: '',
+        notes: '',
+      });
+      setFeedback('Lead cadastrado com sucesso.');
+      loadLeads();
+      onDataChanged();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao criar lead.');
+    }
+  };
+
+  const handleStatusChange = async (leadId: string, status: LeadStatus) => {
+    try {
+      await apiRequest(`/api/leads/${leadId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      loadLeads();
+      onDataChanged();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao alterar etapa.');
+    }
+  };
+
+  const handleAddNote = async () => {
+    if (!selectedLead || !noteText.trim()) return;
+    try {
+      await apiRequest(`/api/leads/${selectedLead.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ note_to_add: noteText.trim() }),
+      });
+      setNoteText('');
+      loadLeads();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao salvar anotação.');
+    }
+  };
+
+  const handleConsent = async (status: 'autorizado' | 'revogado') => {
+    if (!selectedLead || !consentOrigin.trim()) {
+      setError('Informe a origem da autorização ou revogação.');
+      return;
+    }
+    try {
+      await apiRequest(`/api/leads/${selectedLead.id}/consent`, {
+        method: 'POST',
+        body: JSON.stringify({
+          channel: 'whatsapp',
+          status,
+          origin: consentOrigin.trim(),
+        }),
+      });
+      setConsentOrigin('');
+      setFeedback(
+        status === 'autorizado'
+          ? 'Autorização de contato registrada.'
+          : 'Revogação registrada e contato adicionado à supressão.',
+      );
+      loadLeads();
+      onDataChanged();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao registrar consentimento.');
+    }
+  };
+
+  const handleSoftDelete = async (leadId: string) => {
+    try {
+      await apiRequest(`/api/leads/${leadId}`, { method: 'DELETE' });
+      setSelectedLead(null);
+      setFeedback('Lead arquivado (exclusão lógica).');
+      loadLeads();
+      onDataChanged();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao arquivar lead.');
+    }
+  };
+
+  const handleAddSuppression = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiRequest('/api/suppression', {
+        method: 'POST',
+        body: JSON.stringify({
+          identifier: supIdentifier,
+          channel: 'todos',
+          reason: supReason,
+        }),
+      });
+      setSupIdentifier('');
+      setSupReason('');
+      loadLeads();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao adicionar supressão.');
+    }
+  };
+
+  const kanbanColumns: LeadStatus[] = [
+    'novo',
+    'qualificado',
+    'demo_criada',
+    'aguardando_autorizacao',
+    'autorizado_contato',
+    'proposta_enviada',
+    'em_negociacao',
+    'venda_concluida',
+  ];
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-white">{heading}</h1>
+          <p className="text-sm text-slate-400">
+            Visualização em tabela e Kanban, detecção de duplicidade, exclusão lógica, consentimento LGPD e lista de supressão.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setCreateOpen(true)}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+        >
+          <Plus className="w-4 h-4" />
+          Novo lead
+        </button>
+      </div>
+
+      {/* Barra de controles */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex p-1 rounded-lg bg-[#0E1117] border border-white/[0.07]">
+          <button
+            type="button"
+            onClick={() => setViewMode('table')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+              viewMode === 'table' ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <TableIcon className="w-3.5 h-3.5" />
+            Tabela
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('kanban')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+              viewMode === 'kanban' ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <Kanban className="w-3.5 h-3.5" />
+            Kanban
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('suppression')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+              viewMode === 'suppression' ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <ShieldBan className="w-3.5 h-3.5" />
+            Supressão ({suppression.length})
+          </button>
+        </div>
+
+        {viewMode !== 'suppression' && (
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Buscar empresa, cidade..."
+                className="h-9 pl-8 pr-3 rounded-lg bg-[#0E1117] border border-white/[0.08] text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#4F6BFF]"
+              />
+            </div>
+            <select
+              value={nicheFilter}
+              onChange={(e) => setNicheFilter(e.target.value)}
+              className="h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-[#4F6BFF]"
+            >
+              <option value="">Todos os nichos</option>
+              {ALL_NICHES.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-[#4F6BFF]"
+            >
+              <option value="">Todas as etapas</option>
+              {LEAD_STATUS_ORDER.map((st) => (
+                <option key={st} value={st}>
+                  {LEAD_STATUS_LABELS[st]}
+                </option>
+              ))}
+            </select>
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'updated' | 'score' | 'name')}
+              className="h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-[#4F6BFF]"
+            >
+              <option value="updated">Mais recentes</option>
+              <option value="score">Maior pontuação</option>
+              <option value="name">Ordem alfabética</option>
+            </select>
+          </div>
+        )}
+      </div>
+
+      {error && (
+        <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg px-4 py-2.5">
+          {error}
+        </div>
+      )}
+      {feedback && (
+        <div className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg px-4 py-2.5">
+          {feedback}
+        </div>
+      )}
+
+      {/* Tabela */}
+      {viewMode === 'table' && (
+        <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-xs text-slate-500 border-b border-white/[0.07]">
+                  <th className="px-4 py-3 font-medium">Empresa</th>
+                  <th className="px-4 py-3 font-medium">Nicho · Cidade</th>
+                  <th className="px-4 py-3 font-medium">Etapa</th>
+                  <th className="px-4 py-3 font-medium">Consentimento</th>
+                  <th className="px-4 py-3 font-medium text-right">Pontuação</th>
+                  <th className="px-4 py-3 font-medium text-right">Estimativa</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.05]">
+                {loading ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-10 text-center text-xs text-slate-500">
+                      Carregando registros...
+                    </td>
+                  </tr>
+                ) : filteredLeads.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-10 text-center text-xs text-slate-500">
+                      Nenhum lead encontrado com os filtros atuais.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredLeads.map((lead) => (
+                    <tr
+                      key={lead.id}
+                      onClick={() => setSelectedLead(lead)}
+                      className="hover:bg-white/[0.025] cursor-pointer transition-colors"
+                    >
+                      <td className="px-4 py-3">
+                        <div className="font-medium text-slate-100">{lead.company_name}</div>
+                        <div className="text-[11px] text-slate-500">
+                          {lead.contact_name || 'Responsável não informado'}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-400">
+                        {lead.niche} · {lead.city}/{lead.state}
+                      </td>
+                      <td className={`px-4 py-3 text-xs font-medium ${LEAD_STATUS_TONE[lead.status]}`}>
+                        {LEAD_STATUS_LABELS[lead.status]}
+                      </td>
+                      <td className="px-4 py-3 text-xs">
+                        <span
+                          className={
+                            lead.consent_status === 'autorizado'
+                              ? 'text-emerald-400'
+                              : lead.consent_status === 'revogado'
+                                ? 'text-rose-400'
+                                : 'text-amber-300'
+                          }
+                        >
+                          {lead.consent_status === 'autorizado'
+                            ? 'Autorizado'
+                            : lead.consent_status === 'revogado'
+                              ? 'Revogado'
+                              : 'Pendente'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-xs text-slate-200">
+                        {lead.opportunity_score}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-xs text-slate-200">
+                        {formatBRL(lead.estimated_value)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Kanban */}
+      {viewMode === 'kanban' && (
+        <div className="flex gap-4 overflow-x-auto pb-4">
+          {kanbanColumns.map((col) => {
+            const colLeads = filteredLeads.filter((l) => l.status === col);
+            return (
+              <div
+                key={col}
+                className="w-72 shrink-0 rounded-xl bg-[#0E1117] border border-white/[0.07] p-3.5 space-y-3"
+              >
+                <div className="flex items-center justify-between text-xs px-1">
+                  <span className="font-semibold text-slate-200">{LEAD_STATUS_LABELS[col]}</span>
+                  <span className="font-mono tabular-nums text-slate-500">{colLeads.length}</span>
+                </div>
+                <div className="space-y-2.5">
+                  {colLeads.map((lead) => (
+                    <div
+                      key={lead.id}
+                      onClick={() => setSelectedLead(lead)}
+                      className="p-3.5 rounded-lg bg-[#131720] hover:bg-[#181D29] cursor-pointer space-y-2 transition-colors"
+                    >
+                      <div className="text-xs font-medium text-white leading-snug">
+                        {lead.company_name}
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        {lead.niche} · {lead.city}
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-400 pt-1">
+                        <span>{lead.opportunity_score} pts</span>
+                        <span>{formatBRL(lead.estimated_value)}</span>
+                      </div>
+                    </div>
+                  ))}
+                  {colLeads.length === 0 && (
+                    <div className="py-6 text-center text-[11px] text-slate-600">Sem registros</div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Lista de supressão */}
+      {viewMode === 'suppression' && (
+        <div className="grid lg:grid-cols-12 gap-6">
+          <form
+            onSubmit={handleAddSuppression}
+            className="lg:col-span-4 p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4 h-fit"
+          >
+            <h2 className="font-display text-base font-semibold text-white">Bloquear contato (Opt-out)</h2>
+            <p className="text-xs text-slate-400">
+              Identificadores cadastrados aqui são impedidos automaticamente de receber novas abordagens.
+            </p>
+            <input
+              type="text"
+              required
+              value={supIdentifier}
+              onChange={(e) => setSupIdentifier(e.target.value)}
+              placeholder="WhatsApp ou e-mail"
+              className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white"
+            />
+            <input
+              type="text"
+              required
+              value={supReason}
+              onChange={(e) => setSupReason(e.target.value)}
+              placeholder="Motivo do bloqueio"
+              className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white"
+            />
+            <button
+              type="submit"
+              className="w-full h-10 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer"
+            >
+              Adicionar à lista de supressão
+            </button>
+          </form>
+
+          <div className="lg:col-span-8 p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4">
+            <h2 className="font-display text-base font-semibold text-white">Contatos suprimidos</h2>
+            <div className="divide-y divide-white/[0.05]">
+              {suppression.length === 0 ? (
+                <p className="py-6 text-xs text-slate-500">Nenhum contato bloqueado até o momento.</p>
+              ) : (
+                suppression.map((entry) => (
+                  <div key={entry.id} className="py-3 flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-sm font-mono text-white">{entry.identifier}</div>
+                      <div className="text-xs text-slate-400">
+                        {entry.reason} · {formatDateBR(entry.created_at, true)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await apiRequest(`/api/suppression/${entry.id}`, { method: 'DELETE' });
+                        loadLeads();
+                      }}
+                      className="text-xs text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      Remover
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Drawer de detalhes do lead */}
+      {selectedLead && (
+        <div className="fixed inset-0 z-50 flex justify-end">
+          <div className="fixed inset-0 bg-black/65" onClick={() => setSelectedLead(null)} />
+          <div className="relative w-full max-w-lg bg-[#0B0D12] border-l border-white/[0.09] h-full overflow-y-auto p-6 space-y-6">
+            <div className="flex items-start justify-between gap-4 border-b border-white/[0.07] pb-4">
+              <div>
+                <h2 className="font-display text-lg font-semibold text-white">
+                  {selectedLead.company_name}
+                </h2>
+                <div className="text-xs text-slate-400 mt-1">
+                  {selectedLead.niche} · {selectedLead.city}/{selectedLead.state} · Pontuação{' '}
+                  <span className="font-mono tabular-nums text-white">
+                    {selectedLead.opportunity_score}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedLead(null)}
+                aria-label="Fechar detalhes"
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <label className="text-xs text-slate-400">Etapa do funil</label>
+              <select
+                value={selectedLead.status}
+                onChange={(e) => handleStatusChange(selectedLead.id, e.target.value as LeadStatus)}
+                className="w-full h-10 px-3 rounded-lg bg-[#131720] border border-white/[0.10] text-sm text-white"
+              >
+                {LEAD_STATUS_ORDER.map((st) => (
+                  <option key={st} value={st}>
+                    {LEAD_STATUS_LABELS[st]}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <span className="text-slate-500 block">Responsável</span>
+                <span className="text-slate-200">{selectedLead.contact_name || '—'}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Telefone comercial</span>
+                <span className="font-mono text-slate-200">{selectedLead.phone || '—'}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 block">WhatsApp</span>
+                <span className="font-mono text-slate-200">{selectedLead.whatsapp || '—'}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 block">E-mail</span>
+                <span className="text-slate-200 break-all">{selectedLead.email || '—'}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Situação do site</span>
+                <span className="text-slate-200">
+                  {WEBSITE_STATUS_LABELS[selectedLead.website_status]}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Qualidade dos dados</span>
+                <span
+                  className={
+                    selectedLead.data_quality === 'excelente'
+                      ? 'text-emerald-400 font-medium capitalize'
+                      : selectedLead.data_quality === 'bom'
+                        ? 'text-sky-300 font-medium capitalize'
+                        : selectedLead.data_quality === 'regular'
+                          ? 'text-amber-300 font-medium capitalize'
+                          : 'text-slate-300 capitalize'
+                  }
+                >
+                  {selectedLead.data_quality || 'Não classificado'}
+                </span>
+              </div>
+              {(selectedLead.subcategory || selectedLead.cep) && (
+                <>
+                  <div>
+                    <span className="text-slate-500 block">Subcategoria</span>
+                    <span className="text-slate-200">{selectedLead.subcategory || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">CEP</span>
+                    <span className="font-mono text-slate-200">{selectedLead.cep || '—'}</span>
+                  </div>
+                </>
+              )}
+              {(selectedLead.source_url || selectedLead.collected_at) && (
+                <div className="col-span-2 pt-2 border-t border-white/[0.06] space-y-1">
+                  <span className="text-slate-500 block">Origem e data da coleta</span>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-300">
+                    {selectedLead.source_url && /^https?:\/\//i.test(selectedLead.source_url) ? (
+                      <a
+                        href={selectedLead.source_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[#8FA3FF] hover:text-white underline underline-offset-2 truncate max-w-full"
+                      >
+                        {selectedLead.source_url}
+                      </a>
+                    ) : (
+                      <span>{selectedLead.source_url || 'Cadastro interno'}</span>
+                    )}
+                    {selectedLead.collected_at && (
+                      <span className="font-mono tabular-nums text-slate-500">
+                        {formatDateBR(selectedLead.collected_at, true)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Consentimento LGPD */}
+            <div className="p-4 rounded-xl bg-[#131720] space-y-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-white flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-[#6D85FF]" />
+                  Consentimento de contato
+                </span>
+                <span
+                  className={
+                    selectedLead.consent_status === 'autorizado'
+                      ? 'text-emerald-400'
+                      : selectedLead.consent_status === 'revogado'
+                        ? 'text-rose-400'
+                        : 'text-amber-300'
+                  }
+                >
+                  {selectedLead.consent_status}
+                </span>
+              </div>
+              <input
+                type="text"
+                value={consentOrigin}
+                onChange={(e) => setConsentOrigin(e.target.value)}
+                placeholder="Origem (ex.: Formulário site, solicitação e-mail)"
+                className="w-full h-9 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white"
+              />
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleConsent('autorizado')}
+                  className="flex-1 h-9 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
+                >
+                  Registrar autorização
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleConsent('revogado')}
+                  className="flex-1 h-9 rounded-lg bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-medium cursor-pointer"
+                >
+                  Revogar / bloquear
+                </button>
+              </div>
+            </div>
+
+            {/* Anotações */}
+            <div className="space-y-2">
+              <label className="text-xs font-medium text-slate-300">Adicionar anotação</label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={noteText}
+                  onChange={(e) => setNoteText(e.target.value)}
+                  placeholder="Escreva uma observação comercial..."
+                  className="flex-1 h-9 px-3 rounded-lg bg-[#131720] border border-white/[0.10] text-xs text-white"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddNote}
+                  className="px-3.5 h-9 rounded-lg bg-[#4F6BFF] text-white text-xs font-medium cursor-pointer"
+                >
+                  Salvar
+                </button>
+              </div>
+              {selectedLead.notes && (
+                <p className="text-xs text-slate-400 whitespace-pre-line pt-1">{selectedLead.notes}</p>
+              )}
+            </div>
+
+            {/* Histórico */}
+            <div className="space-y-2 border-t border-white/[0.07] pt-4">
+              <div className="text-xs font-semibold text-white">Histórico de movimentação</div>
+              <div className="space-y-2">
+                {selectedLead.history.map((h, i) => (
+                  <div key={i} className="text-xs text-slate-400">
+                    <span className="text-slate-200">{h.event}</span>
+                    <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                      {formatDateBR(h.at, true)} · {h.actor}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="pt-4 border-t border-white/[0.07]">
+              <button
+                type="button"
+                onClick={() => handleSoftDelete(selectedLead.id)}
+                className="inline-flex items-center gap-1.5 text-xs text-rose-400 hover:text-rose-300 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Arquivar lead (exclusão lógica)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal novo lead */}
+      {createOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-black/70" onClick={() => setCreateOpen(false)} />
+          <form
+            onSubmit={handleCreateLead}
+            className="relative w-full max-w-2xl rounded-xl bg-[#0E1117] border border-white/[0.10] p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-lg font-semibold text-white">Cadastrar novo lead</h2>
+              <button
+                type="button"
+                onClick={() => setCreateOpen(false)}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid sm:grid-cols-2 gap-3.5">
+              <input required placeholder="Nome da empresa *" value={form.company_name} onChange={(e) => setForm({ ...form, company_name: e.target.value })} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white" />
+              <input placeholder="Nome do responsável" value={form.contact_name} onChange={(e) => setForm({ ...form, contact_name: e.target.value })} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white" />
+              <input placeholder="Telefone comercial" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white" />
+              <input placeholder="WhatsApp" value={form.whatsapp} onChange={(e) => setForm({ ...form, whatsapp: e.target.value })} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white" />
+              <input type="email" placeholder="E-mail" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white" />
+              <input placeholder="Instagram" value={form.instagram} onChange={(e) => setForm({ ...form, instagram: e.target.value })} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white" />
+              <input placeholder="Endereço" value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white" />
+              <input required placeholder="Cidade *" value={form.city} onChange={(e) => setForm({ ...form, city: e.target.value })} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white" />
+              <select value={form.state} onChange={(e) => setForm({ ...form, state: e.target.value })} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white">
+                {BRAZIL_STATES.map((uf) => <option key={uf} value={uf}>{uf}</option>)}
+              </select>
+              <select value={form.niche} onChange={(e) => setForm({ ...form, niche: e.target.value })} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white">
+                {ALL_NICHES.map((n) => <option key={n} value={n}>{n}</option>)}
+              </select>
+              <input placeholder="Site atual (se houver)" value={form.current_website} onChange={(e) => setForm({ ...form, current_website: e.target.value })} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white" />
+              <select value={form.website_status} onChange={(e) => setForm({ ...form, website_status: e.target.value as Lead['website_status'] })} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white">
+                <option value="nao_verificado">Site não verificado</option>
+                <option value="confirmado_inexistente">Sem site confirmado</option>
+                <option value="confirmado_ativo">Site ativo confirmado</option>
+                <option value="em_analise">Em análise</option>
+              </select>
+            </div>
+            <textarea rows={3} placeholder="Observações iniciais..." value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} className="w-full p-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white" />
+            <div className="flex justify-end gap-3">
+              <button type="button" onClick={() => setCreateOpen(false)} className="px-4 py-2 rounded-lg text-xs text-slate-300 hover:text-white cursor-pointer">Cancelar</button>
+              <button type="submit" className="px-4 py-2 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-semibold cursor-pointer">Salvar lead</button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

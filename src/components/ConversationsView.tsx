@@ -1,0 +1,1007 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Bot,
+  CalendarPlus,
+  Link2,
+  Loader2,
+  LogOut,
+  PauseCircle,
+  Plus,
+  QrCode,
+  RefreshCw,
+  Send,
+  ShieldAlert,
+  Trash2,
+  UserRound,
+  Wifi,
+} from 'lucide-react';
+import { apiRequest } from '../lib/api';
+import { LEAD_STATUS_LABELS, formatBRL, formatDateBR } from '../lib/formatters';
+import type {
+  Conversation,
+  Demonstration,
+  Lead,
+  Message,
+  Proposal,
+  SalesFollowUp,
+  WhatsAppConnection,
+  WhatsAppTemplate,
+} from '../types/domain';
+
+interface ConversationsViewProps {
+  mode: 'whatsapp' | 'conversations';
+}
+
+export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) => {
+  const [tab, setTab] = useState<'inbox' | 'connection' | 'templates'>('inbox');
+  const [filter, setFilter] = useState<'todas' | 'nao_lidas' | 'em_atendimento' | 'aguardando_resposta' | 'finalizadas'>('todas');
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [salesStages, setSalesStages] = useState<string[]>([]);
+  const [waConfigured, setWaConfigured] = useState(false);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [activeLead, setActiveLead] = useState<Lead | null>(null);
+  const [activeDemo, setActiveDemo] = useState<Demonstration | null>(null);
+  const [activeProposal, setActiveProposal] = useState<Proposal | null>(null);
+  const [followUps, setFollowUps] = useState<SalesFollowUp[]>([]);
+
+  const [draft, setDraft] = useState('');
+  const [messageType, setMessageType] = useState<'text' | 'link' | 'image' | 'document' | 'template'>('text');
+  const [mediaUrl, setMediaUrl] = useState('');
+  const [templateName, setTemplateName] = useState('');
+  const [sending, setSending] = useState(false);
+  const [aiDrafting, setAiDrafting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  const [connections, setConnections] = useState<WhatsAppConnection[]>([]);
+  const [webhookUrl, setWebhookUrl] = useState('');
+  const [busyConnId, setBusyConnId] = useState<string | null>(null);
+  const [creatingConn, setCreatingConn] = useState(false);
+  const [pairingPhones, setPairingPhones] = useState<Record<string, string>>({});
+  const [connForm, setConnForm] = useState({
+    business_name: '',
+    instance_name: 'agencia-principal',
+    phone_number: '',
+    connection_mode: 'baileys' as 'baileys' | 'evolution_api',
+    evolution_api_url: '',
+    auto_reconnect: true,
+    always_online: true,
+  });
+  const [templates, setTemplates] = useState<WhatsAppTemplate[]>([]);
+  const [tplForm, setTplForm] = useState({ name: '', category: 'UTILITY' as const, body_text: '' });
+  const [fuForm, setFuForm] = useState({ follow_up_type: 'lembrete_retorno' as const, hours: 24, hint: '' });
+
+  const activeConv = conversations.find((c) => c.id === activeId) || null;
+
+  const loadList = (nextFilter = filter) => {
+    const qs = nextFilter === 'todas' ? '' : `?filter=${nextFilter}`;
+    apiRequest<{
+      conversations: Conversation[];
+      whatsapp_configured: boolean;
+      sales_stages?: string[];
+    }>(`/api/conversations${qs}`)
+      .then((res) => {
+        setConversations(res.conversations);
+        setWaConfigured(res.whatsapp_configured);
+        if (res.sales_stages) setSalesStages(res.sales_stages);
+        if (!activeId && res.conversations.length > 0) setActiveId(res.conversations[0].id);
+      })
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : 'Erro ao listar conversas.'));
+  };
+
+  const loadThread = (id: string) => {
+    apiRequest<{
+      conversation: Conversation;
+      lead: Lead | null;
+      demo: Demonstration | null;
+      proposal: Proposal | null;
+      messages: Message[];
+      follow_ups: SalesFollowUp[];
+    }>(`/api/conversations/${id}/messages`)
+      .then((res) => {
+        setMessages(res.messages);
+        setActiveLead(res.lead);
+        setActiveDemo(res.demo);
+        setActiveProposal(res.proposal);
+        setFollowUps(res.follow_ups || []);
+      })
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : 'Erro ao carregar conversa.'));
+  };
+
+  const loadConnections = () => {
+    apiRequest<{
+      connections: WhatsAppConnection[];
+      webhook_url: string;
+      env_status?: { whatsapp_configured?: boolean };
+    }>('/api/whatsapp/connections')
+      .then((res) => {
+        setConnections(res.connections);
+        setWebhookUrl(res.webhook_url);
+        if (typeof res.env_status?.whatsapp_configured === 'boolean') {
+          setWaConfigured(res.env_status.whatsapp_configured);
+        }
+      })
+      .catch(() => {});
+  };
+
+  const loadTemplates = () => {
+    apiRequest<{ templates: WhatsAppTemplate[] }>('/api/whatsapp/templates')
+      .then((res) => setTemplates(res.templates))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadList();
+    loadConnections();
+    loadTemplates();
+  }, []);
+
+  useEffect(() => {
+    if (activeId) loadThread(activeId);
+  }, [activeId]);
+
+  // Atualiza estado automaticamente enquanto alguma instância aguarda leitura do QR Code
+  useEffect(() => {
+    if (tab !== 'connection') return;
+    const waiting = connections.some((c) => c.status === 'aguardando_qr' || c.status === 'reconectando');
+    if (!waiting) return;
+    const timer = window.setInterval(() => {
+      loadConnections();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [tab, connections]);
+
+  const handleFilterChange = (f: typeof filter) => {
+    setFilter(f);
+    loadList(f);
+  };
+
+  const handleSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeId || !draft.trim()) return;
+    setError(null);
+    setFeedback(null);
+    setSending(true);
+    try {
+      const res = await apiRequest<{ external_api_sent: boolean; warning?: string | null }>(
+        `/api/conversations/${activeId}/messages`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            body: draft.trim(),
+            sender_type: 'human',
+            message_type: messageType,
+            ...(mediaUrl.trim() && (messageType === 'image' || messageType === 'document') ? { media_url: mediaUrl.trim() } : {}),
+            ...(templateName.trim() && messageType === 'template' ? { template_name: templateName.trim() } : {}),
+          }),
+        },
+      );
+      setDraft('');
+      setMediaUrl('');
+      if (res.warning) setFeedback(res.warning);
+      loadThread(activeId);
+      loadList();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Envio bloqueado pelas regras de conformidade.');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleAiSuggest = async () => {
+    if (!activeConv) return;
+    setError(null);
+    setAiDrafting(true);
+    try {
+      const res = await apiRequest<{ text: string }>('/api/ai/execute', {
+        method: 'POST',
+        body: JSON.stringify({
+          task_type: 'resposta_agente',
+          lead_id: activeConv.lead_id || undefined,
+          enable_tools: true,
+          prompt: `Sugira a próxima resposta curta, natural e educada para o cliente na etapa "${activeConv.sales_stage}". Última mensagem: "${activeConv.last_message_preview}". Consulte preços ou demo real se necessário.`,
+        }),
+      });
+      setDraft(res.text);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Falha ao gerar resposta com Gemini.');
+    } finally {
+      setAiDrafting(false);
+    }
+  };
+
+  const updateConv = async (patch: Record<string, unknown>) => {
+    if (!activeId) return;
+    setError(null);
+    try {
+      await apiRequest(`/api/conversations/${activeId}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      loadList();
+      loadThread(activeId);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao atualizar conversa.');
+    }
+  };
+
+  const handleCreateConnection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setCreatingConn(true);
+    try {
+      const res = await apiRequest<{
+        connection: WhatsAppConnection;
+        init?: { ok: boolean; message: string };
+      }>('/api/whatsapp/connections', { method: 'POST', body: JSON.stringify(connForm) });
+      const prevMode = connForm.connection_mode;
+      setConnForm({
+        business_name: '',
+        instance_name: '',
+        phone_number: '',
+        connection_mode: prevMode,
+        evolution_api_url: '',
+        auto_reconnect: true,
+        always_online: true,
+      });
+      setFeedback(
+        res.init?.message ||
+          `Instância ${prevMode === 'baileys' ? 'Baileys' : 'Evolution API'} criada.`,
+      );
+      loadConnections();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao criar instância WhatsApp.');
+    } finally {
+      setCreatingConn(false);
+    }
+  };
+
+  const handleRequestPairingCode = async (connId: string) => {
+    const phone = (pairingPhones[connId] || '').trim();
+    if (!phone) {
+      setError('Informe o número do WhatsApp com DDI e DDD (ex.: 5599981234567).');
+      return;
+    }
+    setBusyConnId(connId);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ message?: string; pairingCode?: string }>(
+        `/api/whatsapp/connections/${connId}/pairing-code`,
+        { method: 'POST', body: JSON.stringify({ phone_number: phone }) },
+      );
+      if (res.message) setFeedback(res.message);
+      loadConnections();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Falha ao gerar código de pareamento.');
+    } finally {
+      setBusyConnId(null);
+    }
+  };
+
+  const handleConnAction = async (
+    connId: string,
+    action: 'qrcode' | 'status' | 'reconnect' | 'logout',
+  ) => {
+    setBusyConnId(connId);
+    setError(null);
+    setFeedback(null);
+    try {
+      const endpoint = `/api/whatsapp/connections/${connId}/${action}`;
+      const method = action === 'qrcode' || action === 'status' ? 'GET' : 'POST';
+      const res = await apiRequest<{ message?: string }>(endpoint, { method });
+      if (res.message) setFeedback(res.message);
+      loadConnections();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Falha na operação com a instância WhatsApp.');
+      loadConnections();
+    } finally {
+      setBusyConnId(null);
+    }
+  };
+
+  const handleTogglePersistence = async (
+    conn: WhatsAppConnection,
+    field: 'auto_reconnect' | 'always_online',
+  ) => {
+    setBusyConnId(conn.id);
+    setError(null);
+    try {
+      await apiRequest(`/api/whatsapp/connections/${conn.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ [field]: !conn[field] }),
+      });
+      loadConnections();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao atualizar persistência da sessão.');
+    } finally {
+      setBusyConnId(null);
+    }
+  };
+
+  const handleCreateFollowUp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeConv?.lead_id) return;
+    setError(null);
+    try {
+      const scheduled_for = new Date(Date.now() + fuForm.hours * 3_600_000).toISOString();
+      await apiRequest('/api/follow-ups', {
+        method: 'POST',
+        body: JSON.stringify({
+          lead_id: activeConv.lead_id,
+          conversation_id: activeConv.id,
+          follow_up_type: fuForm.follow_up_type,
+          scheduled_for,
+          message_hint: fuForm.hint,
+        }),
+      });
+      setFuForm({ ...fuForm, hint: '' });
+      setFeedback('Follow-up registrado respeitando consentimento e janela de atendimento.');
+      loadThread(activeConv.id);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao agendar acompanhamento.');
+    }
+  };
+
+  const handleCreateTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      await apiRequest('/api/whatsapp/templates', { method: 'POST', body: JSON.stringify(tplForm) });
+      setTplForm({ name: '', category: 'UTILITY', body_text: '' });
+      setFeedback('Resposta rápida salva com sucesso.');
+      loadTemplates();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao salvar resposta rápida.');
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-white">
+            {mode === 'whatsapp' ? 'Central de WhatsApp' : 'Central de conversas'}
+          </h1>
+          <p className="text-sm text-slate-400">
+            Conexão persistente por QR Code via Baileys (direto no servidor) ou Evolution API, integrada ao CRM e ao agente Google Gemini.
+          </p>
+        </div>
+
+        <div className="inline-flex p-1 rounded-lg bg-[#0E1117] border border-white/[0.07]">
+          {[
+            { id: 'inbox', label: 'Atendimento' },
+            { id: 'connection', label: 'Conexão QR Code' },
+            { id: 'templates', label: 'Respostas rápidas' },
+          ].map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id as typeof tab)}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+                tab === t.id ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {!waConfigured && (
+        <div className="p-4 rounded-xl bg-amber-500/8 border border-amber-500/20 text-xs text-amber-200 flex items-start gap-2.5">
+          <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>
+            Conecte seu WhatsApp na aba <strong>Conexão QR Code</strong> usando <strong>Baileys (direto, sem servidor externo)</strong> ou configure{' '}
+            <span className="font-mono">EVOLUTION_API_URL</span> e <span className="font-mono">EVOLUTION_API_KEY</span> em{' '}
+            <strong>Settings &gt; Secrets</strong> para usar a <strong>Evolution API</strong>.
+          </span>
+        </div>
+      )}
+
+      {error && <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg p-3">{error}</div>}
+      {feedback && <div className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg p-3">{feedback}</div>}
+
+      {tab === 'inbox' && (
+        <div className="grid lg:grid-cols-12 rounded-xl bg-[#0E1117] border border-white/[0.07] overflow-hidden min-h-[600px]">
+          {/* Coluna Esquerda: Lista + Filtros */}
+          <div className="lg:col-span-3 border-b lg:border-b-0 lg:border-r border-white/[0.07] flex flex-col">
+            <div className="p-2.5 border-b border-white/[0.06] flex flex-wrap gap-1">
+              {[
+                { id: 'todas', label: 'Todas' },
+                { id: 'nao_lidas', label: 'Não lidas' },
+                { id: 'em_atendimento', label: 'Atendimento' },
+                { id: 'aguardando_resposta', label: 'Aguardando' },
+                { id: 'finalizadas', label: 'Finalizadas' },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => handleFilterChange(f.id as typeof filter)}
+                  className={`px-2 py-1 rounded text-[11px] cursor-pointer ${
+                    filter === f.id ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+            <div className="divide-y divide-white/[0.05] max-h-[540px] overflow-y-auto">
+              {conversations.length === 0 ? (
+                <div className="p-6 text-xs text-slate-500 text-center">Nenhuma conversa neste filtro.</div>
+              ) : (
+                conversations.map((conv) => (
+                  <button
+                    key={conv.id}
+                    type="button"
+                    onClick={() => setActiveId(conv.id)}
+                    className={`w-full text-left p-4 space-y-1 transition-colors cursor-pointer ${
+                      conv.id === activeId ? 'bg-[#4F6BFF]/12' : 'hover:bg-white/[0.02]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-white truncate">{conv.lead_name}</span>
+                      <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                        {conv.status === 'ia_ativa' ? 'IA' : conv.status === 'humano' ? 'Humano' : conv.status === 'opt_out' ? 'Opt-out' : conv.status}
+                      </span>
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500">{conv.whatsapp}</div>
+                    <p className="text-[11px] text-slate-400 line-clamp-2">{conv.last_message_preview}</p>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* Coluna Central: Thread + Controles */}
+          <div className="lg:col-span-6 flex flex-col border-b lg:border-b-0 lg:border-r border-white/[0.07]">
+            {activeConv ? (
+              <>
+                <div className="px-4 py-3 border-b border-white/[0.07] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-semibold text-white">{activeConv.lead_name}</div>
+                      <div className="text-[11px] text-slate-400">
+                        {activeConv.status === 'ia_ativa' ? 'Atendimento por Gemini' : activeConv.status === 'humano' ? 'Atendimento humano' : activeConv.status} · Consentimento: {activeConv.consent_status}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => updateConv({ status: activeConv.status === 'ia_ativa' ? 'humano' : 'ia_ativa' })}
+                        className="px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.10] text-[11px] text-slate-200 cursor-pointer inline-flex items-center gap-1"
+                      >
+                        {activeConv.status === 'ia_ativa' ? <UserRound className="w-3 h-3" /> : <Bot className="w-3 h-3" />}
+                        {activeConv.status === 'ia_ativa' ? 'Assumir' : 'Devolver ao agente'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateConv({ auto_messages_paused: !activeConv.auto_messages_paused })}
+                        className="px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.10] text-[11px] text-slate-200 cursor-pointer inline-flex items-center gap-1"
+                      >
+                        <PauseCircle className="w-3 h-3" />
+                        {activeConv.auto_messages_paused ? 'Retomar auto' : 'Pausar auto'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateConv({ status: 'encerrada' })}
+                        className="px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.10] text-[11px] text-slate-300 cursor-pointer"
+                      >
+                        Encerrar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateConv({ status: 'opt_out' })}
+                        className="px-2 py-1 rounded bg-rose-500/10 hover:bg-rose-500/20 text-[11px] text-rose-300 cursor-pointer"
+                      >
+                        Opt-out
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex-1 p-4 space-y-3 overflow-y-auto max-h-[380px]">
+                  {messages.map((m) => (
+                    <div
+                      key={m.id}
+                      className={`flex flex-col max-w-[85%] ${m.direction === 'outbound' ? 'ml-auto items-end' : 'mr-auto items-start'}`}
+                    >
+                      <div className={`px-3.5 py-2.5 rounded-xl text-xs leading-relaxed ${m.direction === 'outbound' ? 'bg-[#4F6BFF]/22 text-slate-100' : 'bg-[#151923] text-slate-200'}`}>
+                        {m.media_url && (
+                          <div className="text-[10px] font-mono text-[#8FA3FF] mb-1 break-all">[{m.message_type}] {m.media_url}</div>
+                        )}
+                        {m.body}
+                      </div>
+                      <span className="text-[10px] text-slate-500 font-mono tabular-nums mt-1">
+                        {m.sender_type === 'ai_agent' ? 'Gemini' : m.sender_type === 'human' ? 'Equipe' : 'Cliente'} · {formatDateBR(m.created_at, true)} · {m.delivery_status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                <form onSubmit={handleSend} className="p-3.5 border-t border-white/[0.07] space-y-2">
+                  <div className="flex flex-wrap gap-2">
+                    <select
+                      value={messageType}
+                      onChange={(e) => setMessageType(e.target.value as typeof messageType)}
+                      className="h-8 px-2 rounded bg-[#08090C] border border-white/[0.10] text-[11px] text-slate-200"
+                    >
+                      <option value="text">Texto</option>
+                      <option value="link">Link</option>
+                      <option value="image">Imagem (HTTPS)</option>
+                      <option value="document">Documento (HTTPS)</option>
+                    </select>
+                    {(messageType === 'image' || messageType === 'document') && (
+                      <input
+                        type="url"
+                        value={mediaUrl}
+                        onChange={(e) => setMediaUrl(e.target.value)}
+                        placeholder="https://..."
+                        className="flex-1 h-8 px-2.5 rounded bg-[#08090C] border border-white/[0.10] text-[11px] text-white"
+                      />
+                    )}
+                    {messageType === 'template' && (
+                      <input
+                        value={templateName}
+                        onChange={(e) => setTemplateName(e.target.value)}
+                        placeholder="nome_do_template"
+                        className="flex-1 h-8 px-2.5 rounded bg-[#08090C] border border-white/[0.10] font-mono text-[11px] text-white"
+                      />
+                    )}
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={draft}
+                      onChange={(e) => setDraft(e.target.value)}
+                      disabled={activeConv.status === 'opt_out'}
+                      placeholder={activeConv.status === 'opt_out' ? 'Contato em opt-out (bloqueado).' : 'Escreva uma mensagem...'}
+                      className="flex-1 h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white disabled:opacity-50"
+                    />
+                    <button
+                      type="button"
+                      disabled={aiDrafting || activeConv.status === 'opt_out'}
+                      onClick={handleAiSuggest}
+                      className="px-3 h-10 rounded-lg bg-white/[0.06] hover:bg-white/[0.10] text-xs text-slate-200 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                    >
+                      {aiDrafting ? 'Gerando...' : 'Gemini'}
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={sending || activeConv.status === 'opt_out'}
+                      className="px-3.5 h-10 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      Enviar
+                    </button>
+                  </div>
+                </form>
+              </>
+            ) : (
+              <div className="p-8 text-xs text-slate-500">Selecione uma conversa.</div>
+            )}
+          </div>
+
+          {/* Coluna Direita: Lead, Demo, Proposta, Estágio e Follow-up */}
+          <div className="lg:col-span-3 p-4 space-y-4 max-h-[600px] overflow-y-auto">
+            <div className="text-xs font-semibold text-white">Dados do CRM</div>
+            {activeConv && (
+              <div className="space-y-1">
+                <label className="text-[11px] text-slate-500">Estágio da negociação</label>
+                <select
+                  value={activeConv.sales_stage}
+                  onChange={(e) => updateConv({ sales_stage: e.target.value })}
+                  className="w-full h-9 px-2.5 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white"
+                >
+                  {(salesStages.length > 0 ? salesStages : [activeConv.sales_stage]).map((st) => (
+                    <option key={st} value={st}>{st}</option>
+                  ))}
+                </select>
+              </div>
+            )}
+            {activeLead ? (
+              <div className="space-y-2.5 text-xs">
+                <div><span className="text-slate-500 block">Empresa</span><span className="text-slate-100 font-medium">{activeLead.company_name}</span></div>
+                <div><span className="text-slate-500 block">Nicho · Cidade</span><span className="text-slate-300">{activeLead.niche} · {activeLead.city}/{activeLead.state}</span></div>
+                <div><span className="text-slate-500 block">Etapa no CRM</span><span className="text-slate-200">{LEAD_STATUS_LABELS[activeLead.status]}</span></div>
+                {activeDemo && (
+                  <div className="pt-2 border-t border-white/[0.06]">
+                    <span className="text-slate-500 block">Site demonstrativo</span>
+                    <a href={activeDemo.public_url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-[#8FA3FF] hover:text-white break-all text-[11px]">
+                      <Link2 className="w-3 h-3 shrink-0" />
+                      {activeDemo.slug}
+                    </a>
+                  </div>
+                )}
+                {activeProposal && (
+                  <div className="pt-2 border-t border-white/[0.06]">
+                    <span className="text-slate-500 block">Proposta comercial</span>
+                    <span className="text-slate-200">{formatBRL(activeProposal.total_initial)} · {activeProposal.status}</span>
+                  </div>
+                )}
+                {activeLead.notes && (
+                  <div className="pt-2 border-t border-white/[0.06]">
+                    <span className="text-slate-500 block">Observações</span>
+                    <p className="text-[11px] text-slate-400 whitespace-pre-line">{activeLead.notes}</p>
+                  </div>
+                )}
+
+                <form onSubmit={handleCreateFollowUp} className="pt-3 border-t border-white/[0.06] space-y-2">
+                  <div className="text-[11px] font-semibold text-slate-200 flex items-center gap-1">
+                    <CalendarPlus className="w-3.5 h-3.5 text-[#6D85FF]" />
+                    Agendar follow-up
+                  </div>
+                  <select
+                    value={fuForm.follow_up_type}
+                    onChange={(e) => setFuForm({ ...fuForm, follow_up_type: e.target.value as typeof fuForm.follow_up_type })}
+                    className="w-full h-8 px-2 rounded bg-[#08090C] border border-white/[0.10] text-[11px] text-white"
+                  >
+                    <option value="lembrete_retorno">Lembrete de retorno</option>
+                    <option value="continuacao_negociacao">Continuação de negociação</option>
+                    <option value="reenvio_proposta">Reenvio de proposta</option>
+                    <option value="confirmacao_interesse">Confirmação de interesse</option>
+                    <option value="encerramento">Encerramento</option>
+                  </select>
+                  <input
+                    type="number"
+                    min={1}
+                    max={168}
+                    value={fuForm.hours}
+                    onChange={(e) => setFuForm({ ...fuForm, hours: Number(e.target.value) })}
+                    className="w-full h-8 px-2 rounded bg-[#08090C] border border-white/[0.10] font-mono text-[11px] text-white"
+                    placeholder="Horas até envio"
+                  />
+                  <input
+                    value={fuForm.hint}
+                    onChange={(e) => setFuForm({ ...fuForm, hint: e.target.value })}
+                    placeholder="Objetivo do retorno..."
+                    className="w-full h-8 px-2 rounded bg-[#08090C] border border-white/[0.10] text-[11px] text-white"
+                  />
+                  <button type="submit" className="w-full h-8 rounded bg-white/[0.06] hover:bg-[#4F6BFF] text-[11px] font-medium text-white cursor-pointer">
+                    Programar retorno
+                  </button>
+                </form>
+
+                {followUps.length > 0 && (
+                  <div className="space-y-1.5 pt-2">
+                    {followUps.slice(0, 3).map((fu) => (
+                      <div key={fu.id} className="text-[10px] text-slate-400 bg-[#08090C] p-2 rounded">
+                        <div className="font-mono text-slate-300">{fu.follow_up_type} · {fu.status}</div>
+                        <div>{formatDateBR(fu.scheduled_for, true)}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">Nenhum lead vinculado a esta conversa.</p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === 'connection' && (
+        <div className="grid lg:grid-cols-12 gap-6">
+          <form onSubmit={handleCreateConnection} className="lg:col-span-5 p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4 h-fit">
+            <div className="space-y-1">
+              <h2 className="font-display text-base font-semibold text-white">Nova conexão WhatsApp</h2>
+              <p className="text-xs text-slate-400">
+                {connForm.connection_mode === 'baileys'
+                  ? 'Baileys roda diretamente no servidor (sem API externa) com credenciais persistentes em disco, QR Code e código de pareamento.'
+                  : 'Conecta via servidor Evolution API v2 por QR Code mantendo a sessão persistente. A chave EVOLUTION_API_KEY fica exclusivamente no servidor.'}
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-[11px] text-slate-400">Provedor de conexão</label>
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-[#08090C] border border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={() => setConnForm({ ...connForm, connection_mode: 'baileys' })}
+                  className={`py-2 rounded-md text-xs font-medium cursor-pointer transition-colors ${
+                    connForm.connection_mode === 'baileys'
+                      ? 'bg-[#4F6BFF] text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Baileys (direto)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConnForm({ ...connForm, connection_mode: 'evolution_api' })}
+                  className={`py-2 rounded-md text-xs font-medium cursor-pointer transition-colors ${
+                    connForm.connection_mode === 'evolution_api'
+                      ? 'bg-[#4F6BFF] text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Evolution API
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-400">Nome identificador da empresa *</label>
+              <input required placeholder="Ex.: Agência Digital IA" value={connForm.business_name} onChange={(e) => setConnForm({ ...connForm, business_name: e.target.value })} className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white" />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-400">Nome da instância *</label>
+              <input required placeholder="agencia-principal" value={connForm.instance_name} onChange={(e) => setConnForm({ ...connForm, instance_name: e.target.value })} className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono text-xs text-white" />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-400">Número do WhatsApp (opcional)</label>
+              <input placeholder="5599981234567" value={connForm.phone_number} onChange={(e) => setConnForm({ ...connForm, phone_number: e.target.value })} className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono text-xs text-white" />
+            </div>
+            {connForm.connection_mode === 'evolution_api' && (
+              <div className="space-y-1">
+                <label className="text-[11px] text-slate-400">URL da Evolution API (opcional se definida em Secrets)</label>
+                <input type="url" placeholder="https://sua-evolution-api.com" value={connForm.evolution_api_url} onChange={(e) => setConnForm({ ...connForm, evolution_api_url: e.target.value })} className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono text-xs text-white" />
+              </div>
+            )}
+
+            <div className="space-y-2 pt-1 text-xs text-slate-300">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={connForm.auto_reconnect}
+                  onChange={(e) => setConnForm({ ...connForm, auto_reconnect: e.target.checked })}
+                />
+                Reconexão automática persistente (evita deslogar)
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={connForm.always_online}
+                  onChange={(e) => setConnForm({ ...connForm, always_online: e.target.checked })}
+                />
+                Manter instância sempre online (keepalive)
+              </label>
+            </div>
+
+            <button
+              type="submit"
+              disabled={creatingConn}
+              className="w-full h-10 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              {creatingConn ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+              Criar instância e gerar QR Code
+            </button>
+          </form>
+
+          <div className="lg:col-span-7 p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-base font-semibold text-white">Instâncias WhatsApp (QR Code)</h2>
+                <div className="text-[11px] font-mono text-slate-400 mt-1 break-all">
+                  Webhook Evolution API: {webhookUrl || '/api/webhooks/evolution'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={loadConnections}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#08090C] border border-white/[0.10] text-xs text-slate-300 hover:text-white cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Atualizar
+              </button>
+            </div>
+
+            <div className="space-y-4">
+              {connections.length === 0 ? (
+                <p className="py-6 text-xs text-slate-500">Nenhuma instância WhatsApp cadastrada ainda.</p>
+              ) : (
+                connections.map((c) => {
+                  const isBusy = busyConnId === c.id;
+                  const isBaileys = c.connection_mode === 'baileys';
+                  const statusColor =
+                    c.status === 'conectado'
+                      ? 'text-emerald-400'
+                      : c.status === 'aguardando_qr' || c.status === 'reconectando'
+                      ? 'text-amber-300'
+                      : 'text-rose-400';
+
+                  return (
+                    <div key={c.id} className="p-4 rounded-xl bg-[#08090C] border border-white/[0.07] space-y-4 text-xs">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="font-semibold text-white flex flex-wrap items-center gap-2">
+                            <span>{c.business_name}</span>
+                            <span className="font-mono text-[11px] text-slate-400">({c.instance_name})</span>
+                            <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] font-medium text-slate-300">
+                              {isBaileys ? 'Baileys' : 'Evolution API'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            Status: <span className={`font-semibold ${statusColor}`}>{c.status}</span> · Socket: <span className="font-mono text-slate-300">{c.session_state}</span> · Reconexões: <span className="font-mono tabular-nums text-slate-300">{c.reconnect_attempts}</span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                            {c.last_ping_at ? `Último ping: ${formatDateBR(c.last_ping_at, true)}` : 'Ainda não verificado'} · {isBaileys ? 'Sessão direta em disco' : `Webhook: ${c.webhook_status}`}
+                          </div>
+                          {c.last_error && (
+                            <div className="text-[11px] text-rose-400">{c.last_error}</div>
+                          )}
+                        </div>
+
+                        {c.id !== 'conn-env-evolution' && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await apiRequest(`/api/whatsapp/connections/${c.id}`, { method: 'DELETE' });
+                              loadConnections();
+                            }}
+                            title="Remover instância"
+                            className="text-slate-500 hover:text-rose-400 cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Exibição do QR Code / Código de pareamento */}
+                      {(c.qr_code_base64 || c.pairing_code) && c.status !== 'conectado' && (
+                        <div className="flex flex-col sm:flex-row items-center gap-4 p-4 rounded-lg bg-[#0E1117] border border-white/[0.08]">
+                          {c.qr_code_base64 && (
+                            <img
+                              src={c.qr_code_base64}
+                              alt={`QR Code WhatsApp ${c.instance_name}`}
+                              className="w-44 h-44 rounded-lg bg-white p-2 shrink-0"
+                            />
+                          )}
+                          <div className="space-y-2 text-[11px] text-slate-300">
+                            <div className="font-semibold text-white">
+                              {c.qr_code_base64 ? 'Escaneie no seu WhatsApp' : 'Pareamento por código'}
+                            </div>
+                            <p className="text-slate-400 leading-relaxed">
+                              Abra o WhatsApp no celular → <strong>Aparelhos conectados</strong> →{' '}
+                              {c.qr_code_base64 ? (
+                                <><strong>Conectar um aparelho</strong> e aponte a câmera para o QR Code.</>
+                              ) : (
+                                <><strong>Conectar com número de telefone</strong> e digite o código abaixo.</>
+                              )}
+                            </p>
+                            {c.pairing_code && (
+                              <div className="font-mono text-sm text-amber-300">
+                                Código de pareamento: <strong>{c.pairing_code}</strong>
+                              </div>
+                            )}
+                            {c.last_qr_at && (
+                              <div className="text-slate-500 font-mono tabular-nums">
+                                Gerado em: {formatDateBR(c.last_qr_at, true)}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Pareamento opcional por número (apenas Baileys desconectado/aguardando) */}
+                      {isBaileys && c.status !== 'conectado' && (
+                        <div className="flex flex-wrap items-center gap-2 p-3 rounded-lg bg-[#0E1117]/70 border border-white/[0.06]">
+                          <input
+                            placeholder="DDI+DDD+Número (ex.: 5599981234567)"
+                            value={pairingPhones[c.id] ?? (c.phone_number && /^\d+$/.test(c.phone_number) ? c.phone_number : '')}
+                            onChange={(e) => setPairingPhones({ ...pairingPhones, [c.id]: e.target.value })}
+                            className="flex-1 min-w-[200px] h-8 px-2.5 rounded bg-[#08090C] border border-white/[0.10] font-mono text-[11px] text-white"
+                          />
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleRequestPairingCode(c.id)}
+                            className="h-8 px-3 rounded bg-white/[0.07] hover:bg-white/[0.12] text-[11px] font-medium text-slate-200 cursor-pointer disabled:opacity-50"
+                          >
+                            Gerar código de pareamento
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Controles de persistência */}
+                      {c.id !== 'conn-env-evolution' && (
+                        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/[0.06]">
+                          <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-300">
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={c.auto_reconnect}
+                                disabled={isBusy}
+                                onChange={() => handleTogglePersistence(c, 'auto_reconnect')}
+                              />
+                              Reconexão automática
+                            </label>
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={c.always_online}
+                                disabled={isBusy}
+                                onChange={() => handleTogglePersistence(c, 'always_online')}
+                              />
+                              Sempre online
+                            </label>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleConnAction(c.id, 'qrcode')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#4F6BFF] hover:bg-[#3F59E6] text-white font-medium cursor-pointer disabled:opacity-50"
+                            >
+                              {isBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <QrCode className="w-3 h-3" />}
+                              QR Code
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleConnAction(c.id, 'status')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.10] text-slate-200 cursor-pointer disabled:opacity-50"
+                            >
+                              <Wifi className="w-3 h-3" />
+                              Status
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleConnAction(c.id, 'reconnect')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.10] text-slate-200 cursor-pointer disabled:opacity-50"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              Reconectar
+                            </button>
+                            {c.status !== 'desconectado' && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleConnAction(c.id, 'logout')}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 cursor-pointer disabled:opacity-50"
+                              >
+                                <LogOut className="w-3 h-3" />
+                                Desconectar
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'templates' && (
+        <div className="grid lg:grid-cols-12 gap-6">
+          <form onSubmit={handleCreateTemplate} className="lg:col-span-5 p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4 h-fit">
+            <h2 className="font-display text-base font-semibold text-white">Nova resposta rápida</h2>
+            <input required placeholder="ex.: apresentacao_site_comercial" value={tplForm.name} onChange={(e) => setTplForm({ ...tplForm, name: e.target.value })} className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono text-xs text-white" />
+            <select value={tplForm.category} onChange={(e) => setTplForm({ ...tplForm, category: e.target.value as typeof tplForm.category })} className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white">
+              <option value="UTILITY">Atendimento / Retorno</option>
+              <option value="MARKETING">Apresentação comercial</option>
+              <option value="AUTHENTICATION">Confirmação</option>
+            </select>
+            <textarea required rows={4} placeholder="Texto reutilizável para respostas rápidas com instrução de opt-out (SAIR)." value={tplForm.body_text} onChange={(e) => setTplForm({ ...tplForm, body_text: e.target.value })} className="w-full p-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white" />
+            <button type="submit" className="w-full h-10 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-semibold cursor-pointer">
+              Salvar resposta rápida
+            </button>
+          </form>
+
+          <div className="lg:col-span-7 p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-3">
+            <h2 className="font-display text-base font-semibold text-white">Respostas rápidas salvas</h2>
+            <div className="divide-y divide-white/[0.05]">
+              {templates.map((tpl) => (
+                <div key={tpl.id} className="py-3.5 space-y-1 text-xs">
+                  <div className="flex justify-between gap-2">
+                    <span className="font-mono font-semibold text-white">{tpl.name}</span>
+                    <span className="text-[11px] text-slate-400">{tpl.category}</span>
+                  </div>
+                  <p className="text-slate-400 leading-relaxed">{tpl.body_text}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
