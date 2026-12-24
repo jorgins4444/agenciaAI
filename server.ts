@@ -12,7 +12,7 @@ import {
   persistAuthUsersToSupabase,
   saveRuntimeConfigValues,
 } from './server/runtimeConfig.ts';
-import { registerMcpRoutes } from './server/mcpRoute.ts';
+import { getMcpRuntimeStatus, registerMcpRoutes } from './server/mcpRoute.ts';
 import { ALLOWED_SALES_STAGES, GeminiService } from './server/geminiService.ts';
 import { enqueuePersistentTask, runWorkerCycle, type WorkerServiceName } from './server/agentWorkers.ts';
 import {
@@ -2616,6 +2616,154 @@ app.get('/api/reports', requireAuth, (_req, res) => {
       activeLeads.length > 0
         ? Number(((activeLeads.filter((l) => l.consent_status === 'autorizado').length / activeLeads.length) * 100).toFixed(1))
         : 0,
+  });
+});
+
+// Configuração do servidor MCP salva criptografada no Supabase (app_runtime_config)
+const buildMcpConfigResponse = () => {
+  const pub = getPublicRuntimeConfig();
+  const status = getMcpRuntimeStatus();
+  const primary = pub.items.find((i) => i.key === 'ERP_API_KEY');
+  const secondary = pub.items.find((i) => i.key === 'MCP_AUTH_API_KEY');
+  return {
+    enabled: status.enabled,
+    rate_limit_max: status.rate_limit_max,
+    has_api_key: Boolean(primary?.has_value),
+    masked_api_key: primary?.masked_value || '',
+    api_key_source: primary?.source || 'empty',
+    has_secondary_key: Boolean(secondary?.has_value),
+    masked_secondary_key: secondary?.masked_value || '',
+    updated_at: primary?.updated_at || null,
+    updated_by: primary?.updated_by || null,
+    storage_mode: pub.storage_mode,
+    supabase_configured: pub.supabase_bootstrap_configured,
+    persistent_encryption_ready: pub.persistent_encryption_ready,
+    tools_count: status.tools_count,
+    auth_configured: status.auth_configured,
+    tools: status.tools,
+    endpoints: ['/api/mcp', '/mcp', '/api/mcp/health'],
+  };
+};
+
+app.get('/api/mcp/config', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
+  await ensureRuntimeConfigLoaded(true);
+  res.json(buildMcpConfigResponse());
+});
+
+app.put('/api/mcp/config', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    enabled: z.boolean().optional(),
+    rate_limit_max: z.number().int().min(10).max(1000).optional(),
+    api_key: z.string().trim().optional(),
+    secondary_api_key: z.string().trim().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Configurações MCP inválidas.');
+    return;
+  }
+
+  const values: Record<string, string> = {};
+  if (parsed.data.enabled !== undefined) {
+    values.MCP_ENABLED = parsed.data.enabled ? 'true' : 'false';
+  }
+  if (parsed.data.rate_limit_max !== undefined) {
+    values.MCP_RATE_LIMIT_MAX = String(parsed.data.rate_limit_max);
+  }
+  if (parsed.data.api_key && parsed.data.api_key.length > 0) {
+    if (parsed.data.api_key.length < 16) {
+      safeError(res, 400, 'A chave principal MCP (ERP_API_KEY) precisa ter pelo menos 16 caracteres.');
+      return;
+    }
+    values.ERP_API_KEY = parsed.data.api_key;
+  }
+  if (parsed.data.secondary_api_key && parsed.data.secondary_api_key.length > 0) {
+    if (parsed.data.secondary_api_key.length < 16) {
+      safeError(res, 400, 'A chave secundária MCP precisa ter pelo menos 16 caracteres.');
+      return;
+    }
+    values.MCP_AUTH_API_KEY = parsed.data.secondary_api_key;
+  }
+
+  if (Object.keys(values).length === 0) {
+    res.json({ ok: true, supabase_saved: isSupabaseMode(), warning: null, config: buildMcpConfigResponse() });
+    return;
+  }
+
+  const result = await saveRuntimeConfigValues(values, req.user?.full_name || 'Administrador');
+  if (!result.ok) {
+    safeError(res, 400, result.error);
+    return;
+  }
+
+  logActivity(
+    'mcp_config',
+    'mcp',
+    'atualizacao',
+    `Configuração MCP atualizada: ${result.updatedKeys.join(', ')}`,
+    req.user?.full_name || 'Administrador',
+  );
+
+  res.json({
+    ok: true,
+    updated_keys: result.updatedKeys,
+    supabase_saved: result.supabaseSaved,
+    warning: result.warning || null,
+    config: buildMcpConfigResponse(),
+  });
+});
+
+app.post('/api/mcp/config/generate-key', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const target = req.body?.target === 'secondary' ? 'secondary' : 'primary';
+  const envKey = target === 'secondary' ? 'MCP_AUTH_API_KEY' : 'ERP_API_KEY';
+  const generatedKey = `mcp_${crypto.randomBytes(24).toString('base64url')}`;
+
+  const result = await saveRuntimeConfigValues(
+    {
+      [envKey]: generatedKey,
+      MCP_ENABLED: 'true',
+    },
+    req.user?.full_name || 'Administrador',
+  );
+
+  if (!result.ok) {
+    safeError(res, 400, result.error);
+    return;
+  }
+
+  logActivity(
+    'mcp_config',
+    envKey,
+    'rotacao_chave',
+    `Nova chave MCP gerada e salva (${target === 'secondary' ? 'secundária' : 'principal'}).`,
+    req.user?.full_name || 'Administrador',
+  );
+
+  res.json({
+    ok: true,
+    target,
+    generated_key: generatedKey,
+    supabase_saved: result.supabaseSaved,
+    warning: result.warning || null,
+    config: buildMcpConfigResponse(),
+  });
+});
+
+app.post('/api/mcp/config/test', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
+  await ensureRuntimeConfigLoaded(true);
+  const status = getMcpRuntimeStatus();
+  const ready = status.enabled && status.auth_configured;
+  res.json({
+    ok: ready,
+    enabled: status.enabled,
+    auth_configured: status.auth_configured,
+    tools_count: status.tools_count,
+    supabase_configured: isSupabaseMode(),
+    message: !status.enabled
+      ? 'O servidor MCP está desativado. Ative o botão acima e salve.'
+      : !status.auth_configured
+        ? 'Nenhuma chave válida configurada. Clique em "Gerar nova chave e salvar".'
+        : `Servidor MCP pronto para conexões com ${status.tools_count} ferramentas disponíveis.`,
   });
 });
 

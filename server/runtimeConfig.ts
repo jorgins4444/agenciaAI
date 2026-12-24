@@ -187,6 +187,33 @@ export const RUNTIME_CONFIG_SPECS: RuntimeConfigSpec[] = [
     is_secret: true,
     placeholder: 'Mínimo 16 caracteres aleatórios',
   },
+  {
+    key: 'MCP_AUTH_API_KEY',
+    label: 'Chave secundária MCP (opcional)',
+    category: 'aplicacao',
+    description: 'Chave adicional opcional para autenticar um segundo cliente MCP sem substituir a principal.',
+    is_secret: true,
+    placeholder: 'Opcional (mínimo 16 caracteres)',
+  },
+  {
+    key: 'MCP_ENABLED',
+    label: 'Servidor MCP ativo',
+    category: 'aplicacao',
+    description: 'Define se as rotas /api/mcp e /mcp aceitam conexões de IA ("true" ou "false").',
+    is_secret: false,
+    placeholder: 'true',
+  },
+  {
+    key: 'MCP_RATE_LIMIT_MAX',
+    label: 'Limite de requisições MCP por minuto',
+    category: 'aplicacao',
+    description: 'Quantidade máxima de chamadas por minuto por chave MCP (10 a 1000).',
+    is_secret: false,
+    placeholder: '120',
+    kind: 'number',
+    min: 10,
+    max: 1000,
+  },
   // Pagamentos
   {
     key: 'PAYMENT_API_KEY',

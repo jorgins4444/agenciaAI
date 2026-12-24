@@ -11,6 +11,7 @@ import {
 import { Play, Save } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatBRL, formatDateBR } from '../lib/formatters';
+import { McpConfigPanel } from './McpConfigPanel';
 import { RuntimeConfigPanel } from './RuntimeConfigPanel';
 import type {
   ActivityLog,
@@ -249,6 +250,8 @@ export const SettingsView: React.FC = () => {
           </div>
         )}
       </div>
+
+      <McpConfigPanel />
 
       <RuntimeConfigPanel />
 

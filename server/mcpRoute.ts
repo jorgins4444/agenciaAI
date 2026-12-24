@@ -37,8 +37,18 @@ const MCP_SERVER_INFO = {
 const SUPPORTED_PROTOCOLS = ['2025-03-26', '2024-11-05'];
 
 const RATE_LIMIT_MAP = new Map<string, { count: number; resetAt: number }>();
-const RATE_LIMIT_MAX = 120;
 const RATE_LIMIT_WINDOW_MS = 60_000;
+
+function isMcpEnabled(): boolean {
+  const raw = (process.env.MCP_ENABLED ?? 'true').trim().toLowerCase();
+  return raw !== 'false' && raw !== '0' && raw !== 'no';
+}
+
+function getMcpRateLimitMax(): number {
+  const parsed = Number(process.env.MCP_RATE_LIMIT_MAX);
+  if (!Number.isFinite(parsed)) return 120;
+  return Math.min(1000, Math.max(10, Math.round(parsed)));
+}
 
 function timingSafeEqualStr(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
@@ -47,7 +57,7 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function getAllowedMcpTokens(): string[] {
+export function getAllowedMcpTokens(): string[] {
   const candidates = [
     process.env.ERP_API_KEY?.trim() || '',
     process.env.MCP_AUTH_API_KEY?.trim() || '',
@@ -57,6 +67,18 @@ function getAllowedMcpTokens(): string[] {
 }
 
 function requireMcpToken(req: Request, res: Response, next: NextFunction): void {
+  if (!isMcpEnabled()) {
+    res.status(503).json({
+      jsonrpc: '2.0',
+      error: {
+        code: -32003,
+        message: 'O servidor MCP está desativado nas configurações do painel.',
+      },
+      id: null,
+    });
+    return;
+  }
+
   const allowed = getAllowedMcpTokens();
   if (allowed.length === 0) {
     res.status(401).json({
@@ -91,9 +113,10 @@ function requireMcpToken(req: Request, res: Response, next: NextFunction): void 
   const keyHash = crypto.createHash('sha256').update(provided).digest('hex').slice(0, 12);
   const now = Date.now();
   const bucket = RATE_LIMIT_MAP.get(keyHash);
+  const rateLimitMax = getMcpRateLimitMax();
   if (!bucket || now >= bucket.resetAt) {
     RATE_LIMIT_MAP.set(keyHash, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
-  } else if (bucket.count >= RATE_LIMIT_MAX) {
+  } else if (bucket.count >= rateLimitMax) {
     res.status(429).json({
       jsonrpc: '2.0',
       error: { code: -32002, message: 'Limite de requisições MCP excedido. Aguarde alguns segundos.' },
@@ -1122,15 +1145,37 @@ async function handleRpcMessage(msg: JsonRpcRequest): Promise<Record<string, unk
   }
 }
 
+export function getMcpToolSummaries(): Array<{ name: string; description: string }> {
+  return TOOLS.map(({ name, description }) => ({ name, description }));
+}
+
+export function getMcpRuntimeStatus(): {
+  enabled: boolean;
+  rate_limit_max: number;
+  tools_count: number;
+  auth_configured: boolean;
+  tools: Array<{ name: string; description: string }>;
+} {
+  return {
+    enabled: isMcpEnabled(),
+    rate_limit_max: getMcpRateLimitMax(),
+    tools_count: TOOLS.length,
+    auth_configured: getAllowedMcpTokens().length > 0,
+    tools: getMcpToolSummaries(),
+  };
+}
+
 export function registerMcpRoutes(app: import('express').Express): void {
   const healthHandler = (_req: Request, res: Response) => {
     res.json({
-      status: 'ok',
+      status: isMcpEnabled() ? 'ok' : 'disabled',
       protocol: 'mcp-streamable-http',
       server: MCP_SERVER_INFO,
       endpoints: ['/api/mcp', '/mcp'],
       tools_count: TOOLS.length,
       auth_configured: getAllowedMcpTokens().length > 0,
+      enabled: isMcpEnabled(),
+      rate_limit_max: getMcpRateLimitMax(),
     });
   };
 
