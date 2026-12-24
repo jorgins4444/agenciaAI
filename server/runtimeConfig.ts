@@ -297,27 +297,46 @@ let lastLoadedAt = 0;
 let loadingPromise: Promise<void> | null = null;
 const CACHE_TTL_MS = 60_000;
 
+function deriveRuntimeKey(secret: string): Buffer {
+  return crypto.createHash('sha256').update(`agencia-runtime-config:${secret.trim()}`).digest();
+}
+
 function getEncryptionKey(): Buffer {
+  // Usa apenas chaves de infraestrutura (imutáveis pelo painel) para que
+  // salvar TAVILY_KEY_ENCRYPTION_SECRET ou SESSION_SECRET nunca invalide
+  // a descriptografia de ERP_API_KEY em cold starts da Vercel.
   const secret =
-    process.env.APP_CONFIG_ENCRYPTION_KEY ||
-    process.env.TAVILY_KEY_ENCRYPTION_SECRET ||
-    process.env.SESSION_SECRET ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.APP_CONFIG_ENCRYPTION_KEY?.trim() ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
     '';
-  if (secret.trim().length >= 8) {
-    return crypto.createHash('sha256').update(`agencia-runtime-config:${secret.trim()}`).digest();
+  if (secret.length >= 8) {
+    return deriveRuntimeKey(secret);
   }
   return EPHEMERAL_FALLBACK_KEY;
 }
 
+function getLegacyDecryptionKeys(): Buffer[] {
+  const keys: Buffer[] = [getEncryptionKey()];
+  const legacySecrets = [
+    process.env.TAVILY_KEY_ENCRYPTION_SECRET?.trim(),
+    process.env.SESSION_SECRET?.trim(),
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim(),
+  ].filter((s): s is string => Boolean(s && s.length >= 8));
+  for (const s of legacySecrets) {
+    const derived = deriveRuntimeKey(s);
+    if (!keys.some((k) => k.equals(derived))) {
+      keys.push(derived);
+    }
+  }
+  return keys;
+}
+
 export function isPersistentConfigEncryptionReady(): boolean {
   const secret =
-    process.env.APP_CONFIG_ENCRYPTION_KEY ||
-    process.env.TAVILY_KEY_ENCRYPTION_SECRET ||
-    process.env.SESSION_SECRET ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.APP_CONFIG_ENCRYPTION_KEY?.trim() ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
     '';
-  return secret.trim().length >= 8;
+  return secret.length >= 8;
 }
 
 function encryptValue(plain: string): string {
@@ -336,19 +355,21 @@ function decryptValue(stored: string): string | null {
   }
   const parts = stored.split(':');
   if (parts.length !== 5) return null;
-  try {
-    const [, , ivHex, tagHex, dataHex] = parts;
-    const key = getEncryptionKey();
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
-    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-    const decrypted = Buffer.concat([
-      decipher.update(Buffer.from(dataHex, 'hex')),
-      decipher.final(),
-    ]);
-    return decrypted.toString('utf8');
-  } catch {
-    return null;
+  const [, , ivHex, tagHex, dataHex] = parts;
+  const iv = Buffer.from(ivHex, 'hex');
+  const tag = Buffer.from(tagHex, 'hex');
+  const data = Buffer.from(dataHex, 'hex');
+  for (const key of getLegacyDecryptionKeys()) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+      return decrypted.toString('utf8');
+    } catch {
+      // tenta próxima chave legada
+    }
   }
+  return null;
 }
 
 export function maskConfigValue(value: string, isSecret: boolean): string {

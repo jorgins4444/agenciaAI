@@ -13,6 +13,7 @@ import {
 import { getProviderEnvStatus } from './aiProvider.ts';
 import { getWhatsAppEnvStatus, isPhoneSuppressed, sendWhatsAppMessage } from './whatsappService.ts';
 import { enqueueTavilyJob, normalizeBrazilianPhone } from './tavilyService.ts';
+import { ensureRuntimeConfigLoaded } from './runtimeConfig.ts';
 import type { LeadStatus } from '../src/types/domain.ts';
 
 interface JsonRpcRequest {
@@ -66,68 +67,107 @@ export function getAllowedMcpTokens(): string[] {
   return Array.from(new Set(candidates));
 }
 
-function requireMcpToken(req: Request, res: Response, next: NextFunction): void {
-  if (!isMcpEnabled()) {
-    res.status(503).json({
-      jsonrpc: '2.0',
-      error: {
-        code: -32003,
-        message: 'O servidor MCP está desativado nas configurações do painel.',
-      },
-      id: null,
-    });
-    return;
-  }
+let lastForceRefreshAt = 0;
+const FORCE_REFRESH_COOLDOWN_MS = 5_000;
 
-  const allowed = getAllowedMcpTokens();
-  if (allowed.length === 0) {
-    res.status(401).json({
-      jsonrpc: '2.0',
-      error: {
-        code: -32001,
-        message:
-          'Configure ERP_API_KEY (mínimo 16 caracteres) em Configurações → Variáveis de Ambiente para autenticar conexões MCP.',
-      },
-      id: null,
-    });
-    return;
-  }
-
+function extractProvidedToken(req: Request): string {
   const authHeader = req.headers.authorization || '';
   const apiKeyHeader = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
-  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
-  const provided = bearer || apiKeyHeader;
+  const bearer = /^Bearer\s+/i.test(authHeader) ? authHeader.replace(/^Bearer\s+/i, '').trim() : '';
+  return bearer || apiKeyHeader;
+}
 
-  if (!provided || !allowed.some((expected) => timingSafeEqualStr(provided, expected))) {
-    res.status(401).json({
-      jsonrpc: '2.0',
-      error: {
-        code: -32001,
-        message: 'Token inválido ou ausente. Envie Authorization: Bearer <ERP_API_KEY>.',
-      },
-      id: null,
-    });
-    return;
-  }
+function requireMcpToken(req: Request, res: Response, next: NextFunction): void {
+  void (async () => {
+    try {
+      if (!isMcpEnabled()) {
+        res.status(503).json({
+          jsonrpc: '2.0',
+          error: {
+            code: -32003,
+            message: 'O servidor MCP está desativado nas configurações do painel.',
+          },
+          id: null,
+        });
+        return;
+      }
 
-  const keyHash = crypto.createHash('sha256').update(provided).digest('hex').slice(0, 12);
-  const now = Date.now();
-  const bucket = RATE_LIMIT_MAP.get(keyHash);
-  const rateLimitMax = getMcpRateLimitMax();
-  if (!bucket || now >= bucket.resetAt) {
-    RATE_LIMIT_MAP.set(keyHash, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
-  } else if (bucket.count >= rateLimitMax) {
-    res.status(429).json({
-      jsonrpc: '2.0',
-      error: { code: -32002, message: 'Limite de requisições MCP excedido. Aguarde alguns segundos.' },
-      id: null,
-    });
-    return;
-  } else {
-    bucket.count += 1;
-  }
+      const provided = extractProvidedToken(req);
+      let allowed = getAllowedMcpTokens();
 
-  next();
+      // Se a chave não bateu (ou ainda não está no cache desta instância Vercel),
+      // recarrega do Supabase respeitando cooldown de 5s.
+      const matchesInitial =
+        Boolean(provided) && allowed.some((expected) => timingSafeEqualStr(provided, expected));
+      if (!matchesInitial && Date.now() - lastForceRefreshAt >= FORCE_REFRESH_COOLDOWN_MS) {
+        lastForceRefreshAt = Date.now();
+        await ensureRuntimeConfigLoaded(true);
+        allowed = getAllowedMcpTokens();
+      }
+
+      if (allowed.length === 0) {
+        res.status(401).json({
+          jsonrpc: '2.0',
+          error: {
+            code: -32001,
+            message:
+              'Configure ERP_API_KEY (mínimo 16 caracteres) em Configurações → Servidor MCP para autenticar conexões.',
+          },
+          id: null,
+        });
+        return;
+      }
+
+      if (!provided) {
+        res.status(401).json({
+          jsonrpc: '2.0',
+          error: {
+            code: -32001,
+            message:
+              req.method === 'GET'
+                ? 'Nenhum cabeçalho Authorization foi enviado. Para checar status no navegador use /api/mcp/health; para conectar uma IA use POST /api/mcp com Authorization: Bearer <ERP_API_KEY>.'
+                : 'Token ausente. Envie o cabeçalho Authorization: Bearer <ERP_API_KEY> (ou x-api-key).',
+          },
+          id: null,
+        });
+        return;
+      }
+
+      if (!allowed.some((expected) => timingSafeEqualStr(provided, expected))) {
+        res.status(401).json({
+          jsonrpc: '2.0',
+          error: {
+            code: -32001,
+            message:
+              'O token enviado não confere com ERP_API_KEY salvo no Supabase. Confira se não há espaços extras ou gere uma nova chave em Configurações → Servidor MCP.',
+          },
+          id: null,
+        });
+        return;
+      }
+
+      const keyHash = crypto.createHash('sha256').update(provided).digest('hex').slice(0, 12);
+      const now = Date.now();
+      const bucket = RATE_LIMIT_MAP.get(keyHash);
+      const rateLimitMax = getMcpRateLimitMax();
+      if (!bucket || now >= bucket.resetAt) {
+        RATE_LIMIT_MAP.set(keyHash, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+      } else if (bucket.count >= rateLimitMax) {
+        res.status(429).json({
+          jsonrpc: '2.0',
+          error: { code: -32002, message: 'Limite de requisições MCP excedido. Aguarde alguns segundos.' },
+          id: null,
+        });
+        return;
+      } else {
+        bucket.count += 1;
+      }
+
+      next();
+    } catch (err) {
+      next(err);
+    }
+  })();
 }
 
 function buildTools(): ToolDefinition[] {
