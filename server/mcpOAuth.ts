@@ -101,15 +101,53 @@ export function getConfiguredOAuthClient(): { clientId: string; clientSecret: st
   return { clientId, clientSecret };
 }
 
+export function parseIssuerUrls(raw: string): string[] {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return [];
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const valid: string[] = [];
+    for (const entry of parsed) {
+      if (typeof entry !== 'string') continue;
+      const clean = entry.trim().replace(/\/+$/, '');
+      if (!clean) continue;
+      try {
+        const u = new URL(clean);
+        const isLoopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1';
+        if ((u.protocol === 'https:' || (u.protocol === 'http:' && isLoopback)) && !u.hash && !u.search) {
+          if (!valid.includes(clean)) valid.push(clean);
+        }
+      } catch {
+        // ignora URL inválida
+      }
+    }
+    return valid;
+  } catch {
+    return [];
+  }
+}
+
+export function getOAuthIssuerUrls(req?: Request): string[] {
+  const configured = parseIssuerUrls(process.env.MCP_OAUTH_ISSUER_URLS || '');
+  if (configured.length > 0) return configured;
+  if (req) return [getBaseOrigin(req)];
+  const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  return appUrl ? [appUrl] : [];
+}
+
 export function getMcpOAuthPublicStatus() {
   const client = getConfiguredOAuthClient();
   const rawUris = (process.env.MCP_OAUTH_ALLOWED_REDIRECT_URIS || '').trim();
+  const issuerUrls = getOAuthIssuerUrls();
   return {
     enabled: isMcpOAuthEnabled(),
     configured: Boolean(client),
     client_id: client?.clientId || '',
     has_client_secret: Boolean(client?.clientSecret),
     allowed_redirect_uris: rawUris,
+    issuer_urls: issuerUrls,
+    issuer_urls_json: issuerUrls.length > 0 ? JSON.stringify(issuerUrls) : '',
   };
 }
 
@@ -305,9 +343,10 @@ export function registerMcpOAuthRoutes(app: Express): void {
   // Descoberta OAuth 2.0 (RFC 8414 & RFC 9728 — exigido por Claude.ai / MCP Inspector)
   const protectedResourceHandler = (req: Request, res: Response) => {
     const origin = getBaseOrigin(req);
+    const issuers = getOAuthIssuerUrls(req);
     res.json({
       resource: `${origin}/api/mcp`,
-      authorization_servers: [origin],
+      authorization_servers: issuers,
       scopes_supported: ['mcp:tools'],
       bearer_methods_supported: ['header'],
     });
@@ -315,8 +354,10 @@ export function registerMcpOAuthRoutes(app: Express): void {
 
   const authServerMetadataHandler = (req: Request, res: Response) => {
     const origin = getBaseOrigin(req);
+    const issuers = getOAuthIssuerUrls(req);
+    const primaryIssuer = issuers[0] || origin;
     res.json({
-      issuer: origin,
+      issuer: primaryIssuer,
       authorization_endpoint: `${origin}/oauth/authorize`,
       token_endpoint: `${origin}/oauth/token`,
       scopes_supported: ['mcp:tools'],

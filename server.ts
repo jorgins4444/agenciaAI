@@ -2775,6 +2775,7 @@ app.put('/api/mcp/oauth/config', requireAuth, requireAdmin, async (req: AuthRequ
     client_id: z.string().trim().optional(),
     client_secret: z.string().trim().optional(),
     allowed_redirect_uris: z.string().trim().optional(),
+    issuer_urls: z.union([z.string(), z.array(z.string())]).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -2822,6 +2823,49 @@ app.put('/api/mcp/oauth/config', requireAuth, requireAdmin, async (req: AuthRequ
       values.MCP_OAUTH_ALLOWED_REDIRECT_URIS = cleaned.join(', ');
     } else {
       await deleteRuntimeConfigKey('MCP_OAUTH_ALLOWED_REDIRECT_URIS');
+    }
+  }
+  if (parsed.data.issuer_urls !== undefined) {
+    let list: string[] = [];
+    if (Array.isArray(parsed.data.issuer_urls)) {
+      list = parsed.data.issuer_urls;
+    } else {
+      const rawIssuer = parsed.data.issuer_urls.trim();
+      if (rawIssuer) {
+        try {
+          const decoded = JSON.parse(rawIssuer) as unknown;
+          if (!Array.isArray(decoded) || !decoded.every((x) => typeof x === 'string')) {
+            safeError(res, 400, 'URLs do emissor devem estar no formato de array JSON, ex.: ["https://seu-projeto.vercel.app"].');
+            return;
+          }
+          list = decoded;
+        } catch {
+          safeError(res, 400, 'JSON inválido em URLs do emissor. Use o formato ["https://seu-projeto.vercel.app"].');
+          return;
+        }
+      }
+    }
+    const validIssuers: string[] = [];
+    for (const item of list) {
+      const clean = item.trim().replace(/\/+$/, '');
+      if (!clean) continue;
+      try {
+        const u = new URL(clean);
+        const isLoopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1';
+        if ((u.protocol !== 'https:' && !(u.protocol === 'http:' && isLoopback)) || u.hash || u.search) {
+          safeError(res, 400, `URL do emissor inválida (use HTTPS ou localhost, sem query/hash): ${clean}`);
+          return;
+        }
+        if (!validIssuers.includes(clean)) validIssuers.push(clean);
+      } catch {
+        safeError(res, 400, `URL do emissor inválida: ${clean}`);
+        return;
+      }
+    }
+    if (validIssuers.length > 0) {
+      values.MCP_OAUTH_ISSUER_URLS = JSON.stringify(validIssuers);
+    } else {
+      await deleteRuntimeConfigKey('MCP_OAUTH_ISSUER_URLS');
     }
   }
 

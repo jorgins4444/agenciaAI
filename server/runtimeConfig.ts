@@ -246,6 +246,14 @@ export const RUNTIME_CONFIG_SPECS: RuntimeConfigSpec[] = [
     is_secret: false,
     placeholder: 'https://claude.ai/api/mcp/auth_callback',
   },
+  {
+    key: 'MCP_OAUTH_ISSUER_URLS',
+    label: 'URLs do emissor OAuth (array JSON)',
+    category: 'aplicacao',
+    description: 'Array JSON com as URLs do emissor (issuer) aceitas no login OAuth do MCP.',
+    is_secret: false,
+    placeholder: '["https://seu-projeto.vercel.app"]',
+  },
   // Pagamentos
   {
     key: 'PAYMENT_API_KEY',

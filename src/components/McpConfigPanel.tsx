@@ -41,6 +41,8 @@ interface McpConfigResponse {
     client_id: string;
     has_client_secret: boolean;
     allowed_redirect_uris: string;
+    issuer_urls?: string[];
+    issuer_urls_json?: string;
   };
 }
 
@@ -55,6 +57,7 @@ export const McpConfigPanel: React.FC = () => {
   const [oauthClientIdDraft, setOauthClientIdDraft] = useState('');
   const [oauthClientSecretDraft, setOauthClientSecretDraft] = useState('');
   const [oauthRedirectUrisDraft, setOauthRedirectUrisDraft] = useState('');
+  const [oauthIssuerUrlsDraft, setOauthIssuerUrlsDraft] = useState('');
   const [revealedOAuth, setRevealedOAuth] = useState<{ clientId: string; clientSecret: string } | null>(null);
   const [savingOAuth, setSavingOAuth] = useState(false);
   const [generatingOAuth, setGeneratingOAuth] = useState(false);
@@ -75,6 +78,8 @@ export const McpConfigPanel: React.FC = () => {
   const oauthTokenUrl = `${origin}/oauth/token`;
   const oauthDiscoveryUrl = `${origin}/.well-known/oauth-authorization-server`;
 
+  const defaultIssuerJson = JSON.stringify([origin], null, 0);
+
   const applyConfig = (res: McpConfigResponse) => {
     setConfig(res);
     setEnabled(res.enabled);
@@ -83,6 +88,9 @@ export const McpConfigPanel: React.FC = () => {
       setOauthEnabled(res.oauth.enabled);
       setOauthClientIdDraft(res.oauth.client_id || '');
       setOauthRedirectUrisDraft(res.oauth.allowed_redirect_uris || '');
+      setOauthIssuerUrlsDraft(res.oauth.issuer_urls_json || defaultIssuerJson);
+    } else {
+      setOauthIssuerUrlsDraft(defaultIssuerJson);
     }
     setForbidden(false);
   };
@@ -187,6 +195,7 @@ export const McpConfigPanel: React.FC = () => {
       const body: Record<string, unknown> = {
         enabled: oauthEnabled,
         allowed_redirect_uris: oauthRedirectUrisDraft.trim(),
+        issuer_urls: oauthIssuerUrlsDraft.trim(),
       };
       if (oauthClientIdDraft.trim()) body.client_id = oauthClientIdDraft.trim();
       if (oauthClientSecretDraft.trim()) body.client_secret = oauthClientSecretDraft.trim();
@@ -548,6 +557,42 @@ export const McpConfigPanel: React.FC = () => {
               className="w-full px-3 py-2 rounded-lg bg-black/30 border border-white/[0.08] text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500/50"
             />
           </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-xs font-medium text-slate-200">
+              URLs do emissor OAuth (array JSON)
+            </label>
+            <div className="flex items-center gap-2 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setOauthIssuerUrlsDraft(defaultIssuerJson)}
+                className="text-slate-400 hover:text-white"
+              >
+                Usar padrão
+              </button>
+              <button
+                type="button"
+                onClick={() => copyText('oa-issuers', oauthIssuerUrlsDraft || defaultIssuerJson)}
+                className="text-slate-300 hover:text-white inline-flex items-center gap-1"
+              >
+                {copiedId === 'oa-issuers' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                Copiar JSON
+              </button>
+            </div>
+          </div>
+          <textarea
+            rows={2}
+            value={oauthIssuerUrlsDraft}
+            onChange={(e) => setOauthIssuerUrlsDraft(e.target.value)}
+            placeholder={defaultIssuerJson}
+            className="w-full px-3 py-2 rounded-lg bg-black/30 border border-white/[0.08] text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500/50"
+          />
+          <p className="text-[11px] text-slate-500">
+            URLs do emissor que o login OAuth pode usar, como um array JSON. Preenchido automaticamente com a URL
+            desta aplicação; altere apenas se o seu IdP exigir outro emissor.
+          </p>
         </div>
 
         <div className="space-y-1.5">
