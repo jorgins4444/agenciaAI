@@ -38,6 +38,8 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   const [suppression, setSuppression] = useState<SuppressionEntry[]>([]);
   const [viewMode, setViewMode] = useState<'table' | 'kanban' | 'suppression'>('table');
   const [search, setSearch] = useState('');
+  const [stateFilter, setStateFilter] = useState('');
+  const [cityFilter, setCityFilter] = useState('');
   const [nicheFilter, setNicheFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState(defaultFilterStatus);
   const [sortBy, setSortBy] = useState<'updated' | 'score' | 'name'>('updated');
@@ -90,25 +92,109 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
     loadLeads();
   }, []);
 
+  const normalizeFilterText = (value: string) =>
+    value
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .trim();
+
+  const availableStates = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const lead of leads) {
+      const uf = (lead.state || '').trim().toUpperCase();
+      if (!uf) continue;
+      counts.set(uf, (counts.get(uf) || 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0], 'pt-BR'));
+  }, [leads]);
+
+  const availableCities = useMemo(() => {
+    const counts = new Map<string, { label: string; count: number }>();
+    for (const lead of leads) {
+      const uf = (lead.state || '').trim().toUpperCase();
+      if (stateFilter && uf !== stateFilter) continue;
+      const cityLabel = (lead.city || '').trim();
+      if (!cityLabel) continue;
+      const key = normalizeFilterText(cityLabel);
+      const prev = counts.get(key);
+      if (prev) prev.count += 1;
+      else counts.set(key, { label: cityLabel, count: 1 });
+    }
+    return Array.from(counts.entries()).sort((a, b) =>
+      a[1].label.localeCompare(b[1].label, 'pt-BR'),
+    );
+  }, [leads, stateFilter]);
+
+  const availableNiches = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const n of ALL_NICHES) {
+      map.set(normalizeFilterText(n), n);
+    }
+    for (const lead of leads) {
+      const label = (lead.niche || '').trim();
+      if (!label) continue;
+      const key = normalizeFilterText(label);
+      if (!map.has(key)) map.set(key, label);
+    }
+    return Array.from(map.entries()).sort((a, b) => a[1].localeCompare(b[1], 'pt-BR'));
+  }, [leads]);
+
+  const hasActiveFilters = Boolean(
+    search.trim() || stateFilter || cityFilter || nicheFilter || statusFilter !== defaultFilterStatus,
+  );
+
+  const handleStateFilterChange = (nextState: string) => {
+    setStateFilter(nextState);
+    if (nextState && cityFilter) {
+      const cityExistsInState = leads.some(
+        (l) =>
+          (l.state || '').trim().toUpperCase() === nextState &&
+          normalizeFilterText(l.city || '') === cityFilter,
+      );
+      if (!cityExistsInState) setCityFilter('');
+    }
+  };
+
+  const handleClearFilters = () => {
+    setSearch('');
+    setStateFilter('');
+    setCityFilter('');
+    setNicheFilter('');
+    setStatusFilter(defaultFilterStatus);
+  };
+
   const filteredLeads = useMemo(() => {
     let rows = [...leads];
-    const q = search.trim().toLowerCase();
+    const q = normalizeFilterText(search);
     if (q) {
       rows = rows.filter(
         (l) =>
-          l.company_name.toLowerCase().includes(q) ||
-          l.contact_name.toLowerCase().includes(q) ||
-          l.city.toLowerCase().includes(q) ||
-          l.niche.toLowerCase().includes(q),
+          normalizeFilterText(l.company_name).includes(q) ||
+          normalizeFilterText(l.contact_name).includes(q) ||
+          normalizeFilterText(l.city).includes(q) ||
+          normalizeFilterText(l.state).includes(q) ||
+          normalizeFilterText(l.niche).includes(q) ||
+          normalizeFilterText(l.neighborhood || '').includes(q) ||
+          l.phone.includes(q) ||
+          l.whatsapp.includes(q),
       );
     }
-    if (nicheFilter) rows = rows.filter((l) => l.niche === nicheFilter);
+    if (stateFilter) {
+      rows = rows.filter((l) => (l.state || '').trim().toUpperCase() === stateFilter);
+    }
+    if (cityFilter) {
+      rows = rows.filter((l) => normalizeFilterText(l.city || '') === cityFilter);
+    }
+    if (nicheFilter) {
+      rows = rows.filter((l) => normalizeFilterText(l.niche || '') === nicheFilter);
+    }
     if (statusFilter) rows = rows.filter((l) => l.status === statusFilter);
     if (sortBy === 'score') rows.sort((a, b) => b.opportunity_score - a.opportunity_score);
-    else if (sortBy === 'name') rows.sort((a, b) => a.company_name.localeCompare(b.company_name));
+    else if (sortBy === 'name') rows.sort((a, b) => a.company_name.localeCompare(b.company_name, 'pt-BR'));
     else rows.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
     return rows;
-  }, [leads, search, nicheFilter, statusFilter, sortBy]);
+  }, [leads, search, stateFilter, cityFilter, nicheFilter, statusFilter, sortBy]);
 
   const handleCreateLead = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -300,35 +386,84 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
         </div>
 
         {viewMode !== 'suppression' && (
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Buscar empresa, cidade..."
-                className="h-9 pl-8 pr-3 rounded-lg bg-[#0E1117] border border-white/[0.08] text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#4F6BFF]"
-              />
-            </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+            <span className="font-mono tabular-nums">
+              {filteredLeads.length} de {leads.length} leads
+            </span>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={handleClearFilters}
+                className="text-[#8EA2FF] hover:text-white cursor-pointer"
+              >
+                Limpar filtros
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {viewMode !== 'suppression' && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 p-3 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+          <div className="relative sm:col-span-2 lg:col-span-2">
+            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Buscar empresa, cidade, nicho, telefone..."
+              className="w-full h-9 pl-8 pr-3 rounded-lg bg-[#08090C] border border-white/[0.08] text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#4F6BFF]"
+            />
+          </div>
+          <select
+            aria-label="Filtrar por estado"
+            value={stateFilter}
+            onChange={(e) => handleStateFilterChange(e.target.value)}
+            className="h-9 px-2.5 rounded-lg bg-[#08090C] border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-[#4F6BFF]"
+          >
+            <option value="">Todos os estados</option>
+            {availableStates.map(([uf, count]) => (
+              <option key={uf} value={uf}>
+                {uf} ({count})
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Filtrar por cidade"
+            value={cityFilter}
+            onChange={(e) => setCityFilter(e.target.value)}
+            className="h-9 px-2.5 rounded-lg bg-[#08090C] border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-[#4F6BFF]"
+          >
+            <option value="">
+              {stateFilter ? `Todas as cidades (${stateFilter})` : 'Todas as cidades'}
+            </option>
+            {availableCities.map(([key, info]) => (
+              <option key={key} value={key}>
+                {info.label} ({info.count})
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Filtrar por nicho"
+            value={nicheFilter}
+            onChange={(e) => setNicheFilter(e.target.value)}
+            className="h-9 px-2.5 rounded-lg bg-[#08090C] border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-[#4F6BFF]"
+          >
+            <option value="">Todos os nichos</option>
+            {availableNiches.map(([key, label]) => (
+              <option key={key} value={key}>
+                {label}
+              </option>
+            ))}
+          </select>
+          <div className="grid grid-cols-2 gap-2">
             <select
-              value={nicheFilter}
-              onChange={(e) => setNicheFilter(e.target.value)}
-              className="h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-[#4F6BFF]"
-            >
-              <option value="">Todos os nichos</option>
-              {ALL_NICHES.map((n) => (
-                <option key={n} value={n}>
-                  {n}
-                </option>
-              ))}
-            </select>
-            <select
+              aria-label="Filtrar por etapa"
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
-              className="h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-[#4F6BFF]"
+              className="h-9 px-2 rounded-lg bg-[#08090C] border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-[#4F6BFF]"
             >
-              <option value="">Todas as etapas</option>
+              <option value="">Etapas</option>
               {LEAD_STATUS_ORDER.map((st) => (
                 <option key={st} value={st}>
                   {LEAD_STATUS_LABELS[st]}
@@ -336,17 +471,18 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
               ))}
             </select>
             <select
+              aria-label="Ordenar leads"
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as 'updated' | 'score' | 'name')}
-              className="h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-[#4F6BFF]"
+              className="h-9 px-2 rounded-lg bg-[#08090C] border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-[#4F6BFF]"
             >
-              <option value="updated">Mais recentes</option>
-              <option value="score">Maior pontuação</option>
-              <option value="name">Ordem alfabética</option>
+              <option value="updated">Recentes</option>
+              <option value="score">Pontuação</option>
+              <option value="name">A–Z</option>
             </select>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {error && (
         <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg px-4 py-2.5">

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AiCenterView } from './components/AiCenterView';
 import { AppShell } from './components/AppShell';
 import { AuthScreen } from './components/AuthScreen';
@@ -33,6 +33,14 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<NavSectionId>('overview');
   const [dashboard, setDashboard] = useState<DashboardPayload | null>(null);
   const [dashboardLoading, setDashboardLoading] = useState(false);
+  const [dashboardRefreshing, setDashboardRefreshing] = useState(false);
+  const [dashboardUpdatedAt, setDashboardUpdatedAt] = useState<Date | null>(null);
+  const dashboardInFlightRef = useRef(false);
+  const hasDashboardRef = useRef(false);
+
+  useEffect(() => {
+    hasDashboardRef.current = Boolean(dashboard);
+  }, [dashboard]);
 
   useEffect(() => {
     if (publicDemoSlug) {
@@ -59,20 +67,69 @@ export default function App() {
     };
   }, [publicDemoSlug]);
 
-  const loadDashboard = useCallback(() => {
-    if (!user) return;
-    setDashboardLoading(true);
-    apiRequest<DashboardPayload>('/api/dashboard')
-      .then(setDashboard)
-      .catch(() => {})
-      .finally(() => setDashboardLoading(false));
-  }, [user]);
+  const fetchDashboard = useCallback(
+    (opts?: { silent?: boolean; force?: boolean }) => {
+      if (!user || dashboardInFlightRef.current) return;
+      const silent = opts?.silent ?? hasDashboardRef.current;
+      dashboardInFlightRef.current = true;
+      if (!silent) {
+        setDashboardLoading(true);
+      } else {
+        setDashboardRefreshing(true);
+      }
+      const endpoint = opts?.force ? '/api/dashboard?fresh=1' : '/api/dashboard';
+      apiRequest<DashboardPayload>(endpoint)
+        .then((payload) => {
+          setDashboard(payload);
+          setDashboardUpdatedAt(new Date());
+        })
+        .catch(() => {})
+        .finally(() => {
+          dashboardInFlightRef.current = false;
+          setDashboardLoading(false);
+          setDashboardRefreshing(false);
+        });
+    },
+    [user],
+  );
 
+  const loadDashboard = useCallback(() => {
+    fetchDashboard({ silent: true, force: true });
+  }, [fetchDashboard]);
+
+  // Carga inicial + atualização ao voltar para a visão geral
   useEffect(() => {
-    if (user) {
-      loadDashboard();
+    if (!user) return;
+    if (activeSection === 'overview' || !hasDashboardRef.current) {
+      fetchDashboard({ silent: hasDashboardRef.current });
     }
-  }, [user, loadDashboard]);
+  }, [user, activeSection, fetchDashboard]);
+
+  // Atualização em tempo real do Panorama comercial (polling silencioso a cada 5s + foco/visibilidade)
+  useEffect(() => {
+    if (!user || activeSection !== 'overview') return;
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchDashboard({ silent: true });
+      }
+    }, 5000);
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        fetchDashboard({ silent: true });
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+    };
+  }, [user, activeSection, fetchDashboard]);
 
   const handleOpenPublicDemo = (slug: string) => {
     window.history.pushState({}, '', `/demo/${slug}`);
@@ -121,6 +178,7 @@ export default function App() {
     setAuthToken(null);
     setUser(null);
     setDashboard(null);
+    setDashboardUpdatedAt(null);
   };
 
   const renderContent = () => {
@@ -130,6 +188,9 @@ export default function App() {
           <OverviewView
             data={dashboard}
             loading={dashboardLoading}
+            refreshing={dashboardRefreshing}
+            lastUpdatedAt={dashboardUpdatedAt}
+            onRefresh={loadDashboard}
             onNavigate={setActiveSection}
           />
         );
@@ -177,6 +238,9 @@ export default function App() {
           <OverviewView
             data={dashboard}
             loading={dashboardLoading}
+            refreshing={dashboardRefreshing}
+            lastUpdatedAt={dashboardUpdatedAt}
+            onRefresh={loadDashboard}
             onNavigate={setActiveSection}
           />
         );

@@ -550,8 +550,10 @@ app.post('/api/public/demos/:slug/feedback', (req, res) => {
 // ============================================================================
 // DASHBOARD OVERVIEW
 // ============================================================================
-app.get('/api/dashboard', requireAuth, async (_req, res) => {
-  await loadLeadsFromSupabase();
+app.get('/api/dashboard', requireAuth, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  const forceFresh = req.query.fresh === '1';
+  await loadLeadsFromSupabase(forceFresh);
   const db = loadDb();
   const activeLeads = db.leads.filter((l) => !l.deleted_at);
   const qualifiedStatuses = new Set<LeadStatus>([
@@ -648,9 +650,17 @@ const leadInputSchema = z.object({
 app.get('/api/leads', requireAuth, async (req, res) => {
   await loadLeadsFromSupabase();
   const db = loadDb();
-  const q = String(req.query.q || '').trim().toLowerCase();
-  const niche = String(req.query.niche || '').trim();
-  const city = String(req.query.city || '').trim();
+  const normalizeText = (value: string) =>
+    value
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .trim();
+
+  const q = normalizeText(String(req.query.q || ''));
+  const state = String(req.query.state || '').trim().toUpperCase();
+  const niche = normalizeText(String(req.query.niche || ''));
+  const city = normalizeText(String(req.query.city || ''));
   const status = String(req.query.status || '').trim();
   const includeDeleted = req.query.includeDeleted === 'true';
 
@@ -658,15 +668,19 @@ app.get('/api/leads', requireAuth, async (req, res) => {
   if (q) {
     rows = rows.filter(
       (l) =>
-        l.company_name.toLowerCase().includes(q) ||
-        l.contact_name.toLowerCase().includes(q) ||
-        l.city.toLowerCase().includes(q) ||
-        l.niche.toLowerCase().includes(q) ||
-        l.whatsapp.includes(q),
+        normalizeText(l.company_name).includes(q) ||
+        normalizeText(l.contact_name).includes(q) ||
+        normalizeText(l.city).includes(q) ||
+        normalizeText(l.state).includes(q) ||
+        normalizeText(l.niche).includes(q) ||
+        normalizeText(l.neighborhood || '').includes(q) ||
+        l.whatsapp.includes(q) ||
+        l.phone.includes(q),
     );
   }
-  if (niche) rows = rows.filter((l) => l.niche === niche);
-  if (city) rows = rows.filter((l) => l.city === city);
+  if (state) rows = rows.filter((l) => (l.state || '').trim().toUpperCase() === state);
+  if (niche) rows = rows.filter((l) => normalizeText(l.niche) === niche);
+  if (city) rows = rows.filter((l) => normalizeText(l.city) === city);
   if (status) rows = rows.filter((l) => l.status === status);
 
   rows.sort((a, b) => b.updated_at.localeCompare(a.updated_at));

@@ -10,18 +10,28 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowRight } from 'lucide-react';
+import { ArrowRight, RefreshCw } from 'lucide-react';
 import { LEAD_STATUS_LABELS, formatBRL, formatDateBR } from '../lib/formatters';
 import type { DashboardPayload, NavSectionId } from '../types/domain';
 
 interface OverviewViewProps {
   data: DashboardPayload | null;
   loading: boolean;
+  refreshing?: boolean;
+  lastUpdatedAt?: Date | null;
+  onRefresh?: () => void;
   onNavigate: (section: NavSectionId) => void;
 }
 
-export const OverviewView: React.FC<OverviewViewProps> = ({ data, loading, onNavigate }) => {
-  if (loading || !data) {
+export const OverviewView: React.FC<OverviewViewProps> = ({
+  data,
+  loading,
+  refreshing = false,
+  lastUpdatedAt = null,
+  onRefresh,
+  onNavigate,
+}) => {
+  if (loading && !data) {
     return (
       <div className="space-y-6">
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
@@ -32,6 +42,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ data, loading, onNav
         <div className="h-72 rounded-xl bg-[#0E1117] border border-white/[0.06] animate-pulse" />
       </div>
     );
+  }
+  if (!data) {
+    return null;
   }
 
   const m = data.metrics;
@@ -106,14 +119,41 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ data, loading, onNav
             Resumo consolidado de oportunidades, demonstrações, autorizações e receita em R$.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => onNavigate('leads')}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
-        >
-          Abrir CRM de leads
-          <ArrowRight className="w-3.5 h-3.5" />
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" aria-hidden="true" />
+            <span>
+              Tempo real
+              {lastUpdatedAt
+                ? ` · ${lastUpdatedAt.toLocaleTimeString('pt-BR', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  })}`
+                : ''}
+            </span>
+          </div>
+          {onRefresh && (
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={refreshing}
+              title="Atualizar agora"
+              aria-label="Atualizar agora"
+              className="inline-flex items-center justify-center p-2 rounded-lg border border-white/[0.08] bg-[#0E1117] hover:bg-white/[0.06] text-slate-300 hover:text-white transition-colors cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onNavigate('leads')}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+          >
+            Abrir CRM de leads
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
       {/* 8 cards solicitados — superfície plana com divisórias discretas */}
@@ -169,6 +209,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ data, loading, onNav
                   stroke="#4F6BFF"
                   strokeWidth={2}
                   fill="url(#revGrad)"
+                  isAnimationActive={false}
                 />
               </AreaChart>
             </ResponsiveContainer>
@@ -206,7 +247,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ data, loading, onNav
                     fontSize: 12,
                   }}
                 />
-                <Bar dataKey="count" name="Registros" fill="#7C5CFF" radius={[0, 4, 4, 0]} />
+                <Bar
+                  dataKey="count"
+                  name="Registros"
+                  fill="#7C5CFF"
+                  radius={[0, 4, 4, 0]}
+                  isAnimationActive={false}
+                />
               </BarChart>
             </ResponsiveContainer>
           </div>
