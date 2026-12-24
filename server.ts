@@ -12,6 +12,7 @@ import {
   persistAuthUsersToSupabase,
   saveRuntimeConfigValues,
 } from './server/runtimeConfig.ts';
+import { registerMcpRoutes } from './server/mcpRoute.ts';
 import { ALLOWED_SALES_STAGES, GeminiService } from './server/geminiService.ts';
 import { enqueuePersistentTask, runWorkerCycle, type WorkerServiceName } from './server/agentWorkers.ts';
 import {
@@ -77,7 +78,7 @@ app.use(
 );
 
 // Garante que variáveis salvas no banco estejam carregadas em process.env
-app.use('/api', async (_req, _res, next) => {
+app.use(['/api', '/mcp'], async (_req, _res, next) => {
   try {
     await ensureRuntimeConfigLoaded();
   } catch (err) {
@@ -2617,6 +2618,9 @@ app.get('/api/reports', requireAuth, (_req, res) => {
         : 0,
   });
 });
+
+// Servidor MCP integrado (Streamable HTTP em /api/mcp e /mcp)
+registerMcpRoutes(app);
 
 // Fallback JSON para rotas /api desconhecidas
 app.use('/api', (_req, res) => {
