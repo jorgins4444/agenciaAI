@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { AutomationTask } from '../src/types/domain.ts';
 import { DEFAULT_COMPANY_ID, computeOpportunityScore, loadDb, logActivity, persistDb } from './store.ts';
 import { GeminiService } from './geminiService.ts';
-import { enqueueTavilyJob } from './tavilyService.ts';
+import { enqueueZaiJob } from './zaiService.ts';
 import { sendWhatsAppMessage } from './whatsappService.ts';
 
 export type WorkerServiceName =
@@ -89,7 +89,7 @@ export async function runWorkerCycle(
         const sched = (db.ai_agent_schedules || []).find((s) => s.worker_service === 'prospecting');
         const city = sched?.cities?.[0] || 'Bacabal';
         const niche = sched?.niches?.[0] || 'Pizzaria';
-        const job = enqueueTavilyJob(
+        const job = enqueueZaiJob(
           {
             state: 'MA',
             city,

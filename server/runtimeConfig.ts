@@ -10,6 +10,7 @@ import {
 
 export type RuntimeConfigCategory =
   | 'ia'
+  | 'zai'
   | 'tavily'
   | 'whatsapp'
   | 'aplicacao'
@@ -83,7 +84,41 @@ export const RUNTIME_CONFIG_SPECS: RuntimeConfigSpec[] = [
     is_secret: false,
     placeholder: 'gemini-helium',
   },
-  // Tavily
+  // Prospecção web (GLM Z.AI)
+  {
+    key: 'ZAI_API_KEY',
+    label: 'Chave da API GLM Z.AI',
+    category: 'zai',
+    description: 'Chave usada pelo motor principal de pesquisa web e extração de leads (api.z.ai).',
+    is_secret: true,
+    placeholder: 'Cole sua ZAI_API_KEY',
+  },
+  {
+    key: 'ZAI_BASE_URL',
+    label: 'URL base da API Z.AI',
+    category: 'zai',
+    description: 'Endpoint global (padrão: https://api.z.ai/api/paas/v4).',
+    is_secret: false,
+    placeholder: 'https://api.z.ai/api/paas/v4',
+    kind: 'url',
+  },
+  {
+    key: 'ZAI_MODEL',
+    label: 'Modelo GLM Z.AI (extração)',
+    category: 'zai',
+    description: 'Modelo usado para estruturar leads (ex.: glm-4.5-air, glm-4.6, glm-4.7, glm-5.3-flash).',
+    is_secret: false,
+    placeholder: 'glm-4.5-air',
+  },
+  {
+    key: 'ZAI_SEARCH_ENGINE',
+    label: 'Motor de busca Z.AI',
+    category: 'zai',
+    description: 'Versão da Web Search API (search-prime, search-pro ou search-std).',
+    is_secret: false,
+    placeholder: 'search-prime',
+  },
+  // Tavily (legado / opcional)
   {
     key: 'TAVILY_API_KEY',
     label: 'Chave padrão Tavily Search',

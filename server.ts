@@ -47,7 +47,14 @@ import {
   startBaileysSession,
   syncBaileysConnectionState,
 } from './server/baileysService.ts';
-import { enqueueTavilyJob, normalizeBrazilianPhone } from './server/tavilyService.ts';
+import { normalizeBrazilianPhone } from './server/tavilyService.ts';
+import {
+  enqueueZaiJob,
+  getZaiPublicStatus,
+  isValidZaiBaseUrl,
+  runZaiJob,
+  testZaiConnection,
+} from './server/zaiService.ts';
 import { TavilyKeyManager } from './server/tavilyKeyManager.ts';
 import { getSupabaseSyncStatus, syncSnapshotToSupabase } from './server/supabaseSync.ts';
 import {
@@ -942,11 +949,13 @@ app.delete('/api/suppression/:id', requireAuth, (req, res) => {
 });
 
 // ============================================================================
-// PROSPECÇÃO DE CLIENTES (Tavily Search API + IA assíncrona via backend)
+// PROSPECÇÃO DE CLIENTES (GLM Z.AI Web Search + extração estruturada)
 // ============================================================================
 app.get('/api/prospecting/history', requireAuth, (req: AuthRequest, res) => {
   const db = loadDb();
-  const tavilyLogs = db.prospect_searches.filter((s) => s.provider_used.includes('Tavily'));
+  const searchLogs = db.prospect_searches.filter(
+    (s) => s.provider_used.includes('Z.AI') || s.provider_used.includes('Tavily'),
+  );
   const today = new Date().toISOString().slice(0, 10);
   const month = new Date().toISOString().slice(0, 7);
 
@@ -954,7 +963,7 @@ app.get('/api/prospecting/history', requireAuth, (req: AuthRequest, res) => {
   const byNicheMap = new Map<string, { niche: string; searches: number; results: number; imported: number }>();
   let totalCreditsReported: number | null = null;
 
-  for (const s of tavilyLogs) {
+  for (const s of searchLogs) {
     if (typeof s.credits_reported === 'number') {
       totalCreditsReported = (totalCreditsReported ?? 0) + s.credits_reported;
     }
@@ -974,10 +983,14 @@ app.get('/api/prospecting/history', requireAuth, (req: AuthRequest, res) => {
 
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
   const tavilyDashboard = TavilyKeyManager.getDashboard(companyId);
+  const zaiStatus = getZaiPublicStatus();
 
   res.json({
     searches: db.prospect_searches,
     jobs: (db.tavily_jobs || []).slice(0, 10),
+    active_engine: 'zai',
+    zai_configured: zaiStatus.configured,
+    zai_status: zaiStatus,
     tavily_configured: TavilyKeyManager.hasAnyConfiguredKey(companyId),
     tavily_summary: tavilyDashboard.summary,
     gemini_configured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
@@ -989,17 +1002,80 @@ app.get('/api/prospecting/history', requireAuth, (req: AuthRequest, res) => {
       stop_on_limit_error: true,
     },
     analytics: {
-      total_searches: tavilyLogs.length,
-      searches_today: tavilyLogs.filter((s) => s.created_at.slice(0, 10) === today).length,
-      searches_month: tavilyLogs.filter((s) => s.created_at.slice(0, 7) === month).length,
-      total_results_found: tavilyLogs.reduce((acc, s) => acc + (s.results_count || 0), 0),
-      total_leads_imported: tavilyLogs.reduce((acc, s) => acc + (s.imported_count || 0), 0),
-      total_errors: tavilyLogs.filter((s) => s.status === 'erro' || s.status === 'limite_atingido').length,
+      total_searches: searchLogs.length,
+      searches_today: searchLogs.filter((s) => s.created_at.slice(0, 10) === today).length,
+      searches_month: searchLogs.filter((s) => s.created_at.slice(0, 7) === month).length,
+      total_results_found: searchLogs.reduce((acc, s) => acc + (s.results_count || 0), 0),
+      total_leads_imported: searchLogs.reduce((acc, s) => acc + (s.imported_count || 0), 0),
+      total_errors: searchLogs.filter((s) => s.status === 'erro' || s.status === 'limite_atingido').length,
       credits_reported_total: totalCreditsReported,
       by_city: Array.from(byCityMap.values()).sort((a, b) => b.searches - a.searches),
       by_niche: Array.from(byNicheMap.values()).sort((a, b) => b.searches - a.searches),
     },
   });
+});
+
+app.put('/api/prospecting/zai/config', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    api_key: z.string().trim().max(260).optional(),
+    base_url: z.string().trim().max(240).optional(),
+    model: z.string().trim().max(80).optional(),
+    search_engine: z.enum(['search-prime', 'search-pro', 'search-std']).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Parâmetros inválidos para configuração do GLM Z.AI.');
+    return;
+  }
+
+  const values: Record<string, string> = {};
+  if (parsed.data.api_key && parsed.data.api_key.length > 0) {
+    if (parsed.data.api_key.length < 10) {
+      safeError(res, 400, 'A chave ZAI_API_KEY deve ter ao menos 10 caracteres.');
+      return;
+    }
+    values.ZAI_API_KEY = parsed.data.api_key;
+  }
+  if (parsed.data.base_url && parsed.data.base_url.length > 0) {
+    if (!isValidZaiBaseUrl(parsed.data.base_url)) {
+      safeError(res, 400, 'Informe uma URL base HTTPS pública válida para a API Z.AI.');
+      return;
+    }
+    values.ZAI_BASE_URL = parsed.data.base_url.replace(/\/+$/, '');
+  }
+  if (parsed.data.model && parsed.data.model.length > 0) {
+    values.ZAI_MODEL = parsed.data.model;
+  }
+  if (parsed.data.search_engine) {
+    values.ZAI_SEARCH_ENGINE = parsed.data.search_engine;
+  }
+
+  if (Object.keys(values).length === 0) {
+    safeError(res, 400, 'Informe ao menos um campo para salvar.');
+    return;
+  }
+
+  try {
+    const saved = await saveRuntimeConfigValues(values, req.user?.full_name || 'Admin');
+    if (!saved.ok) {
+      safeError(res, 400, saved.error);
+      return;
+    }
+    logActivity('prospecting', 'zai_config', 'config_zai', 'Configurações do motor GLM Z.AI atualizadas.', req.user?.full_name || 'Admin');
+    res.json({
+      zai_status: getZaiPublicStatus(),
+      updated_keys: saved.updatedKeys,
+      warning: saved.warning || null,
+    });
+  } catch (err) {
+    safeError(res, 400, err instanceof Error ? err.message : 'Erro ao salvar configuração Z.AI.');
+  }
+});
+
+app.post('/api/prospecting/zai/test', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
+  await ensureRuntimeConfigLoaded();
+  const result = await testZaiConnection();
+  res.status(result.ok ? 200 : 400).json(result);
 });
 
 app.patch('/api/prospecting/settings', requireAuth, (req: AuthRequest, res) => {
@@ -1112,7 +1188,7 @@ app.delete('/api/tavily/keys/:id', requireAuth, requireAdmin, (req: AuthRequest,
   res.json({ removed: true });
 });
 
-app.post('/api/prospecting/jobs', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/prospecting/jobs', requireAuth, async (req: AuthRequest, res) => {
   const schema = z.object({
     state: z.string().trim().min(2).max(2),
     city: z.string().trim().min(2).max(100),
@@ -1131,8 +1207,19 @@ app.post('/api/prospecting/jobs', requireAuth, (req: AuthRequest, res) => {
     safeError(res, 400, 'Preencha estado, cidade, nicho e parâmetros válidos.');
     return;
   }
-  const job = enqueueTavilyJob(parsed.data, req.user?.full_name || 'Usuário');
-  res.status(job.status === 'erro' || job.status === 'limite_atingido' ? 400 : 202).json({ job });
+  const actorName = req.user?.full_name || 'Usuário';
+  // Em ambiente serverless (Vercel), aguarda a conclusão antes de responder
+  // para evitar que a função seja congelada antes do término da busca.
+  const job = process.env.VERCEL
+    ? await runZaiJob(parsed.data, actorName)
+    : enqueueZaiJob(parsed.data, actorName);
+  const statusCode =
+    job.status === 'erro' || job.status === 'limite_atingido'
+      ? 400
+      : job.status === 'concluido'
+        ? 200
+        : 202;
+  res.status(statusCode).json({ job });
 });
 
 app.get('/api/prospecting/jobs/:id', requireAuth, (req, res) => {
@@ -1237,7 +1324,7 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
       has_digital_menu: item.segment === 'food' ? false : null,
       instagram: item.instagram,
       facebook: item.facebook,
-      source_name: 'Tavily Search API',
+      source_name: item.source_external_id.startsWith('zai_') ? 'GLM Z.AI Search' : 'Tavily Search API',
       source_external_id: item.source_external_id,
       source_url: item.source_url,
       collected_at: item.collected_at || now,
@@ -1257,7 +1344,7 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
       history: [
         {
           at: now,
-          event: `Importado após revisão da pesquisa Tavily (qualidade dos dados: ${item.data_quality})`,
+          event: `Importado após revisão da pesquisa ${item.source_external_id.startsWith('zai_') ? 'GLM Z.AI' : 'Tavily'} (qualidade dos dados: ${item.data_quality})`,
           actor: req.user?.full_name || 'Usuário',
         },
       ],
@@ -1290,8 +1377,8 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
   logActivity(
     'leads',
     parsed.data.job_id || null,
-    'importacao_tavily',
-    `Importação Tavily para o CRM: ${imported} adicionados, ${skipped} ignorados por duplicidade.`,
+    'importacao_prospeccao',
+    `Importação GLM Z.AI para o CRM: ${imported} adicionados, ${skipped} ignorados por duplicidade.`,
     req.user?.full_name || 'Usuário',
   );
   res.json({ imported, skipped, imported_external_ids: importedIds });

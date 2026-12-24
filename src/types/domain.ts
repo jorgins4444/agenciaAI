@@ -685,6 +685,9 @@ export interface IntegrationStatus {
   supabase_configured: boolean;
   gemini_configured: boolean;
   gemini_model: string;
+  zai_configured?: boolean;
+  zai_model?: string;
+  zai_search_engine?: string;
   tavily_configured: boolean;
   whatsapp_configured: boolean;
   whatsapp_webhook_configured: boolean;

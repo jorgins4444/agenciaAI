@@ -12,7 +12,8 @@ import {
 } from './store.ts';
 import { getProviderEnvStatus } from './aiProvider.ts';
 import { getWhatsAppEnvStatus, isPhoneSuppressed, sendWhatsAppMessage } from './whatsappService.ts';
-import { enqueueTavilyJob, normalizeBrazilianPhone } from './tavilyService.ts';
+import { normalizeBrazilianPhone } from './tavilyService.ts';
+import { runZaiJob } from './zaiService.ts';
 import { ensureRuntimeConfigLoaded } from './runtimeConfig.ts';
 import {
   getBaseOrigin,
@@ -586,7 +587,7 @@ function buildTools(): ToolDefinition[] {
     },
     {
       name: 'prospecting_start_job',
-      description: 'Inicia uma pesquisa de prospecção de empresas via Tavily.',
+      description: 'Inicia uma pesquisa de prospecção de empresas via GLM Z.AI.',
       inputSchema: {
         type: 'object',
         required: ['state', 'city', 'niche'],
@@ -601,7 +602,7 @@ function buildTools(): ToolDefinition[] {
           search_depth: { type: 'string', enum: ['basic', 'advanced'] },
         },
       },
-      execute: (args) => {
+      execute: async (args) => {
         const input = z
           .object({
             state: z.string().trim().min(2),
@@ -614,7 +615,7 @@ function buildTools(): ToolDefinition[] {
             search_depth: z.enum(['basic', 'advanced']).default('basic'),
           })
           .parse(args);
-        const job = enqueueTavilyJob(
+        const job = await runZaiJob(
           {
             ...input,
             require_phone: false,

@@ -75,9 +75,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       ok: data.integrations.gemini_configured,
     },
     {
-      name: 'Tavily Search API',
-      detail: data.integrations.tavily_configured ? 'Prospecção ativa' : 'Aguardando TAVILY_API_KEY',
-      ok: data.integrations.tavily_configured,
+      name: 'GLM Z.AI (Prospecção)',
+      detail: data.integrations.zai_configured
+        ? `Ativo · ${data.integrations.zai_model || 'glm-4.5-air'} · ${data.integrations.zai_search_engine || 'search-prime'}`
+        : 'Aguardando ZAI_API_KEY',
+      ok: Boolean(data.integrations.zai_configured),
     },
     {
       name: 'WhatsApp Cloud API (Meta)',

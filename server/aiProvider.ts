@@ -1,6 +1,7 @@
 import { GeminiService, isGeminiConfigured, resolveGeminiModel } from './geminiService.ts';
 import { TavilyKeyManager } from './tavilyKeyManager.ts';
 import { getWhatsAppEnvStatus } from './whatsappService.ts';
+import { getZaiPublicStatus } from './zaiService.ts';
 
 export interface AiExecutionRequest {
   provider?: 'gemini';
@@ -50,9 +51,13 @@ export async function executeAiRequest(req: AiExecutionRequest): Promise<AiExecu
 }
 
 export function getProviderEnvStatus() {
+  const zai = getZaiPublicStatus();
   return {
     gemini_configured: isGeminiConfigured(),
     gemini_model: resolveGeminiModel(),
+    zai_configured: zai.configured,
+    zai_model: zai.model,
+    zai_search_engine: zai.search_engine,
     tavily_configured: TavilyKeyManager.hasAnyConfiguredKey(),
     whatsapp_configured: getWhatsAppEnvStatus().whatsapp_configured,
     whatsapp_webhook_configured: Boolean(

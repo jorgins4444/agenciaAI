@@ -24,7 +24,7 @@ import type {
   TavilySearchJob,
   TavilySettings,
 } from '../types/domain';
-import { TavilyKeyManagerPanel } from './TavilyKeyManagerPanel';
+import { ZaiConfigPanel, type ZaiPublicStatus } from './ZaiConfigPanel';
 
 interface TavilyAnalytics {
   total_searches: number;
@@ -63,9 +63,8 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
   const [requireInstagram, setRequireInstagram] = useState(false);
 
   const [tab, setTab] = useState<'search' | 'control' | 'keys'>('search');
-  const [tavilyConfigured, setTavilyConfigured] = useState(false);
-  const [tavilyAllUnavailable, setTavilyAllUnavailable] = useState(false);
-  const [geminiConfigured, setGeminiConfigured] = useState(false);
+  const [zaiConfigured, setZaiConfigured] = useState(false);
+  const [zaiStatus, setZaiStatus] = useState<ZaiPublicStatus | null>(null);
   const [history, setHistory] = useState<ProspectSearchLog[]>([]);
   const [analytics, setAnalytics] = useState<TavilyAnalytics | null>(null);
   const [settings, setSettings] = useState<TavilySettings>({
@@ -90,17 +89,15 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
     apiRequest<{
       searches: ProspectSearchLog[];
       jobs: TavilySearchJob[];
-      tavily_configured: boolean;
-      tavily_summary?: { all_unavailable?: boolean };
-      gemini_configured: boolean;
+      zai_configured?: boolean;
+      zai_status?: ZaiPublicStatus;
       settings: TavilySettings;
       analytics: TavilyAnalytics;
     }>('/api/prospecting/history')
       .then((res) => {
         setHistory(res.searches);
-        setTavilyConfigured(res.tavily_configured);
-        setTavilyAllUnavailable(Boolean(res.tavily_summary?.all_unavailable));
-        setGeminiConfigured(res.gemini_configured);
+        setZaiConfigured(Boolean(res.zai_configured));
+        if (res.zai_status) setZaiStatus(res.zai_status);
         setSettings(res.settings);
         setAnalytics(res.analytics);
         if (!activeJob && res.jobs.length > 0 && res.jobs[0].status === 'concluido') {
@@ -180,7 +177,22 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
         }),
       });
       setActiveJob(res.job);
-      pollJob(res.job.id);
+      if (['concluido', 'erro', 'limite_atingido'].includes(res.job.status)) {
+        loadDashboard();
+        if (res.job.status === 'concluido') {
+          const defaults = new Set<string>(
+            res.job.candidates
+              .filter((c) => !c.duplicate_in_crm && !c.duplicate_in_batch)
+              .map((c) => c.temp_id),
+          );
+          setSelectedIds(defaults);
+        }
+        if (res.job.error_message) {
+          setError(res.job.error_message);
+        }
+      } else {
+        pollJob(res.job.id);
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Erro ao iniciar prospecção.');
       loadDashboard();
@@ -258,7 +270,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
           stop_on_limit_error: settings.stop_on_limit_error,
         }),
       });
-      setFeedback('Limites de consumo e cache da Tavily atualizados.');
+      setFeedback('Limites de consumo e cache da prospecção atualizados.');
       loadDashboard();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Erro ao salvar limites.');
@@ -276,7 +288,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
             Prospecção de empresas
           </h1>
           <p className="text-sm text-slate-400">
-            Pesquisa web inteligente via Tavily Search API com extração estruturada por IA, normalização de telefone (DDI 55) e revisão antes da importação ao CRM.
+            Pesquisa web inteligente via GLM Z.AI (Web Search + extração estruturada), normalização de telefone (DDI 55) e revisão antes da importação ao CRM.
           </p>
         </div>
 
@@ -297,7 +309,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
               tab === 'control' ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
-            Controle Tavily
+            Controle Z.AI
           </button>
           <button
             type="button"
@@ -306,45 +318,24 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
               tab === 'keys' ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
-            APIs Tavily
+            Configuração Z.AI
           </button>
         </div>
       </div>
 
-      {!tavilyConfigured && tab !== 'keys' && (
+      {!zaiConfigured && tab !== 'keys' && (
         <div className="p-4 rounded-xl bg-amber-500/8 border border-amber-500/20 flex items-start gap-3 text-xs text-amber-200 leading-relaxed">
           <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
           <div>
-            Nenhuma API Key da Tavily está cadastrada. Adicione uma ou mais chaves autorizadas na aba{' '}
+            Nenhuma chave do motor <strong>GLM Z.AI</strong> está configurada. Adicione sua chave na aba{' '}
             <button
               type="button"
               onClick={() => setTab('keys')}
               className="underline font-semibold hover:text-white cursor-pointer"
             >
-              APIs Tavily
+              Configuração Z.AI
             </button>{' '}
-            ou configure <span className="font-mono">TAVILY_API_KEY</span> em <strong>Settings &gt; Secrets</strong>. Extração por IA:{' '}
-            <strong className={geminiConfigured ? 'text-emerald-300' : 'text-amber-200'}>
-              {geminiConfigured ? 'Gemini disponível' : 'Fallback determinístico'}
-            </strong>
-            .
-          </div>
-        </div>
-      )}
-
-      {tavilyConfigured && tavilyAllUnavailable && tab !== 'keys' && (
-        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-start gap-3 text-xs text-rose-200 leading-relaxed">
-          <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
-          <div>
-            <strong>Todas as API Keys ativas da Tavily estão indisponíveis.</strong> Novas pesquisas estão suspensas com segurança. Acesse a aba{' '}
-            <button
-              type="button"
-              onClick={() => setTab('keys')}
-              className="underline font-semibold hover:text-white cursor-pointer"
-            >
-              APIs Tavily
-            </button>{' '}
-            para conferir os erros, reabilitar chaves ou cadastrar uma nova.
+            ou defina <span className="font-mono">ZAI_API_KEY</span> nas variáveis de ambiente do servidor.
           </div>
         </div>
       )}
@@ -362,7 +353,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
       )}
 
       {tab === 'keys' ? (
-        <TavilyKeyManagerPanel onKeysChanged={loadDashboard} />
+        <ZaiConfigPanel initialStatus={zaiStatus} onConfigChanged={loadDashboard} />
       ) : tab === 'search' ? (
         <>
           {/* Formulário completo de prospecção */}
@@ -519,8 +510,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                 </div>
                 <div className="text-slate-400 font-mono tabular-nums">
                   {activeJob.from_cache ? 'Cache local' : 'API ao vivo'} · IA:{' '}
-                  {activeJob.ai_extraction_used ? 'Gemini' : 'Fallback'} · Créditos retornados:{' '}
-                  {activeJob.credits_reported !== null ? activeJob.credits_reported : 'n/d'}
+                  {activeJob.ai_extraction_used ? `GLM Z.AI (${zaiStatus?.model || 'glm-4.5-air'})` : 'Fallback'}
                 </div>
               </div>
               <div className="text-[11px] text-slate-500">
@@ -718,7 +708,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                 <h2 className="font-display text-base font-semibold text-white">Histórico por cidade</h2>
                 <div className="divide-y divide-white/[0.05] text-xs">
                   {analytics.by_city.length === 0 ? (
-                    <p className="py-4 text-slate-500">Nenhuma consulta Tavily registrada ainda.</p>
+                    <p className="py-4 text-slate-500">Nenhuma consulta de prospecção registrada ainda.</p>
                   ) : (
                     analytics.by_city.map((row) => (
                       <div key={row.city} className="py-2.5 flex items-center justify-between">
@@ -735,7 +725,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                 <h2 className="font-display text-base font-semibold text-white">Histórico por nicho</h2>
                 <div className="divide-y divide-white/[0.05] text-xs">
                   {analytics.by_niche.length === 0 ? (
-                    <p className="py-4 text-slate-500">Nenhuma consulta Tavily registrada ainda.</p>
+                    <p className="py-4 text-slate-500">Nenhuma consulta de prospecção registrada ainda.</p>
                   ) : (
                     analytics.by_niche.map((row) => (
                       <div key={row.niche} className="py-2.5 flex items-center justify-between">
