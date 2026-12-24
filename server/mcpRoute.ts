@@ -19,6 +19,11 @@ import {
   getMcpOAuthPublicStatus,
   verifyMcpOAuthAccessToken,
 } from './mcpOAuth.ts';
+import {
+  findLeadById,
+  loadLeadsFromSupabase,
+  upsertLeadToSupabase,
+} from './supabaseLeads.ts';
 import type { LeadStatus } from '../src/types/domain.ts';
 
 interface JsonRpcRequest {
@@ -355,7 +360,7 @@ function buildTools(): ToolDefinition[] {
           city: { type: 'string' },
         },
       },
-      execute: (args) => {
+      execute: async (args) => {
         const filters = z
           .object({
             search: z.string().optional(),
@@ -364,6 +369,7 @@ function buildTools(): ToolDefinition[] {
             city: z.string().optional(),
           })
           .parse(args);
+        await loadLeadsFromSupabase();
         const db = loadDb();
         let leads = db.leads.filter((l) => !l.deleted_at);
         if (filters.status) leads = leads.filter((l) => l.status === filters.status);
@@ -408,7 +414,7 @@ function buildTools(): ToolDefinition[] {
           notes: { type: 'string' },
         },
       },
-      execute: (args) => {
+      execute: async (args) => {
         const input = z
           .object({
             company_name: z.string().trim().min(2).max(160),
@@ -424,6 +430,7 @@ function buildTools(): ToolDefinition[] {
             notes: z.string().trim().max(1000).optional().default(''),
           })
           .parse(args);
+        await loadLeadsFromSupabase();
         const db = loadDb();
         const now = new Date().toISOString();
         const { score, explanation } = computeOpportunityScore({
@@ -473,6 +480,7 @@ function buildTools(): ToolDefinition[] {
         };
         db.leads.unshift(lead);
         persistDb();
+        await upsertLeadToSupabase(lead);
         logActivity('leads', lead.id, 'criacao', `Lead criado via MCP: ${lead.company_name}`, 'Integração MCP');
         return { lead };
       },
@@ -494,7 +502,7 @@ function buildTools(): ToolDefinition[] {
           notes: { type: 'string' },
         },
       },
-      execute: (args) => {
+      execute: async (args) => {
         const input = z
           .object({
             id: z.string().min(1),
@@ -507,8 +515,10 @@ function buildTools(): ToolDefinition[] {
             notes: z.string().trim().optional(),
           })
           .parse(args);
+        await loadLeadsFromSupabase();
         const db = loadDb();
-        const lead = db.leads.find((l) => l.id === input.id && !l.deleted_at);
+        const found = findLeadById(db.leads, input.id);
+        const lead = found && !found.deleted_at ? found : undefined;
         if (!lead) throw new Error('Lead não encontrado.');
         if (input.company_name !== undefined) lead.company_name = input.company_name;
         if (input.contact_name !== undefined) lead.contact_name = input.contact_name;
@@ -520,6 +530,7 @@ function buildTools(): ToolDefinition[] {
         lead.updated_at = new Date().toISOString();
         lead.history.unshift({ at: lead.updated_at, event: 'Lead atualizado via MCP', actor: 'Integração MCP' });
         persistDb();
+        await upsertLeadToSupabase(lead);
         return { lead };
       },
     },
@@ -537,7 +548,7 @@ function buildTools(): ToolDefinition[] {
           evidence_note: { type: 'string' },
         },
       },
-      execute: (args) => {
+      execute: async (args) => {
         const input = z
           .object({
             id: z.string().min(1),
@@ -547,8 +558,10 @@ function buildTools(): ToolDefinition[] {
             evidence_note: z.string().optional().default(''),
           })
           .parse(args);
+        await loadLeadsFromSupabase();
         const db = loadDb();
-        const lead = db.leads.find((l) => l.id === input.id && !l.deleted_at);
+        const found = findLeadById(db.leads, input.id);
+        const lead = found && !found.deleted_at ? found : undefined;
         if (!lead) throw new Error('Lead não encontrado.');
         const now = new Date().toISOString();
         const consent = {
@@ -567,6 +580,7 @@ function buildTools(): ToolDefinition[] {
         lead.consent_date = now;
         lead.updated_at = now;
         persistDb();
+        await upsertLeadToSupabase(lead, consent);
         return { consent, lead };
       },
     },

@@ -14,6 +14,12 @@ import {
 } from './server/runtimeConfig.ts';
 import { getMcpRuntimeStatus, registerMcpRoutes } from './server/mcpRoute.ts';
 import { getMcpOAuthPublicStatus, registerMcpOAuthRoutes } from './server/mcpOAuth.ts';
+import {
+  findLeadById,
+  loadLeadsFromSupabase,
+  upsertLeadToSupabase,
+  upsertLeadsBatchToSupabase,
+} from './server/supabaseLeads.ts';
 import { ALLOWED_SALES_STAGES, GeminiService } from './server/geminiService.ts';
 import { enqueuePersistentTask, runWorkerCycle, type WorkerServiceName } from './server/agentWorkers.ts';
 import {
@@ -433,7 +439,8 @@ app.post('/api/public/demos/:slug/feedback', (req, res) => {
 // ============================================================================
 // DASHBOARD OVERVIEW
 // ============================================================================
-app.get('/api/dashboard', requireAuth, (_req, res) => {
+app.get('/api/dashboard', requireAuth, async (_req, res) => {
+  await loadLeadsFromSupabase();
   const db = loadDb();
   const activeLeads = db.leads.filter((l) => !l.deleted_at);
   const qualifiedStatuses = new Set<LeadStatus>([
@@ -527,7 +534,8 @@ const leadInputSchema = z.object({
   notes: z.string().trim().max(2000).optional().default(''),
 });
 
-app.get('/api/leads', requireAuth, (req, res) => {
+app.get('/api/leads', requireAuth, async (req, res) => {
+  await loadLeadsFromSupabase();
   const db = loadDb();
   const q = String(req.query.q || '').trim().toLowerCase();
   const niche = String(req.query.niche || '').trim();
@@ -558,12 +566,13 @@ app.get('/api/leads', requireAuth, (req, res) => {
   });
 });
 
-app.post('/api/leads', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/leads', requireAuth, async (req: AuthRequest, res) => {
   const parsed = leadInputSchema.safeParse(req.body);
   if (!parsed.success) {
     safeError(res, 400, 'Verifique os campos obrigatórios do lead (nome da empresa, cidade, UF e nicho).');
     return;
   }
+  await loadLeadsFromSupabase();
   const db = loadDb();
   const data = parsed.data;
   const dup = db.leads.find(
@@ -598,13 +607,20 @@ app.post('/api/leads', requireAuth, (req: AuthRequest, res) => {
   };
   db.leads.unshift(lead);
   persistDb();
+  const sbSave = await upsertLeadToSupabase(lead);
+  if (!sbSave.ok && isSupabaseMode()) {
+    safeError(res, 502, `Falha ao salvar lead no Supabase: ${sbSave.error}`);
+    return;
+  }
   logActivity('leads', lead.id, 'criacao', `Lead cadastrado: ${lead.company_name} (${lead.city}/${lead.state})`, req.user?.full_name || 'Usuário');
   res.status(201).json({ lead });
 });
 
-app.patch('/api/leads/:id', requireAuth, (req: AuthRequest, res) => {
+app.patch('/api/leads/:id', requireAuth, async (req: AuthRequest, res) => {
+  await loadLeadsFromSupabase();
   const db = loadDb();
-  const lead = db.leads.find((l) => l.id === req.params.id && !l.deleted_at);
+  const found = findLeadById(db.leads, req.params.id);
+  const lead = found && !found.deleted_at ? found : undefined;
   if (!lead) {
     safeError(res, 404, 'Lead não encontrado.');
     return;
@@ -661,12 +677,19 @@ app.patch('/api/leads/:id', requireAuth, (req: AuthRequest, res) => {
     });
   }
   persistDb();
+  const sbSave = await upsertLeadToSupabase(lead);
+  if (!sbSave.ok && isSupabaseMode()) {
+    safeError(res, 502, `Falha ao atualizar lead no Supabase: ${sbSave.error}`);
+    return;
+  }
   res.json({ lead });
 });
 
-app.delete('/api/leads/:id', requireAuth, (req: AuthRequest, res) => {
+app.delete('/api/leads/:id', requireAuth, async (req: AuthRequest, res) => {
+  await loadLeadsFromSupabase();
   const db = loadDb();
-  const lead = db.leads.find((l) => l.id === req.params.id && !l.deleted_at);
+  const found = findLeadById(db.leads, req.params.id);
+  const lead = found && !found.deleted_at ? found : undefined;
   if (!lead) {
     safeError(res, 404, 'Lead não encontrado.');
     return;
@@ -679,11 +702,16 @@ app.delete('/api/leads/:id', requireAuth, (req: AuthRequest, res) => {
     actor: req.user?.full_name || 'Usuário',
   });
   persistDb();
+  const sbSave = await upsertLeadToSupabase(lead);
+  if (!sbSave.ok && isSupabaseMode()) {
+    safeError(res, 502, `Falha ao excluir lead no Supabase: ${sbSave.error}`);
+    return;
+  }
   logActivity('leads', lead.id, 'exclusao_logica', `Lead arquivado: ${lead.company_name}`, req.user?.full_name || 'Usuário');
   res.json({ ok: true });
 });
 
-app.post('/api/leads/:id/consent', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/leads/:id/consent', requireAuth, async (req: AuthRequest, res) => {
   const schema = z.object({
     channel: z.enum(['whatsapp', 'email', 'telefone']),
     status: z.enum(['autorizado', 'revogado']),
@@ -695,8 +723,10 @@ app.post('/api/leads/:id/consent', requireAuth, (req: AuthRequest, res) => {
     safeError(res, 400, 'Informe canal, status e origem da autorização.');
     return;
   }
+  await loadLeadsFromSupabase();
   const db = loadDb();
-  const lead = db.leads.find((l) => l.id === req.params.id && !l.deleted_at);
+  const found = findLeadById(db.leads, req.params.id);
+  const lead = found && !found.deleted_at ? found : undefined;
   if (!lead) {
     safeError(res, 404, 'Lead não encontrado.');
     return;
@@ -747,6 +777,11 @@ app.post('/api/leads/:id/consent', requireAuth, (req: AuthRequest, res) => {
       else if (c.status === 'aguardando_autorizacao') c.status = 'ia_ativa';
     });
   persistDb();
+  const sbSave = await upsertLeadToSupabase(lead, consent);
+  if (!sbSave.ok && isSupabaseMode()) {
+    safeError(res, 502, `Falha ao salvar consentimento no Supabase: ${sbSave.error}`);
+    return;
+  }
   logActivity('consent', lead.id, parsed.data.status, `Consentimento ${parsed.data.status} para ${lead.company_name}`, req.user?.full_name || 'Usuário');
   res.json({ lead, consent });
 });
@@ -985,7 +1020,7 @@ app.get('/api/prospecting/jobs/:id', requireAuth, (req, res) => {
   res.json({ job });
 });
 
-app.post('/api/prospecting/import', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) => {
   const candidateSchema = z.object({
     source_external_id: z.string().min(1),
     company_name: z.string().trim().min(2).max(160),
@@ -1020,10 +1055,12 @@ app.post('/api/prospecting/import', requireAuth, (req: AuthRequest, res) => {
     return;
   }
 
+  await loadLeadsFromSupabase();
   const db = loadDb();
   let imported = 0;
   let skipped = 0;
   const importedIds: string[] = [];
+  const createdLeads: typeof db.leads = [];
   const now = new Date().toISOString();
 
   for (const item of parsed.data.candidates) {
@@ -1105,6 +1142,7 @@ app.post('/api/prospecting/import', requireAuth, (req: AuthRequest, res) => {
     };
 
     db.leads.unshift(lead);
+    createdLeads.push(lead);
     imported += 1;
     importedIds.push(item.source_external_id);
   }
@@ -1117,6 +1155,13 @@ app.post('/api/prospecting/import', requireAuth, (req: AuthRequest, res) => {
   }
 
   persistDb();
+  if (createdLeads.length > 0) {
+    const sbSave = await upsertLeadsBatchToSupabase(createdLeads);
+    if (!sbSave.ok) {
+      safeError(res, 502, `Falha ao persistir leads importados no Supabase: ${sbSave.error || 'erro desconhecido'}`);
+      return;
+    }
+  }
   logActivity(
     'leads',
     parsed.data.job_id || null,
