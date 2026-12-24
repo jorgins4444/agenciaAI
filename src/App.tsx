@@ -29,9 +29,35 @@ function detectDemoSlug(): string | null {
 export default function App() {
   const [publicDemoSlug, setPublicDemoSlug] = useState<string | null>(() => detectDemoSlug());
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [authChecking, setAuthChecking] = useState<boolean>(() => !detectDemoSlug());
   const [activeSection, setActiveSection] = useState<NavSectionId>('overview');
   const [dashboard, setDashboard] = useState<DashboardPayload | null>(null);
   const [dashboardLoading, setDashboardLoading] = useState(false);
+
+  useEffect(() => {
+    if (publicDemoSlug) {
+      setAuthChecking(false);
+      return;
+    }
+    let active = true;
+    apiRequest<{ user: UserProfile; token?: string }>('/api/auth/me')
+      .then((res) => {
+        if (!active) return;
+        if (res.token) setAuthToken(res.token);
+        setUser(res.user);
+      })
+      .catch(() => {
+        if (!active) return;
+        setAuthToken(null);
+        setUser(null);
+      })
+      .finally(() => {
+        if (active) setAuthChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [publicDemoSlug]);
 
   const loadDashboard = useCallback(() => {
     if (!user) return;
@@ -60,6 +86,19 @@ export default function App() {
 
   if (publicDemoSlug) {
     return <PublicDemoView slug={publicDemoSlug} onExit={handleExitPublicDemo} />;
+  }
+
+  if (authChecking) {
+    return (
+      <div className="min-h-screen w-full bg-[#08090C] text-[#E6E9F0] flex items-center justify-center">
+        <div className="text-center space-y-2">
+          <div className="font-display text-lg font-semibold tracking-tight text-white">
+            Agência Digital IA
+          </div>
+          <p className="text-sm text-slate-400">Verificando sessão...</p>
+        </div>
+      </div>
+    );
   }
 
   if (!user) {

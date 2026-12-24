@@ -24,11 +24,18 @@ export async function apiRequest<T>(
   if (memoryToken) {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'AgenciaDigitalIA');
+  }
   if (typeof options.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(path, { ...options, headers });
+  const response = await fetch(path, {
+    ...options,
+    headers,
+    credentials: 'same-origin',
+  });
   let payload: unknown = null;
   const contentType = response.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {

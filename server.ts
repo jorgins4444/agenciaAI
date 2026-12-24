@@ -52,8 +52,10 @@ import { TavilyKeyManager } from './server/tavilyKeyManager.ts';
 import { getSupabaseSyncStatus, syncSnapshotToSupabase } from './server/supabaseSync.ts';
 import {
   DEFAULT_COMPANY_ID,
+  SESSION_TTL_SECONDS,
   computeOpportunityScore,
   createSession,
+  createSessionForProfile,
   createSlug,
   getSupabaseAdmin,
   getUserBySessionToken,
@@ -64,6 +66,7 @@ import {
   persistDb,
   revokeSession,
   sanitizeUser,
+  shouldRenewSessionToken,
   verifyPassword,
 } from './server/store.ts';
 import type { LeadStatus, UserProfile, WhatsAppConnection } from './src/types/domain.ts';
@@ -97,7 +100,66 @@ app.use(['/api', '/mcp'], async (_req, _res, next) => {
 interface AuthRequest extends Request {
   user?: UserProfile;
   sessionToken?: string;
+  authSource?: 'bearer' | 'cookie';
 }
+
+const SESSION_COOKIE_NAME = 'agencia_session';
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+const parseCookies = (cookieHeader?: string): Record<string, string> => {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const rawVal = part.slice(eq + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(rawVal);
+    } catch {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+};
+
+const setSessionCookie = (res: Response, token: string): void => {
+  const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${SESSION_TTL_SECONDS}; HttpOnly; Secure; SameSite=None; Partitioned`;
+  res.append('Set-Cookie', cookie);
+};
+
+const clearSessionCookie = (res: Response): void => {
+  const cookie = `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`;
+  res.append('Set-Cookie', cookie);
+};
+
+const isTrustedCookieMutation = (req: Request): boolean => {
+  if (SAFE_METHODS.has(req.method.toUpperCase())) return true;
+  if (req.headers['x-requested-with'] === 'AgenciaDigitalIA') return true;
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (!host) return false;
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin.length > 0) {
+    try {
+      return new URL(origin).host.toLowerCase() === host;
+    } catch {
+      return false;
+    }
+  }
+  const referer = req.headers.referer;
+  if (typeof referer === 'string' && referer.length > 0) {
+    try {
+      return new URL(referer).host.toLowerCase() === host;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+};
 
 const timingSafeTokenEqual = (provided: string, expected: string): boolean => {
   const a = Buffer.from(provided, 'utf8');
@@ -108,41 +170,62 @@ const timingSafeTokenEqual = (provided: string, expected: string): boolean => {
 
 const requireAuth = (req: AuthRequest, res: Response, next: NextFunction): void => {
   const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
+  let token = '';
+  let source: 'bearer' | 'cookie' = 'bearer';
+
+  if (header && header.startsWith('Bearer ')) {
+    token = header.slice('Bearer '.length).trim();
+    source = 'bearer';
+  } else {
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies[SESSION_COOKIE_NAME]) {
+      token = cookies[SESSION_COOKIE_NAME].trim();
+      source = 'cookie';
+    }
+  }
+
+  if (!token) {
     res.status(401).json({ error: 'Sessão não autenticada. Faça login para continuar.' });
     return;
   }
-  const token = header.slice('Bearer '.length).trim();
-  if (!token) {
-    res.status(401).json({ error: 'Token de sessão inválido.' });
+
+  if (source === 'cookie' && !isTrustedCookieMutation(req)) {
+    res.status(403).json({ error: 'Origem da requisição não autorizada.' });
     return;
   }
 
   // Autenticação serviço-a-serviço (ex.: servidor MCP) via ERP_API_KEY
-  const erpApiKey = process.env.ERP_API_KEY?.trim() || '';
-  if (erpApiKey.length >= 16 && timingSafeTokenEqual(token, erpApiKey)) {
-    req.user = {
-      id: 'mcp-service-account',
-      company_id: DEFAULT_COMPANY_ID,
-      full_name: 'Integração MCP',
-      email: 'mcp@service.local',
-      role: 'admin',
-      phone: '',
-      is_active: true,
-      created_at: new Date(0).toISOString(),
-    };
-    req.sessionToken = 'erp-api-key';
-    next();
-    return;
+  if (source === 'bearer') {
+    const erpApiKey = process.env.ERP_API_KEY?.trim() || '';
+    if (erpApiKey.length >= 16 && timingSafeTokenEqual(token, erpApiKey)) {
+      req.user = {
+        id: 'mcp-service-account',
+        company_id: DEFAULT_COMPANY_ID,
+        full_name: 'Integração MCP',
+        email: 'mcp@service.local',
+        role: 'admin',
+        phone: '',
+        is_active: true,
+        created_at: new Date(0).toISOString(),
+      };
+      req.sessionToken = 'erp-api-key';
+      req.authSource = 'bearer';
+      next();
+      return;
+    }
   }
 
   const user = getUserBySessionToken(token);
   if (!user) {
+    if (source === 'cookie') {
+      clearSessionCookie(res);
+    }
     res.status(401).json({ error: 'Sessão expirada ou inválida. Entre novamente.' });
     return;
   }
   req.user = user;
   req.sessionToken = token;
+  req.authSource = source;
   next();
 };
 
@@ -272,6 +355,7 @@ app.post('/api/auth/bootstrap', async (req, res) => {
   logActivity('auth', newUser.id, 'bootstrap_admin', `Administrador inicial criado: ${newUser.email}`, newUser.full_name);
 
   const token = createSession(newUser.id);
+  setSessionCookie(res, token);
   res.status(201).json({ token, user: sanitizeUser(newUser) });
 });
 
@@ -304,16 +388,43 @@ app.post('/api/auth/login', async (req, res) => {
   }
 
   const token = createSession(user.id);
+  setSessionCookie(res, token);
   logActivity('auth', user.id, 'login', `Sessão iniciada por ${user.email}`, user.full_name);
   res.json({ token, user: sanitizeUser(user) });
 });
 
 app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) {
+    safeError(res, 401, 'Sessão não autenticada.');
+    return;
+  }
+  let token = req.sessionToken;
+  if (token && token !== 'erp-api-key') {
+    if (shouldRenewSessionToken(token)) {
+      token = createSessionForProfile(req.user);
+    }
+    setSessionCookie(res, token);
+    res.json({ user: req.user, token });
+    return;
+  }
   res.json({ user: req.user });
 });
 
-app.post('/api/auth/logout', requireAuth, (req: AuthRequest, res) => {
-  if (req.sessionToken) revokeSession(req.sessionToken);
+app.post('/api/auth/logout', (req: AuthRequest, res) => {
+  const header = req.headers.authorization;
+  const bearerToken = header && header.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : '';
+  const cookieToken = parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME]?.trim() || '';
+  if (!bearerToken && cookieToken && !isTrustedCookieMutation(req)) {
+    safeError(res, 403, 'Origem da requisição não autorizada.');
+    return;
+  }
+  if (bearerToken && bearerToken !== 'erp-api-key') {
+    revokeSession(bearerToken);
+  }
+  if (cookieToken && cookieToken !== bearerToken) {
+    revokeSession(cookieToken);
+  }
+  clearSessionCookie(res);
   res.json({ ok: true });
 });
 

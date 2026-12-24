@@ -475,7 +475,9 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 }
 
 const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32);
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 dias
+export const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
+const SESSION_RENEW_THRESHOLD_MS = SESSION_TTL_MS / 2;
 
 interface SignedSessionPayload {
   uid: string;
@@ -620,6 +622,49 @@ export function getUserBySessionToken(token: string): UserProfile | null {
   const user = db.users.find((u) => u.id === session.user_id && u.is_active);
   if (!user) return null;
   return sanitizeUser(user);
+}
+
+export function createSessionForProfile(user: UserProfile): string {
+  const db = loadDb();
+  const now = Date.now();
+  const expiresAt = now + SESSION_TTL_MS;
+  const payload: SignedSessionPayload = {
+    uid: user.id,
+    cid: user.company_id || DEFAULT_COMPANY_ID,
+    name: user.full_name,
+    email: user.email,
+    role: user.role,
+    phone: user.phone || '',
+    iat: now,
+    exp: expiresAt,
+    jti: crypto.randomBytes(12).toString('hex'),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = signSessionPayload(payloadB64);
+  const token = `sid.${payloadB64}.${sigB64}`;
+
+  db.sessions = db.sessions.filter((s) => new Date(s.expires_at).getTime() > now);
+  db.sessions.push({
+    token_hash: hashSessionToken(token),
+    user_id: user.id,
+    created_at: new Date(now).toISOString(),
+    expires_at: new Date(expiresAt).toISOString(),
+  });
+  persistDb();
+  return token;
+}
+
+export function shouldRenewSessionToken(token: string): boolean {
+  if (!token.startsWith('sid.')) return true;
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return false;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as SignedSessionPayload;
+    if (typeof payload.exp !== 'number') return false;
+    return payload.exp - Date.now() < SESSION_RENEW_THRESHOLD_MS;
+  } catch {
+    return false;
+  }
 }
 
 export function revokeSession(token: string): void {
