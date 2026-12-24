@@ -327,9 +327,9 @@ function renderAuthorizePage(params: {
         Senha do administrador
         <input type="password" name="password" required autocomplete="current-password" placeholder="••••••••" style="padding:10px 12px;border-radius:8px;background:rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.1);color:#fff;font-size:13px;" />
       </label>
-      <div style="display:flex;gap:10px;margin-top:8px;">
-        <button type="submit" name="decision" value="deny" formnovalidate style="flex:1;padding:10px 14px;border-radius:8px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);color:#cbd5e1;font-size:13px;font-weight:500;cursor:pointer;">Negar</button>
+      <div style="display:flex;flex-direction:row-reverse;gap:10px;margin-top:8px;">
         <button type="submit" name="decision" value="allow" style="flex:1.4;padding:10px 14px;border-radius:8px;background:#10b981;border:none;color:#052e16;font-size:13px;font-weight:600;cursor:pointer;">Autorizar acesso</button>
+        <button type="submit" name="decision" value="deny" formnovalidate style="flex:1;padding:10px 14px;border-radius:8px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);color:#cbd5e1;font-size:13px;font-weight:500;cursor:pointer;">Negar</button>
       </div>
     </form>
   </div>
@@ -435,9 +435,10 @@ export function registerMcpOAuthRoutes(app: Express): void {
       const codeChallenge = typeof body.code_challenge === 'string' ? body.code_challenge.trim() : '';
       const codeChallengeMethod =
         typeof body.code_challenge_method === 'string' ? body.code_challenge_method.trim() : 'S256';
-      const decision = typeof body.decision === 'string' ? body.decision : 'deny';
+      const rawDecision = typeof body.decision === 'string' ? body.decision.trim().toLowerCase() : '';
       const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
       const password = typeof body.password === 'string' ? body.password : '';
+      const decision = rawDecision || (email && password ? 'allow' : 'deny');
 
       const client = await ensureFreshOAuthClient(clientId);
       if (!client || !timingSafeEqualStr(clientId, client.clientId) || !isRedirectUriAllowed(redirectUri)) {
