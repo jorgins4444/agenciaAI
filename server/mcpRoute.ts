@@ -14,6 +14,11 @@ import { getProviderEnvStatus } from './aiProvider.ts';
 import { getWhatsAppEnvStatus, isPhoneSuppressed, sendWhatsAppMessage } from './whatsappService.ts';
 import { enqueueTavilyJob, normalizeBrazilianPhone } from './tavilyService.ts';
 import { ensureRuntimeConfigLoaded } from './runtimeConfig.ts';
+import {
+  getBaseOrigin,
+  getMcpOAuthPublicStatus,
+  verifyMcpOAuthAccessToken,
+} from './mcpOAuth.ts';
 import type { LeadStatus } from '../src/types/domain.ts';
 
 interface JsonRpcRequest {
@@ -77,6 +82,22 @@ function extractProvidedToken(req: Request): string {
   return bearer || apiKeyHeader;
 }
 
+function sendUnauthorized(req: Request, res: Response, message: string): void {
+  const oauth = getMcpOAuthPublicStatus();
+  if (oauth.enabled && oauth.configured) {
+    const origin = getBaseOrigin(req);
+    res.setHeader(
+      'WWW-Authenticate',
+      `Bearer realm="mcp", resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
+    );
+  }
+  res.status(401).json({
+    jsonrpc: '2.0',
+    error: { code: -32001, message },
+    id: null,
+  });
+}
+
 function requireMcpToken(req: Request, res: Response, next: NextFunction): void {
   void (async () => {
     try {
@@ -93,57 +114,59 @@ function requireMcpToken(req: Request, res: Response, next: NextFunction): void 
       }
 
       const provided = extractProvidedToken(req);
-      let allowed = getAllowedMcpTokens();
 
-      // Se a chave não bateu (ou ainda não está no cache desta instância Vercel),
-      // recarrega do Supabase respeitando cooldown de 5s.
-      const matchesInitial =
-        Boolean(provided) && allowed.some((expected) => timingSafeEqualStr(provided, expected));
-      if (!matchesInitial && Date.now() - lastForceRefreshAt >= FORCE_REFRESH_COOLDOWN_MS) {
-        lastForceRefreshAt = Date.now();
-        await ensureRuntimeConfigLoaded(true);
-        allowed = getAllowedMcpTokens();
-      }
+      // 1. Verifica token OAuth 2.0 (mcp_at.*) emitido pelo servidor OAuth integrado
+      if (provided && provided.startsWith('mcp_at.')) {
+        let oauthValid = Boolean(verifyMcpOAuthAccessToken(provided));
+        if (!oauthValid && Date.now() - lastForceRefreshAt >= FORCE_REFRESH_COOLDOWN_MS) {
+          lastForceRefreshAt = Date.now();
+          await ensureRuntimeConfigLoaded(true);
+          oauthValid = Boolean(verifyMcpOAuthAccessToken(provided));
+        }
+        if (!oauthValid) {
+          sendUnauthorized(req, res, 'Token OAuth inválido ou expirado. Reautentique ou renove o token em /oauth/token.');
+          return;
+        }
+      } else {
+        // 2. Verifica chave estática ERP_API_KEY / MCP_AUTH_API_KEY
+        let allowed = getAllowedMcpTokens();
+        const matchesInitial =
+          Boolean(provided) && allowed.some((expected) => timingSafeEqualStr(provided, expected));
+        if (!matchesInitial && Date.now() - lastForceRefreshAt >= FORCE_REFRESH_COOLDOWN_MS) {
+          lastForceRefreshAt = Date.now();
+          await ensureRuntimeConfigLoaded(true);
+          allowed = getAllowedMcpTokens();
+        }
 
-      if (allowed.length === 0) {
-        res.status(401).json({
-          jsonrpc: '2.0',
-          error: {
-            code: -32001,
-            message:
-              'Configure ERP_API_KEY (mínimo 16 caracteres) em Configurações → Servidor MCP para autenticar conexões.',
-          },
-          id: null,
-        });
-        return;
-      }
+        const oauth = getMcpOAuthPublicStatus();
+        if (allowed.length === 0 && !(oauth.enabled && oauth.configured)) {
+          sendUnauthorized(
+            req,
+            res,
+            'Configure ERP_API_KEY ou OAuth 2.0 (Client ID e Secret) em Configurações → Servidor MCP.',
+          );
+          return;
+        }
 
-      if (!provided) {
-        res.status(401).json({
-          jsonrpc: '2.0',
-          error: {
-            code: -32001,
-            message:
-              req.method === 'GET'
-                ? 'Nenhum cabeçalho Authorization foi enviado. Para checar status no navegador use /api/mcp/health; para conectar uma IA use POST /api/mcp com Authorization: Bearer <ERP_API_KEY>.'
-                : 'Token ausente. Envie o cabeçalho Authorization: Bearer <ERP_API_KEY> (ou x-api-key).',
-          },
-          id: null,
-        });
-        return;
-      }
+        if (!provided) {
+          sendUnauthorized(
+            req,
+            res,
+            req.method === 'GET'
+              ? 'Nenhum cabeçalho Authorization foi enviado. Para checar status use /api/mcp/health; para conectar uma IA use POST /api/mcp com Authorization: Bearer <TOKEN> ou OAuth 2.0.'
+              : 'Token ausente. Envie Authorization: Bearer <ERP_API_KEY> ou um access_token OAuth 2.0.',
+          );
+          return;
+        }
 
-      if (!allowed.some((expected) => timingSafeEqualStr(provided, expected))) {
-        res.status(401).json({
-          jsonrpc: '2.0',
-          error: {
-            code: -32001,
-            message:
-              'O token enviado não confere com ERP_API_KEY salvo no Supabase. Confira se não há espaços extras ou gere uma nova chave em Configurações → Servidor MCP.',
-          },
-          id: null,
-        });
-        return;
+        if (!allowed.some((expected) => timingSafeEqualStr(provided, expected))) {
+          sendUnauthorized(
+            req,
+            res,
+            'O token enviado não confere com ERP_API_KEY nem com um token OAuth 2.0 válido. Confira as credenciais em Configurações → Servidor MCP.',
+          );
+          return;
+        }
       }
 
       const keyHash = crypto.createHash('sha256').update(provided).digest('hex').slice(0, 12);
@@ -1207,13 +1230,15 @@ export function getMcpRuntimeStatus(): {
 
 export function registerMcpRoutes(app: import('express').Express): void {
   const healthHandler = (_req: Request, res: Response) => {
+    const oauth = getMcpOAuthPublicStatus();
     res.json({
       status: isMcpEnabled() ? 'ok' : 'disabled',
       protocol: 'mcp-streamable-http',
       server: MCP_SERVER_INFO,
       endpoints: ['/api/mcp', '/mcp'],
       tools_count: TOOLS.length,
-      auth_configured: getAllowedMcpTokens().length > 0,
+      auth_configured: getAllowedMcpTokens().length > 0 || (oauth.enabled && oauth.configured),
+      oauth_configured: oauth.enabled && oauth.configured,
       enabled: isMcpEnabled(),
       rate_limit_max: getMcpRateLimitMax(),
     });

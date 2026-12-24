@@ -13,6 +13,7 @@ import {
   saveRuntimeConfigValues,
 } from './server/runtimeConfig.ts';
 import { getMcpRuntimeStatus, registerMcpRoutes } from './server/mcpRoute.ts';
+import { getMcpOAuthPublicStatus, registerMcpOAuthRoutes } from './server/mcpOAuth.ts';
 import { ALLOWED_SALES_STAGES, GeminiService } from './server/geminiService.ts';
 import { enqueuePersistentTask, runWorkerCycle, type WorkerServiceName } from './server/agentWorkers.ts';
 import {
@@ -2642,6 +2643,7 @@ const buildMcpConfigResponse = () => {
     auth_configured: status.auth_configured,
     tools: status.tools,
     endpoints: ['/api/mcp', '/mcp', '/api/mcp/health'],
+    oauth: getMcpOAuthPublicStatus(),
   };
 };
 
@@ -2766,6 +2768,129 @@ app.post('/api/mcp/config/test', requireAuth, requireAdmin, async (_req: AuthReq
         : `Servidor MCP pronto para conexões com ${status.tools_count} ferramentas disponíveis.`,
   });
 });
+
+app.put('/api/mcp/oauth/config', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    enabled: z.boolean().optional(),
+    client_id: z.string().trim().optional(),
+    client_secret: z.string().trim().optional(),
+    allowed_redirect_uris: z.string().trim().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Configurações OAuth inválidas.');
+    return;
+  }
+
+  const values: Record<string, string> = {};
+  if (parsed.data.enabled !== undefined) {
+    values.MCP_OAUTH_ENABLED = parsed.data.enabled ? 'true' : 'false';
+  }
+  if (parsed.data.client_id && parsed.data.client_id.length > 0) {
+    if (parsed.data.client_id.length < 8) {
+      safeError(res, 400, 'O Client ID precisa ter pelo menos 8 caracteres.');
+      return;
+    }
+    values.MCP_OAUTH_CLIENT_ID = parsed.data.client_id;
+  }
+  if (parsed.data.client_secret && parsed.data.client_secret.length > 0) {
+    if (parsed.data.client_secret.length < 16) {
+      safeError(res, 400, 'O Client Secret precisa ter pelo menos 16 caracteres.');
+      return;
+    }
+    values.MCP_OAUTH_CLIENT_SECRET = parsed.data.client_secret;
+  }
+  if (parsed.data.allowed_redirect_uris !== undefined) {
+    const cleaned = parsed.data.allowed_redirect_uris
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const uri of cleaned) {
+      try {
+        const u = new URL(uri);
+        const isLoopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1';
+        if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLoopback)) {
+          safeError(res, 400, `Redirect URI inválida (use HTTPS ou localhost): ${uri}`);
+          return;
+        }
+      } catch {
+        safeError(res, 400, `Redirect URI inválida: ${uri}`);
+        return;
+      }
+    }
+    if (cleaned.length > 0) {
+      values.MCP_OAUTH_ALLOWED_REDIRECT_URIS = cleaned.join(', ');
+    } else {
+      await deleteRuntimeConfigKey('MCP_OAUTH_ALLOWED_REDIRECT_URIS');
+    }
+  }
+
+  if (Object.keys(values).length === 0) {
+    res.json({ ok: true, supabase_saved: isSupabaseMode(), warning: null, config: buildMcpConfigResponse() });
+    return;
+  }
+
+  const result = await saveRuntimeConfigValues(values, req.user?.full_name || 'Administrador');
+  if (!result.ok) {
+    safeError(res, 400, result.error);
+    return;
+  }
+
+  logActivity(
+    'mcp_oauth',
+    'oauth',
+    'atualizacao',
+    `Configurações OAuth MCP atualizadas: ${result.updatedKeys.join(', ')}`,
+    req.user?.full_name || 'Administrador',
+  );
+
+  res.json({
+    ok: true,
+    supabase_saved: result.supabaseSaved,
+    warning: result.warning || null,
+    config: buildMcpConfigResponse(),
+  });
+});
+
+app.post('/api/mcp/oauth/generate', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const clientId = `mcp_cli_${crypto.randomBytes(12).toString('hex')}`;
+  const clientSecret = `mcp_sec_${crypto.randomBytes(24).toString('base64url')}`;
+
+  const result = await saveRuntimeConfigValues(
+    {
+      MCP_OAUTH_ENABLED: 'true',
+      MCP_OAUTH_CLIENT_ID: clientId,
+      MCP_OAUTH_CLIENT_SECRET: clientSecret,
+      MCP_ENABLED: 'true',
+    },
+    req.user?.full_name || 'Administrador',
+  );
+
+  if (!result.ok) {
+    safeError(res, 400, result.error);
+    return;
+  }
+
+  logActivity(
+    'mcp_oauth',
+    clientId,
+    'rotacao_oauth',
+    'Novas credenciais OAuth 2.0 (Client ID e Client Secret) geradas para o MCP.',
+    req.user?.full_name || 'Administrador',
+  );
+
+  res.json({
+    ok: true,
+    client_id: clientId,
+    client_secret: clientSecret,
+    supabase_saved: result.supabaseSaved,
+    warning: result.warning || null,
+    config: buildMcpConfigResponse(),
+  });
+});
+
+// OAuth 2.0 integrado para clientes MCP (discovery, /oauth/authorize, /oauth/token)
+registerMcpOAuthRoutes(app);
 
 // Servidor MCP integrado (Streamable HTTP em /api/mcp e /mcp)
 registerMcpRoutes(app);

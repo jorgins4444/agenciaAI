@@ -214,6 +214,38 @@ export const RUNTIME_CONFIG_SPECS: RuntimeConfigSpec[] = [
     min: 10,
     max: 1000,
   },
+  {
+    key: 'MCP_OAUTH_ENABLED',
+    label: 'OAuth 2.0 para MCP ativo',
+    category: 'aplicacao',
+    description: 'Habilita autenticação OAuth 2.0 (Client ID e Client Secret) no servidor MCP.',
+    is_secret: false,
+    placeholder: 'true',
+  },
+  {
+    key: 'MCP_OAUTH_CLIENT_ID',
+    label: 'OAuth Client ID (MCP)',
+    category: 'aplicacao',
+    description: 'Identificador público do cliente OAuth 2.0 para conectar Claude, ChatGPT ou n8n.',
+    is_secret: false,
+    placeholder: 'mcp_cli_...',
+  },
+  {
+    key: 'MCP_OAUTH_CLIENT_SECRET',
+    label: 'OAuth Client Secret (MCP)',
+    category: 'aplicacao',
+    description: 'Segredo privado do cliente OAuth 2.0 armazenado criptografado no Supabase.',
+    is_secret: true,
+    placeholder: 'mcp_sec_...',
+  },
+  {
+    key: 'MCP_OAUTH_ALLOWED_REDIRECT_URIS',
+    label: 'Redirect URIs OAuth permitidas (opcional)',
+    category: 'aplicacao',
+    description: 'Lista separada por vírgula de URLs de retorno permitidas (vazio permite HTTPS padrão e localhost).',
+    is_secret: false,
+    placeholder: 'https://claude.ai/api/mcp/auth_callback',
+  },
   // Pagamentos
   {
     key: 'PAYMENT_API_KEY',
