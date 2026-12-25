@@ -55,6 +55,11 @@ import {
   runZaiJob,
   testZaiConnection,
 } from './server/zaiService.ts';
+import {
+  isExampleOrFictitiousLead,
+  isValidPublicSourceUrl,
+} from './server/leadVerifier.ts';
+import { isGeminiSearchConfigured } from './server/googleSearchService.ts';
 import { TavilyKeyManager } from './server/tavilyKeyManager.ts';
 import { getSupabaseSyncStatus, syncSnapshotToSupabase } from './server/supabaseSync.ts';
 import {
@@ -691,10 +696,54 @@ app.get('/api/leads', requireAuth, async (req, res) => {
   if (status) rows = rows.filter((l) => l.status === status);
 
   rows.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  const exampleLeadsCount = db.leads.filter((l) => !l.deleted_at && isExampleOrFictitiousLead(l)).length;
   res.json({
     leads: rows,
+    example_leads_count: exampleLeadsCount,
     suppression_list: db.suppression_list,
     consents: db.consents,
+  });
+});
+
+app.post('/api/leads/cleanup-examples', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  await loadLeadsFromSupabase(true);
+  const db = loadDb();
+  const now = new Date().toISOString();
+  const removed: typeof db.leads = [];
+
+  for (const lead of db.leads) {
+    if (lead.deleted_at) continue;
+    if (isExampleOrFictitiousLead(lead)) {
+      lead.deleted_at = now;
+      lead.updated_at = now;
+      lead.history.unshift({
+        at: now,
+        event: 'Removido na limpeza de leads de exemplo fictícios',
+        actor: req.user?.full_name || 'Administrador',
+      });
+      removed.push(lead);
+    }
+  }
+
+  if (removed.length > 0) {
+    persistDb();
+    const sbSave = await upsertLeadsBatchToSupabase(removed);
+    if (!sbSave.ok && isSupabaseMode()) {
+      safeError(res, 502, `Falha ao remover leads de exemplo no Supabase: ${sbSave.error}`);
+      return;
+    }
+    logActivity(
+      'leads',
+      null,
+      'limpeza_exemplos',
+      `${removed.length} lead(s) de exemplo fictício removido(s) da base.`,
+      req.user?.full_name || 'Administrador',
+    );
+  }
+
+  res.json({
+    removed_count: removed.length,
+    removed_names: removed.map((l) => l.company_name),
   });
 });
 
@@ -954,7 +1003,10 @@ app.delete('/api/suppression/:id', requireAuth, (req, res) => {
 app.get('/api/prospecting/history', requireAuth, (req: AuthRequest, res) => {
   const db = loadDb();
   const searchLogs = db.prospect_searches.filter(
-    (s) => s.provider_used.includes('Z.AI') || s.provider_used.includes('Tavily'),
+    (s) =>
+      s.provider_used.includes('Google.com.br') ||
+      s.provider_used.includes('Z.AI') ||
+      s.provider_used.includes('Tavily'),
   );
   const today = new Date().toISOString().slice(0, 10);
   const month = new Date().toISOString().slice(0, 7);
@@ -984,16 +1036,17 @@ app.get('/api/prospecting/history', requireAuth, (req: AuthRequest, res) => {
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
   const tavilyDashboard = TavilyKeyManager.getDashboard(companyId);
   const zaiStatus = getZaiPublicStatus();
+  const geminiConfigured = isGeminiSearchConfigured();
 
   res.json({
     searches: db.prospect_searches,
     jobs: (db.tavily_jobs || []).slice(0, 10),
-    active_engine: 'zai',
+    active_engine: geminiConfigured ? 'google' : 'zai',
     zai_configured: zaiStatus.configured,
     zai_status: zaiStatus,
     tavily_configured: TavilyKeyManager.hasAnyConfiguredKey(companyId),
     tavily_summary: tavilyDashboard.summary,
-    gemini_configured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+    gemini_configured: geminiConfigured,
     settings: db.tavily_settings || {
       max_searches_per_day: 30,
       max_searches_per_month: 400,
@@ -1201,6 +1254,7 @@ app.post('/api/prospecting/jobs', requireAuth, async (req: AuthRequest, res) => 
     require_phone: z.boolean().optional().default(false),
     require_website: z.boolean().optional().default(false),
     require_instagram: z.boolean().optional().default(false),
+    engine: z.enum(['google', 'zai', 'hybrid']).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -1271,11 +1325,26 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
   const db = loadDb();
   let imported = 0;
   let skipped = 0;
+  let rejectedUnverified = 0;
   const importedIds: string[] = [];
   const createdLeads: typeof db.leads = [];
   const now = new Date().toISOString();
 
   for (const item of parsed.data.candidates) {
+    // Barreira anti-fictícios: bloqueia exemplos ou candidatos sem URL pública verificada
+    if (
+      isExampleOrFictitiousLead({
+        company_name: item.company_name,
+        source_external_id: item.source_external_id,
+        current_website: item.current_website,
+        source_url: item.source_url,
+      }) ||
+      !isValidPublicSourceUrl(item.source_url || '')
+    ) {
+      rejectedUnverified += 1;
+      continue;
+    }
+
     const normPhone = normalizeBrazilianPhone(item.phone);
     const normWa = normalizeBrazilianPhone(item.whatsapp);
     const duplicate = db.leads.some(
@@ -1302,6 +1371,12 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
       niche: item.niche,
     });
 
+    const sourceLabel = item.source_external_id.startsWith('google_')
+      ? 'Google.com.br (IA)'
+      : item.source_external_id.startsWith('zai_')
+        ? 'GLM Z.AI Search'
+        : 'Tavily Search API';
+
     const lead = {
       id: `lead-${crypto.randomUUID().slice(0, 8)}`,
       company_id: req.user?.company_id || DEFAULT_COMPANY_ID,
@@ -1324,7 +1399,7 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
       has_digital_menu: item.segment === 'food' ? false : null,
       instagram: item.instagram,
       facebook: item.facebook,
-      source_name: item.source_external_id.startsWith('zai_') ? 'GLM Z.AI Search' : 'Tavily Search API',
+      source_name: sourceLabel,
       source_external_id: item.source_external_id,
       source_url: item.source_url,
       collected_at: item.collected_at || now,
@@ -1344,7 +1419,7 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
       history: [
         {
           at: now,
-          event: `Importado após revisão da pesquisa ${item.source_external_id.startsWith('zai_') ? 'GLM Z.AI' : 'Tavily'} (qualidade dos dados: ${item.data_quality})`,
+          event: `Importado após revisão da pesquisa ${sourceLabel} (fonte verificada · qualidade: ${item.data_quality})`,
           actor: req.user?.full_name || 'Usuário',
         },
       ],
@@ -1378,10 +1453,10 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
     'leads',
     parsed.data.job_id || null,
     'importacao_prospeccao',
-    `Importação GLM Z.AI para o CRM: ${imported} adicionados, ${skipped} ignorados por duplicidade.`,
+    `Importação de prospecção real para o CRM: ${imported} adicionados, ${skipped} duplicados, ${rejectedUnverified} bloqueados sem fonte verificada.`,
     req.user?.full_name || 'Usuário',
   );
-  res.json({ imported, skipped, imported_external_ids: importedIds });
+  res.json({ imported, skipped, rejected_unverified: rejectedUnverified, imported_external_ids: importedIds });
 });
 
 // ============================================================================
@@ -1683,7 +1758,11 @@ app.get('/api/ai/dashboard', requireAuth, (req: AuthRequest, res) => {
       tasks_pending: db.tasks.filter((t) => t.status === 'pendente').length,
       tasks_done: db.tasks.filter((t) => t.status === 'concluida').length,
       tasks_error: db.tasks.filter((t) => t.status === 'falha').length + executions.filter((e) => e.status === 'erro').length,
-      leads_researched: db.leads.filter((l) => !l.deleted_at && l.source_name.toLowerCase().includes('tavily')).length,
+      leads_researched: db.leads.filter((l) => {
+        if (l.deleted_at) return false;
+        const s = (l.source_name || '').toLowerCase();
+        return s.includes('google') || s.includes('z.ai') || s.includes('tavily');
+      }).length,
       conversations_handled: db.conversations.filter((c) => (c.company_id || DEFAULT_COMPANY_ID) === companyId).length,
       messages_sent: db.messages.filter((m) => m.direction === 'outbound' && m.delivery_status !== 'bloqueada').length,
       proposals_generated: db.proposals.length,

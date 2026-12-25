@@ -587,7 +587,7 @@ function buildTools(): ToolDefinition[] {
     },
     {
       name: 'prospecting_start_job',
-      description: 'Inicia uma pesquisa de prospecção de empresas via GLM Z.AI.',
+      description: 'Inicia uma pesquisa de prospecção de empresas reais verificadas via Google.com.br + IA, GLM Z.AI ou modo combinado.',
       inputSchema: {
         type: 'object',
         required: ['state', 'city', 'niche'],
@@ -600,6 +600,7 @@ function buildTools(): ToolDefinition[] {
           segment: { type: 'string', enum: ['food', 'servicos'] },
           max_results: { type: 'number' },
           search_depth: { type: 'string', enum: ['basic', 'advanced'] },
+          engine: { type: 'string', enum: ['google', 'zai', 'hybrid'] },
         },
       },
       execute: async (args) => {
@@ -613,6 +614,7 @@ function buildTools(): ToolDefinition[] {
             segment: z.enum(['food', 'servicos']).default('servicos'),
             max_results: z.number().int().min(1).max(20).default(10),
             search_depth: z.enum(['basic', 'advanced']).default('basic'),
+            engine: z.enum(['google', 'zai', 'hybrid']).optional(),
           })
           .parse(args);
         const job = await runZaiJob(

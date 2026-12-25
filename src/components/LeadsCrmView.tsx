@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Kanban,
   Plus,
   Search,
@@ -35,6 +36,8 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   heading = 'CRM e gerenciamento de leads',
 }) => {
   const [leads, setLeads] = useState<Lead[]>([]);
+  const [exampleLeadsCount, setExampleLeadsCount] = useState(0);
+  const [cleaningExamples, setCleaningExamples] = useState(false);
   const [suppression, setSuppression] = useState<SuppressionEntry[]>([]);
   const [viewMode, setViewMode] = useState<'table' | 'kanban' | 'suppression'>('table');
   const [search, setSearch] = useState('');
@@ -71,11 +74,26 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
     notes: '',
   });
 
+  const isExampleLead = (lead: Lead) =>
+    /^place_ex_\d+/i.test(lead.source_external_id || '') ||
+    /\(exemplo\)|fict[ií]ci/i.test(lead.company_name || '') ||
+    /\(exemplo\)|fict[ií]ci/i.test(lead.source_name || '') ||
+    /-exemplo\.com|example\.com/i.test(`${lead.email || ''} ${lead.current_website || ''} ${lead.source_url || ''}`);
+
   const loadLeads = () => {
     setLoading(true);
-    apiRequest<{ leads: Lead[]; suppression_list: SuppressionEntry[] }>('/api/leads')
+    apiRequest<{
+      leads: Lead[];
+      example_leads_count?: number;
+      suppression_list: SuppressionEntry[];
+    }>('/api/leads')
       .then((res) => {
         setLeads(res.leads);
+        setExampleLeadsCount(
+          typeof res.example_leads_count === 'number'
+            ? res.example_leads_count
+            : res.leads.filter(isExampleLead).length,
+        );
         setSuppression(res.suppression_list);
         if (selectedLead) {
           const updated = res.leads.find((l) => l.id === selectedLead.id) || null;
@@ -86,6 +104,29 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
         setError(err instanceof Error ? err.message : 'Erro ao carregar leads.'),
       )
       .finally(() => setLoading(false));
+  };
+
+  const handleCleanupExamples = async () => {
+    setError(null);
+    setFeedback(null);
+    setCleaningExamples(true);
+    try {
+      const res = await apiRequest<{ removed_count: number }>('/api/leads/cleanup-examples', {
+        method: 'POST',
+      });
+      setSelectedLead(null);
+      setFeedback(
+        res.removed_count > 0
+          ? `${res.removed_count} lead(s) de exemplo fictício removido(s) da base.`
+          : 'Nenhum lead de exemplo fictício encontrado na base.',
+      );
+      loadLeads();
+      onDataChanged();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao remover leads de exemplo.');
+    } finally {
+      setCleaningExamples(false);
+    }
   };
 
   useEffect(() => {
@@ -350,6 +391,26 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
         </button>
       </div>
 
+      {exampleLeadsCount > 0 && (
+        <div className="p-4 rounded-xl bg-amber-500/8 border border-amber-500/25 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-200">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0 text-amber-300" />
+            <div>
+              Foram identificados <strong>{exampleLeadsCount} lead(s) de exemplo fictício</strong> nesta base (gerados na carga inicial de demonstração).
+              Você pode removê-los em um clique para manter apenas clientes reais.
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={cleaningExamples}
+            onClick={handleCleanupExamples}
+            className="px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-[#08090C] font-semibold cursor-pointer whitespace-nowrap"
+          >
+            {cleaningExamples ? 'Removendo...' : 'Remover leads de exemplo'}
+          </button>
+        </div>
+      )}
+
       {/* Barra de controles */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="inline-flex p-1 rounded-lg bg-[#0E1117] border border-white/[0.07]">
@@ -531,7 +592,14 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                       className="hover:bg-white/[0.025] cursor-pointer transition-colors"
                     >
                       <td className="px-4 py-3">
-                        <div className="font-medium text-slate-100">{lead.company_name}</div>
+                        <div className="font-medium text-slate-100 flex flex-wrap items-center gap-2">
+                          <span>{lead.company_name}</span>
+                          {isExampleLead(lead) && (
+                            <span className="text-[10px] font-medium text-amber-300 bg-amber-500/10 border border-amber-500/25 px-1.5 py-0.5 rounded">
+                              Exemplo fictício
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[11px] text-slate-500">
                           {lead.contact_name || 'Responsável não informado'}
                         </div>
@@ -691,8 +759,13 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
           <div className="relative w-full max-w-lg bg-[#0B0D12] border-l border-white/[0.09] h-full overflow-y-auto p-6 space-y-6">
             <div className="flex items-start justify-between gap-4 border-b border-white/[0.07] pb-4">
               <div>
-                <h2 className="font-display text-lg font-semibold text-white">
-                  {selectedLead.company_name}
+                <h2 className="font-display text-lg font-semibold text-white flex flex-wrap items-center gap-2">
+                  <span>{selectedLead.company_name}</span>
+                  {isExampleLead(selectedLead) && (
+                    <span className="text-[10px] font-medium text-amber-300 bg-amber-500/10 border border-amber-500/25 px-1.5 py-0.5 rounded">
+                      Exemplo fictício
+                    </span>
+                  )}
                 </h2>
                 <div className="text-xs text-slate-400 mt-1">
                   {selectedLead.niche} · {selectedLead.city}/{selectedLead.state} · Pontuação{' '}

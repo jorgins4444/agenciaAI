@@ -18,6 +18,15 @@ import {
   classifyLeadDataQuality,
   normalizeBrazilianPhone,
 } from './tavilyService.ts';
+import {
+  isValidPublicSourceUrl,
+  verifyRealCandidateInput,
+} from './leadVerifier.ts';
+import {
+  buildGoogleBrQueries,
+  isGeminiSearchConfigured,
+  searchLeadsWithGoogleGrounding,
+} from './googleSearchService.ts';
 
 const DEFAULT_ZAI_BASE_URL = 'https://api.z.ai/api/paas/v4';
 const DEFAULT_ZAI_MODEL = 'glm-4.5-air';
@@ -227,7 +236,9 @@ function normalizeSearchItems(items: ZaiSearchItem[] | undefined): NormalizedSea
     const url = (item.link || item.url || '').trim();
     const title = (item.title || '').trim();
     const content = (item.content || '').trim();
-    if (!url && !title && !content) continue;
+    // Exige URL pública verificada: jamais aceitar texto solto sem fonte real
+    if (!url || !isValidPublicSourceUrl(url)) continue;
+    if (!title && !content) continue;
     out.push({ title, url, content });
   }
   return out;
@@ -289,10 +300,7 @@ async function callZaiChatWebSearchFallback(
   const directItems = normalizeSearchItems(json.web_search);
   if (directItems.length > 0) return directItems;
 
-  const content = json.choices?.[0]?.message?.content?.trim() || '';
-  if (content) {
-    return [{ title: query, url: '', content }];
-  }
+  // Bloqueado intencionalmente: sem URLs reais retornadas pela busca web, jamais converter texto do LLM em leads.
   return [];
 }
 
@@ -315,7 +323,9 @@ async function callZaiWebSearch(
 
   const cached = db.tavily_cache?.[cacheKey];
   if (ttlMs > 0 && cached && Date.now() - new Date(cached.created_at).getTime() < ttlMs) {
-    return { results: cached.response as NormalizedSearchResult[], fromCache: true };
+    const cachedList = Array.isArray(cached.response) ? (cached.response as NormalizedSearchResult[]) : [];
+    const safeCached = cachedList.filter((r) => isValidPublicSourceUrl(r?.url || ''));
+    return { results: safeCached, fromCache: true };
   }
 
   const resp = await fetchWithTimeout(
@@ -371,12 +381,16 @@ async function extractWithGlmZai(
   }
 
   try {
-    const packed = rawResults.slice(0, 30).map((r, idx) => ({
-      source_index: idx,
-      title: (r.title || '').slice(0, 140),
-      url: r.url || '',
-      snippet: (r.content || '').slice(0, 700),
-    }));
+    const packed = rawResults
+      .filter((r) => isValidPublicSourceUrl(r.url || ''))
+      .slice(0, 30)
+      .map((r, idx) => ({
+        source_index: idx,
+        title: (r.title || '').slice(0, 140),
+        url: r.url || '',
+        snippet: (r.content || '').slice(0, 700),
+      }));
+    if (packed.length === 0) return { items: [], aiUsed: false };
 
     const resp = await fetchWithTimeout(
       `${cfg.baseUrl}/chat/completions`,
@@ -433,17 +447,18 @@ async function extractWithGlmZai(
   }
 }
 
-function buildCandidatesFromZai(
+export function buildCandidatesFromZai(
   rawResults: NormalizedSearchResult[],
   extracted: ExtractedBiz[],
   params: TavilySearchParams,
   existingLeads: Lead[],
-): TavilyCandidate[] {
+): { candidates: TavilyCandidate[]; rejectedCount: number } {
   const now = new Date().toISOString();
+  const safeRaw = rawResults.filter((r) => isValidPublicSourceUrl(r.url || ''));
   const useExtracted = extracted.length > 0;
   const rows: ExtractedBiz[] = useExtracted
     ? extracted
-    : rawResults.map((r, idx) => {
+    : safeRaw.map((r, idx) => {
         const text = `${r.title || ''} ${r.content || ''}`;
         const url = r.url || '';
         const social = isSocialOrDirectory(url);
@@ -469,22 +484,40 @@ function buildCandidatesFromZai(
   const seenPhones = new Set<string>();
   const seenDomains = new Set<string>();
   const candidates: TavilyCandidate[] = [];
+  let rejectedCount = 0;
 
   for (const item of rows) {
     const src =
-      Number.isInteger(item.source_index) && item.source_index >= 0 && item.source_index < rawResults.length
-        ? rawResults[item.source_index]
+      Number.isInteger(item.source_index) && item.source_index >= 0 && item.source_index < safeRaw.length
+        ? safeRaw[item.source_index]
         : null;
-    if (!src) continue;
-    const sourceUrl = src.url || '';
-    const companyName = (item.company_name || '').trim().slice(0, 140);
-    if (!companyName || companyName.length < 2) continue;
+    if (!src) {
+      rejectedCount += 1;
+      continue;
+    }
+    const verified = verifyRealCandidateInput({
+      company_name: item.company_name || '',
+      source_url: src.url || '',
+      phone: item.phone || '',
+      whatsapp: item.whatsapp || '',
+      current_website: item.official_website || '',
+      instagram: item.instagram || '',
+      facebook: item.facebook || '',
+    });
+    if (!verified.ok) {
+      rejectedCount += 1;
+      continue;
+    }
 
-    const phone = normalizeBrazilianPhone(item.phone || '');
-    const whatsapp = normalizeBrazilianPhone(item.whatsapp || '');
-    const cleanSite = (item.official_website || '').trim();
-    const instagram = (item.instagram || '').trim();
-    const facebook = (item.facebook || '').trim();
+    const {
+      company_name: companyName,
+      source_url: sourceUrl,
+      phone,
+      whatsapp,
+      current_website: cleanSite,
+      instagram,
+      facebook,
+    } = verified;
     const domain = cleanSite && !isSocialOrDirectory(cleanSite) ? extractDomain(cleanSite) : '';
     const normName = normalizeName(companyName);
 
@@ -608,14 +641,58 @@ function buildCandidatesFromZai(
     });
   }
 
-  return candidates.slice(0, params.max_results);
+  return {
+    candidates: candidates.slice(0, params.max_results),
+    rejectedCount,
+  };
+}
+
+function resolveRequestedEngine(params: TavilySearchParams): 'google' | 'zai' | 'hybrid' {
+  if (params.engine === 'google' || params.engine === 'zai' || params.engine === 'hybrid') {
+    return params.engine;
+  }
+  return isGeminiSearchConfigured() ? 'google' : 'zai';
+}
+
+function mergeCandidatesDedup(lists: TavilyCandidate[][], maxResults: number): TavilyCandidate[] {
+  const seenNames = new Set<string>();
+  const seenPhones = new Set<string>();
+  const seenDomains = new Set<string>();
+  const merged: TavilyCandidate[] = [];
+
+  for (const list of lists) {
+    for (const c of list) {
+      const normName = normalizeName(c.company_name);
+      const phone = normalizeBrazilianPhone(c.phone || c.whatsapp || '');
+      const domain =
+        c.current_website && !isSocialOrDirectory(c.current_website)
+          ? extractDomain(c.current_website)
+          : '';
+      if (
+        (normName.length >= 4 && seenNames.has(normName)) ||
+        (phone && seenPhones.has(phone)) ||
+        (domain && seenDomains.has(domain))
+      ) {
+        continue;
+      }
+      if (normName.length >= 4) seenNames.add(normName);
+      if (phone) seenPhones.add(phone);
+      if (domain) seenDomains.add(domain);
+      merged.push(c);
+      if (merged.length >= maxResults) return merged;
+    }
+  }
+  return merged;
 }
 
 function getTodayUsageCount(): number {
   const db = loadDb();
   const today = new Date().toISOString().slice(0, 10);
   return db.prospect_searches.filter(
-    (s) => s.provider_used.includes('Z.AI') && s.created_at.slice(0, 10) === today && s.status !== 'erro',
+    (s) =>
+      (s.provider_used.includes('Z.AI') || s.provider_used.includes('Google.com.br')) &&
+      s.created_at.slice(0, 10) === today &&
+      s.status !== 'erro',
   ).length;
 }
 
@@ -623,7 +700,10 @@ function getMonthUsageCount(): number {
   const db = loadDb();
   const month = new Date().toISOString().slice(0, 7);
   return db.prospect_searches.filter(
-    (s) => s.provider_used.includes('Z.AI') && s.created_at.slice(0, 7) === month && s.status !== 'erro',
+    (s) =>
+      (s.provider_used.includes('Z.AI') || s.provider_used.includes('Google.com.br')) &&
+      s.created_at.slice(0, 7) === month &&
+      s.status !== 'erro',
   ).length;
 }
 
@@ -716,6 +796,54 @@ export async function testZaiConnection(): Promise<{
 
 let activeZaiJobCount = 0;
 
+async function runZaiOnlySearch(
+  params: TavilySearchParams,
+  job: TavilySearchJob,
+  cfg: ReturnType<typeof resolveZaiConfig>,
+): Promise<{
+  candidates: TavilyCandidate[];
+  rejectedCount: number;
+  aiUsed: boolean;
+  anyCache: boolean;
+  queriesUsed: string[];
+}> {
+  const db = loadDb();
+  const zaiQueries = buildNicheQueries(params);
+  const rawMap = new Map<string, NormalizedSearchResult>();
+  const rawList: NormalizedSearchResult[] = [];
+  let anyCache = false;
+
+  for (let i = 0; i < zaiQueries.length; i++) {
+    const q = zaiQueries[i];
+    job.progress_message = `Consultando GLM Z.AI (${i + 1}/${zaiQueries.length})...`;
+    persistDb();
+
+    const res = await callZaiWebSearch(q, params);
+    if (res.fromCache) anyCache = true;
+    for (const r of res.results) {
+      if (!isValidPublicSourceUrl(r.url)) continue;
+      if (!rawMap.has(r.url)) {
+        rawMap.set(r.url, r);
+        rawList.push(r);
+      }
+    }
+  }
+
+  job.status = 'extraindo';
+  job.progress_message = `Validando e estruturando ${rawList.length} fontes públicas com ${cfg.model}...`;
+  persistDb();
+
+  const { items: extracted, aiUsed } = await extractWithGlmZai(rawList, params);
+  const built = buildCandidatesFromZai(rawList, extracted, params, db.leads);
+  return {
+    candidates: built.candidates,
+    rejectedCount: built.rejectedCount,
+    aiUsed,
+    anyCache,
+    queriesUsed: zaiQueries,
+  };
+}
+
 async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, actorName: string): Promise<void> {
   const db = loadDb();
   const maxConc = db.tavily_settings?.max_concurrent_jobs || 2;
@@ -724,49 +852,112 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
   }
   activeZaiJobCount += 1;
   const cfg = resolveZaiConfig();
+  const engine = resolveRequestedEngine(params);
+
+  const providerLabel =
+    engine === 'google'
+      ? 'Google.com.br + IA'
+      : engine === 'hybrid'
+        ? 'Google.com.br + GLM Z.AI'
+        : `GLM Z.AI (${cfg.model})`;
 
   try {
     job.status = 'pesquisando';
-    job.progress_message = `Consultando GLM Z.AI (${job.queries_used.length} variações · ${cfg.searchEngine})...`;
-    persistDb();
+    const googleAvailable = isGeminiSearchConfigured();
+    const zaiAvailable = cfg.apiKey.length >= 10;
 
-    const rawMap = new Map<string, NormalizedSearchResult>();
-    const rawList: NormalizedSearchResult[] = [];
+    let finalCandidates: TavilyCandidate[] = [];
+    let totalRejected = 0;
+    let totalCitations = 0;
+    let aiUsed = false;
     let anyCache = false;
+    const queriesUsed: string[] = [];
+    const warnings: string[] = [];
 
-    for (let i = 0; i < job.queries_used.length; i++) {
-      const q = job.queries_used[i];
-      job.progress_message = `Executando consulta ${i + 1} de ${job.queries_used.length} no GLM Z.AI...`;
+    if (engine === 'google') {
+      job.progress_message = `Pesquisando empresas reais no google.com.br com IA...`;
       persistDb();
+      const gRes = await searchLeadsWithGoogleGrounding(params, db.leads);
+      queriesUsed.push(...gRes.queriesUsed);
+      totalCitations += gRes.citationsCount;
+      totalRejected += gRes.rejectedCount;
+      if (gRes.error && gRes.candidates.length === 0) {
+        throw new Error(gRes.error);
+      }
+      finalCandidates = gRes.candidates;
+      aiUsed = true;
+    } else if (engine === 'zai') {
+      const zRes = await runZaiOnlySearch(params, job, cfg);
+      queriesUsed.push(...zRes.queriesUsed);
+      totalRejected += zRes.rejectedCount;
+      aiUsed = zRes.aiUsed;
+      anyCache = zRes.anyCache;
+      finalCandidates = zRes.candidates;
+    } else {
+      // Modo combinado: consulta Google.com.br + IA e GLM Z.AI em paralelo para maximizar clientes reais verificados
+      const lists: TavilyCandidate[][] = [];
+      let anyEngineSucceeded = false;
+      const engineErrors: string[] = [];
 
-      const res = await callZaiWebSearch(q, params);
-      if (res.fromCache) anyCache = true;
-      for (const r of res.results) {
-        if (r.url) {
-          if (!rawMap.has(r.url)) {
-            rawMap.set(r.url, r);
-            rawList.push(r);
+      if (googleAvailable) {
+        job.progress_message = 'Consultando google.com.br (IA) e GLM Z.AI em modo combinado...';
+        persistDb();
+        try {
+          const gRes = await searchLeadsWithGoogleGrounding(params, db.leads);
+          queriesUsed.push(...gRes.queriesUsed);
+          totalCitations += gRes.citationsCount;
+          totalRejected += gRes.rejectedCount;
+          if (gRes.error) {
+            engineErrors.push(`Google: ${gRes.error}`);
+          } else {
+            lists.push(gRes.candidates);
+            aiUsed = true;
+            anyEngineSucceeded = true;
           }
-        } else {
-          rawList.push(r);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Falha na busca Google.com.br.';
+          engineErrors.push(`Google: ${msg}`);
+          warnings.push('Google indisponível neste lote');
         }
       }
+
+      if (zaiAvailable) {
+        try {
+          const zRes = await runZaiOnlySearch(params, job, cfg);
+          queriesUsed.push(...zRes.queriesUsed);
+          totalRejected += zRes.rejectedCount;
+          if (zRes.aiUsed) aiUsed = true;
+          if (zRes.anyCache) anyCache = true;
+          lists.push(zRes.candidates);
+          anyEngineSucceeded = true;
+        } catch (err) {
+          if (err instanceof ZaiLimitError && !anyEngineSucceeded) throw err;
+          const msg = err instanceof Error ? err.message : 'Falha na busca GLM Z.AI.';
+          engineErrors.push(`GLM Z.AI: ${msg}`);
+          warnings.push('GLM Z.AI indisponível neste lote');
+        }
+      }
+
+      if (!anyEngineSucceeded) {
+        throw new Error(engineErrors.join(' | ') || 'Nenhum motor de busca retornou resultados.');
+      }
+
+      finalCandidates = mergeCandidatesDedup(lists, params.max_results);
     }
 
+    job.queries_used = Array.from(new Set(queriesUsed));
     job.from_cache = anyCache;
     job.credits_reported = null;
-    job.status = 'extraindo';
-    job.progress_message = `Extraindo e estruturando ${rawList.length} fontes com ${cfg.model}...`;
-    persistDb();
-
-    const { items: extracted, aiUsed } = await extractWithGlmZai(rawList, params);
-    const candidates = buildCandidatesFromZai(rawList, extracted, params, db.leads);
-
-    job.candidates = candidates;
-    job.results_found = candidates.length;
+    job.candidates = finalCandidates;
+    job.results_found = finalCandidates.length;
     job.ai_extraction_used = aiUsed;
     job.status = 'concluido';
-    job.progress_message = `Concluído via GLM Z.AI: ${candidates.length} empresas prontas para revisão.`;
+    const rejectedSuffix =
+      totalRejected > 0 ? ` (${totalRejected} descartada(s) sem fonte verificada)` : '';
+    const citationSuffix =
+      totalCitations > 0 ? ` · ${totalCitations} citações reais` : '';
+    const warningSuffix = warnings.length > 0 ? ` · Aviso: ${warnings.join(', ')}` : '';
+    job.progress_message = `Concluído via ${providerLabel}: ${finalCandidates.length} empresa(s) real(is) verificada(s)${rejectedSuffix}${citationSuffix}${warningSuffix}.`;
     job.finished_at = new Date().toISOString();
 
     db.prospect_searches.unshift({
@@ -778,11 +969,11 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
       subcategory: params.subcategory,
       radius_km: 0,
       search_depth: params.search_depth,
-      results_count: candidates.length,
+      results_count: finalCandidates.length,
       imported_count: 0,
       credits_reported: null,
       status: 'concluido',
-      provider_used: anyCache ? `GLM Z.AI (${cfg.model} · cache)` : `GLM Z.AI (${cfg.model})`,
+      provider_used: anyCache ? `${providerLabel} · cache` : providerLabel,
       queries_used: job.queries_used,
       created_at: job.created_at,
     });
@@ -790,15 +981,16 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
     logActivity(
       'prospecting',
       job.id,
-      'zai_busca',
-      `Prospecção GLM Z.AI concluída: ${params.niche} em ${params.city}/${params.state} (${candidates.length} empresas)`,
+      engine === 'google' ? 'google_busca' : engine === 'hybrid' ? 'hibrido_busca' : 'zai_busca',
+      `Prospecção ${providerLabel} concluída: ${params.niche} em ${params.city}/${params.state} (${finalCandidates.length} empresas reais verificadas${rejectedSuffix})`,
       actorName,
     );
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : 'Erro desconhecido na prospecção GLM Z.AI.';
+    const msg = err instanceof Error ? err.message : `Erro desconhecido na prospecção ${providerLabel}.`;
     job.status = err instanceof ZaiLimitError ? 'limite_atingido' : 'erro';
     job.error_message = msg;
-    job.progress_message = err instanceof ZaiLimitError ? 'Limite atingido na conta Z.AI' : 'Falha na consulta Z.AI';
+    job.progress_message =
+      err instanceof ZaiLimitError ? 'Limite atingido na conta Z.AI' : `Falha na consulta ${providerLabel}`;
     job.finished_at = new Date().toISOString();
 
     db.prospect_searches.unshift({
@@ -815,12 +1007,12 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
       credits_reported: null,
       status: err instanceof ZaiLimitError ? 'limite_atingido' : 'erro',
       error_message: msg,
-      provider_used: `GLM Z.AI (${cfg.model})`,
+      provider_used: providerLabel,
       queries_used: job.queries_used,
       created_at: job.created_at,
     });
     persistDb();
-    logActivity('prospecting', job.id, 'zai_erro', `Erro na prospecção GLM Z.AI: ${msg}`, actorName);
+    logActivity('prospecting', job.id, 'busca_erro', `Erro na prospecção ${providerLabel}: ${msg}`, actorName);
   } finally {
     activeZaiJobCount = Math.max(0, activeZaiJobCount - 1);
   }
@@ -856,13 +1048,30 @@ function createZaiJobRecord(params: TavilySearchParams): TavilySearchJob {
   const todayCount = getTodayUsageCount();
   const monthCount = getMonthUsageCount();
   const cfg = resolveZaiConfig();
+  const engine = resolveRequestedEngine(params);
+  const googleConfigured = isGeminiSearchConfigured();
+  const zaiConfigured = cfg.apiKey.length >= 10;
+
+  const initialQueries =
+    engine === 'google'
+      ? buildGoogleBrQueries(params)
+      : engine === 'hybrid'
+        ? Array.from(new Set([...buildGoogleBrQueries(params), ...buildNicheQueries(params)]))
+        : buildNicheQueries(params);
+
+  const providerLabel =
+    engine === 'google'
+      ? 'Google.com.br + IA'
+      : engine === 'hybrid'
+        ? 'Google.com.br + GLM Z.AI'
+        : `GLM Z.AI (${cfg.model})`;
 
   const job: TavilySearchJob = {
     id: `job-${crypto.randomUUID().slice(0, 8)}`,
     status: 'enfileirado',
-    params,
-    queries_used: buildNicheQueries(params),
-    progress_message: 'Preparando consultas para GLM Z.AI...',
+    params: { ...params, engine },
+    queries_used: initialQueries,
+    progress_message: `Preparando consultas reais (${providerLabel})...`,
     results_found: 0,
     candidates: [],
     imported_count: 0,
@@ -874,11 +1083,22 @@ function createZaiJobRecord(params: TavilySearchParams): TavilySearchJob {
     finished_at: null,
   };
 
-  if (!cfg.apiKey) {
-    job.status = 'erro';
-    job.error_message =
+  let missingKeyMessage = '';
+  if (engine === 'google' && !googleConfigured) {
+    missingKeyMessage =
+      'A variável GEMINI_API_KEY não está configurada para executar a busca real no google.com.br com IA.';
+  } else if (engine === 'zai' && !zaiConfigured) {
+    missingKeyMessage =
       'Nenhuma chave ZAI_API_KEY está configurada. Informe sua chave na aba "Configuração Z.AI" ou em Configurações → Variáveis de ambiente.';
-    job.progress_message = 'ZAI_API_KEY não configurada';
+  } else if (engine === 'hybrid' && !googleConfigured && !zaiConfigured) {
+    missingKeyMessage =
+      'Configure GEMINI_API_KEY (Google.com.br + IA) ou ZAI_API_KEY (GLM Z.AI) para executar a busca combinada.';
+  }
+
+  if (missingKeyMessage) {
+    job.status = 'erro';
+    job.error_message = missingKeyMessage;
+    job.progress_message = 'Chave de busca não configurada';
     job.finished_at = new Date().toISOString();
     db.tavily_jobs.unshift(job);
     db.prospect_searches.unshift({
@@ -895,7 +1115,7 @@ function createZaiJobRecord(params: TavilySearchParams): TavilySearchJob {
       credits_reported: null,
       status: 'erro',
       error_message: job.error_message,
-      provider_used: `GLM Z.AI (${cfg.model})`,
+      provider_used: providerLabel,
       queries_used: job.queries_used,
       created_at: job.created_at,
     });
