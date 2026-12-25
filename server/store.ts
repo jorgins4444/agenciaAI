@@ -50,6 +50,7 @@ import {
   buildSeedTemplates,
 } from './seedData.ts';
 import { scheduleSupabaseSync } from './supabaseSync.ts';
+import { buildDefaultCommercialPlaybook } from './whatsappTemplates.ts';
 
 export interface StoredUser extends UserProfile {
   password_hash: string;
@@ -271,34 +272,7 @@ function buildInitialDb(): AgencyDatabase {
     conversations: convSeed.conversations,
     messages: convSeed.messages,
     whatsapp_connections: [],
-    whatsapp_templates: [
-      {
-        id: 'tpl-wa-apresentacao',
-        company_id: DEFAULT_COMPANY_ID,
-        connection_id: null,
-        name: 'apresentacao_demonstracao_site',
-        language: 'pt_BR',
-        category: 'UTILITY',
-        status: 'pendente',
-        body_text:
-          'Olá {{1}}! Tudo bem? Preparamos uma prévia demonstrativa para {{2}}. Caso tenha interesse em visualizar sem compromisso, responda esta mensagem. Para não receber mais contatos, responda SAIR.',
-        variables: ['contato', 'empresa'],
-        created_at: new Date().toISOString(),
-      },
-      {
-        id: 'tpl-wa-retorno',
-        company_id: DEFAULT_COMPANY_ID,
-        connection_id: null,
-        name: 'retorno_proposta_comercial',
-        language: 'pt_BR',
-        category: 'UTILITY',
-        status: 'pendente',
-        body_text:
-          'Olá {{1}}, passando para confirmar se conseguiu avaliar a proposta comercial da Agência Digital IA para {{2}}. Ficamos à disposição para dúvidas ou encerramento.',
-        variables: ['contato', 'empresa'],
-        created_at: new Date().toISOString(),
-      },
-    ],
+    whatsapp_templates: buildDefaultCommercialPlaybook(DEFAULT_COMPANY_ID),
     whatsapp_webhook_events: [],
     human_handoffs: [],
     sales_follow_ups: [],

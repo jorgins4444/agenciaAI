@@ -15,6 +15,7 @@ import {
   persistDb,
 } from './store.ts';
 import { enqueueTavilyJob, normalizeBrazilianPhone } from './tavilyService.ts';
+import { formatTemplatesForAgentPrompt } from './whatsappTemplates.ts';
 
 const DEPRECATED_MODELS = new Set([
   'gemini-1.5-flash',
@@ -778,7 +779,8 @@ export const GeminiService = {
   buildCommercialSystemInstruction(companyId: string): string {
     const db = loadDb();
     const agent = db.ai_agent;
-    return [
+    const playbookBlock = formatTemplatesForAgentPrompt(db.whatsapp_templates || [], companyId);
+    const lines = [
       `Você é "${agent.name}", consultor comercial virtual oficial da ${db.system_settings.agency_name || 'Agência Digital IA'}.`,
       'Idioma obrigatório: português brasileiro. Moeda: real brasileiro (R$). Fuso horário: America/Sao_Paulo.',
       `Personalidade: ${agent.personality}`,
@@ -794,8 +796,12 @@ export const GeminiService = {
       '- Nunca prometa descontos ou recursos não autorizados.',
       '- Respeite opt-out imediato (SAIR, PARAR, CANCELAR) e nunca insista após recusa.',
       '- Quando houver dúvida técnica complexa, pedido de desconto fora da regra ou solicitação de atendente humano, use request_human_handoff.',
-      `Escopo ativo: empresa=${companyId}.`,
-    ].join('\n');
+    ];
+    if (playbookBlock) {
+      lines.push('', playbookBlock);
+    }
+    lines.push(`Escopo ativo: empresa=${companyId}.`);
+    return lines.join('\n');
   },
 
   async run(req: GeminiRunRequest): Promise<GeminiRunResult> {

@@ -396,17 +396,32 @@ export interface WhatsAppConnection {
   created_at: string;
 }
 
+export type WhatsAppTemplateStage =
+  | 'identificacao'
+  | 'qualificacao'
+  | 'apresentacao'
+  | 'proposta'
+  | 'objecoes'
+  | 'followup'
+  | 'fechamento'
+  | 'pos_venda';
+
 export interface WhatsAppTemplate {
   id: string;
   company_id: string;
   connection_id: string | null;
   name: string;
+  label?: string;
   language: string;
   category: 'UTILITY' | 'MARKETING' | 'AUTHENTICATION';
   status: 'aprovado' | 'pendente' | 'rejeitado';
+  stage?: WhatsAppTemplateStage;
+  stage_order?: number;
+  active_for_agent?: boolean;
   body_text: string;
   variables: string[];
   created_at: string;
+  updated_at?: string;
 }
 
 export interface HumanHandoff {

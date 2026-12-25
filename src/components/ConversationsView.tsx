@@ -2,18 +2,22 @@ import React, { useEffect, useState } from 'react';
 import {
   Bot,
   CalendarPlus,
+  Check,
   Link2,
   Loader2,
   LogOut,
   PauseCircle,
+  Pencil,
   Plus,
   QrCode,
   RefreshCw,
   Send,
   ShieldAlert,
+  Sparkles,
   Trash2,
   UserRound,
   Wifi,
+  X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { LEAD_STATUS_LABELS, formatBRL, formatDateBR } from '../lib/formatters';
@@ -26,7 +30,39 @@ import type {
   SalesFollowUp,
   WhatsAppConnection,
   WhatsAppTemplate,
+  WhatsAppTemplateStage,
 } from '../types/domain';
+
+interface TemplateStageMeta {
+  id: WhatsAppTemplateStage;
+  order: number;
+  label: string;
+  shortLabel: string;
+  description: string;
+}
+
+const DEFAULT_STAGE_OPTIONS: TemplateStageMeta[] = [
+  { id: 'identificacao', order: 1, label: '1. Identificação e primeiro contato', shortLabel: '1. Identificação', description: 'Apresentação do agente, empresa e motivo do contato.' },
+  { id: 'qualificacao', order: 2, label: '2. Qualificação e descoberta', shortLabel: '2. Qualificação', description: 'Entendimento da necessidade do cliente.' },
+  { id: 'apresentacao', order: 3, label: '3. Apresentação e demonstração', shortLabel: '3. Demonstração', description: 'Envio da prévia personalizada e diferenciais.' },
+  { id: 'proposta', order: 4, label: '4. Proposta e valores', shortLabel: '4. Proposta', description: 'Apresentação do investimento oficial.' },
+  { id: 'objecoes', order: 5, label: '5. Quebra de objeções', shortLabel: '5. Objeções', description: 'Respostas para preço, prazo ou dúvidas.' },
+  { id: 'followup', order: 6, label: '6. Follow-up / retorno', shortLabel: '6. Follow-up', description: 'Retomada respeitosa de conversa.' },
+  { id: 'fechamento', order: 7, label: '7. Fechamento do negócio', shortLabel: '7. Fechamento', description: 'Confirmação e próximos passos para fechar.' },
+  { id: 'pos_venda', order: 8, label: '8. Pós-venda e boas-vindas', shortLabel: '8. Pós-venda', description: 'Boas-vindas e início da entrega.' },
+];
+
+const TEMPLATE_VARIABLES = [
+  '{{nome}}',
+  '{{empresa}}',
+  '{{cidade}}',
+  '{{nicho}}',
+  '{{agente}}',
+  '{{agencia}}',
+  '{{link_demo}}',
+  '{{valor_inicial}}',
+  '{{valor_mensal}}',
+];
 
 interface ConversationsViewProps {
   mode: 'whatsapp' | 'conversations';
@@ -69,7 +105,29 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
     always_online: true,
   });
   const [templates, setTemplates] = useState<WhatsAppTemplate[]>([]);
-  const [tplForm, setTplForm] = useState({ name: '', category: 'UTILITY' as const, body_text: '' });
+  const [templateStages, setTemplateStages] = useState<TemplateStageMeta[]>(DEFAULT_STAGE_OPTIONS);
+  const [stageFilter, setStageFilter] = useState<'todas' | WhatsAppTemplateStage>('todas');
+  const [editingTplId, setEditingTplId] = useState<string | null>(null);
+  const [confirmDeleteTplId, setConfirmDeleteTplId] = useState<string | null>(null);
+  const [savingTpl, setSavingTpl] = useState(false);
+  const [seedingPlaybook, setSeedingPlaybook] = useState(false);
+  const [tplForm, setTplForm] = useState<{
+    label: string;
+    name: string;
+    stage: WhatsAppTemplateStage;
+    stage_order: number;
+    category: 'UTILITY' | 'MARKETING' | 'AUTHENTICATION';
+    active_for_agent: boolean;
+    body_text: string;
+  }>({
+    label: '',
+    name: '',
+    stage: 'identificacao',
+    stage_order: 1,
+    category: 'UTILITY',
+    active_for_agent: true,
+    body_text: '',
+  });
   const [fuForm, setFuForm] = useState({ follow_up_type: 'lembrete_retorno' as const, hours: 24, hint: '' });
 
   const activeConv = conversations.find((c) => c.id === activeId) || null;
@@ -126,8 +184,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
   };
 
   const loadTemplates = () => {
-    apiRequest<{ templates: WhatsAppTemplate[] }>('/api/whatsapp/templates')
-      .then((res) => setTemplates(res.templates))
+    apiRequest<{ templates: WhatsAppTemplate[]; stages?: TemplateStageMeta[] }>('/api/whatsapp/templates')
+      .then((res) => {
+        setTemplates(res.templates || []);
+        if (res.stages && res.stages.length > 0) setTemplateStages(res.stages);
+      })
       .catch(() => {});
   };
 
@@ -345,17 +406,142 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
     }
   };
 
-  const handleCreateTemplate = async (e: React.FormEvent) => {
+  const resetTplForm = () => {
+    setEditingTplId(null);
+    setTplForm({
+      label: '',
+      name: '',
+      stage: 'identificacao',
+      stage_order: 1,
+      category: 'UTILITY',
+      active_for_agent: true,
+      body_text: '',
+    });
+  };
+
+  const handleStartEditTemplate = (tpl: WhatsAppTemplate) => {
+    const stageMeta = templateStages.find((s) => s.id === tpl.stage);
+    setEditingTplId(tpl.id);
+    setConfirmDeleteTplId(null);
+    setError(null);
+    setTplForm({
+      label: tpl.label || tpl.name.replace(/_/g, ' '),
+      name: tpl.name,
+      stage: tpl.stage || 'apresentacao',
+      stage_order: tpl.stage_order || stageMeta?.order || 3,
+      category: tpl.category,
+      active_for_agent: tpl.active_for_agent !== false,
+      body_text: tpl.body_text,
+    });
+  };
+
+  const handleSaveTemplate = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setFeedback(null);
+    setSavingTpl(true);
     try {
-      await apiRequest('/api/whatsapp/templates', { method: 'POST', body: JSON.stringify(tplForm) });
-      setTplForm({ name: '', category: 'UTILITY', body_text: '' });
-      setFeedback('Resposta rápida salva com sucesso.');
+      const payload = {
+        label: tplForm.label.trim() || undefined,
+        name: tplForm.name.trim() || undefined,
+        stage: tplForm.stage,
+        stage_order: Number(tplForm.stage_order) || 1,
+        category: tplForm.category,
+        active_for_agent: tplForm.active_for_agent,
+        body_text: tplForm.body_text.trim(),
+      };
+      if (editingTplId) {
+        await apiRequest(`/api/whatsapp/templates/${editingTplId}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+        setFeedback('Resposta rápida atualizada. O agente comercial já seguirá este novo padrão.');
+      } else {
+        await apiRequest('/api/whatsapp/templates', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setFeedback('Resposta rápida criada e adicionada ao padrão do agente comercial.');
+      }
+      resetTplForm();
       loadTemplates();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Erro ao salvar resposta rápida.');
+    } finally {
+      setSavingTpl(false);
     }
+  };
+
+  const handleToggleTemplateAgent = async (tpl: WhatsAppTemplate) => {
+    setError(null);
+    try {
+      await apiRequest(`/api/whatsapp/templates/${tpl.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ active_for_agent: tpl.active_for_agent === false }),
+      });
+      loadTemplates();
+      setFeedback(
+        tpl.active_for_agent === false
+          ? `"${tpl.label || tpl.name}" ativada para o agente comercial.`
+          : `"${tpl.label || tpl.name}" mantida apenas para uso manual.`,
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao alterar status no agente.');
+    }
+  };
+
+  const handleDeleteTemplate = async (id: string) => {
+    setError(null);
+    try {
+      await apiRequest(`/api/whatsapp/templates/${id}`, { method: 'DELETE' });
+      setConfirmDeleteTplId(null);
+      if (editingTplId === id) resetTplForm();
+      setFeedback('Resposta rápida excluída.');
+      loadTemplates();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao excluir resposta rápida.');
+    }
+  };
+
+  const handleSeedPlaybook = async () => {
+    setError(null);
+    setFeedback(null);
+    setSeedingPlaybook(true);
+    try {
+      const res = await apiRequest<{ added_count: number; templates: WhatsAppTemplate[] }>(
+        '/api/whatsapp/templates/seed-playbook',
+        { method: 'POST' },
+      );
+      setTemplates(res.templates || []);
+      setFeedback(
+        res.added_count > 0
+          ? `${res.added_count} etapa(s) padrão adicionada(s) sem sobrescrever suas respostas existentes.`
+          : 'Todas as etapas padrão do roteiro comercial já estão preenchidas.',
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao carregar roteiro comercial padrão.');
+    } finally {
+      setSeedingPlaybook(false);
+    }
+  };
+
+  const applyTemplateToComposer = (tplId: string) => {
+    const tpl = templates.find((t) => t.id === tplId);
+    if (!tpl) return;
+    const company = activeLead?.company_name || activeConv?.lead_name || '';
+    const city = activeLead ? `${activeLead.city}/${activeLead.state}` : '';
+    const niche = activeLead?.niche || activeConv?.niche || '';
+    const demoUrl = activeDemo ? `${window.location.origin}${activeDemo.public_url}` : '';
+    const proposalVal = activeProposal ? formatBRL(activeProposal.total_initial || activeProposal.setup_fee) : '';
+    const hostingVal = activeProposal ? formatBRL(activeProposal.hosting_fee) : '';
+    let filled = tpl.body_text;
+    if (company) filled = filled.replaceAll('{{empresa}}', company).replaceAll('{{2}}', company);
+    if (city) filled = filled.replaceAll('{{cidade}}', city);
+    if (niche) filled = filled.replaceAll('{{nicho}}', niche);
+    if (demoUrl) filled = filled.replaceAll('{{link_demo}}', demoUrl);
+    if (proposalVal) filled = filled.replaceAll('{{valor_inicial}}', proposalVal);
+    if (hostingVal) filled = filled.replaceAll('{{valor_mensal}}', hostingVal);
+    setDraft(filled);
   };
 
   return (
@@ -550,6 +736,24 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
                         className="flex-1 h-8 px-2.5 rounded bg-[#08090C] border border-white/[0.10] font-mono text-[11px] text-white"
                       />
                     )}
+                    <select
+                      value=""
+                      onChange={(e) => {
+                        if (e.target.value) applyTemplateToComposer(e.target.value);
+                      }}
+                      className="h-8 px-2 rounded bg-[#08090C] border border-white/[0.10] text-[11px] text-slate-300 max-w-[230px]"
+                    >
+                      <option value="">Inserir resposta rápida...</option>
+                      {templates.map((tpl) => {
+                        const st = templateStages.find((s) => s.id === tpl.stage);
+                        return (
+                          <option key={tpl.id} value={tpl.id}>
+                            {st ? `${st.shortLabel} · ` : ''}
+                            {tpl.label || tpl.name}
+                          </option>
+                        );
+                      })}
+                    </select>
                   </div>
                   <div className="flex gap-2">
                     <input
@@ -970,38 +1174,311 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
         </div>
       )}
 
-      {tab === 'templates' && (
-        <div className="grid lg:grid-cols-12 gap-6">
-          <form onSubmit={handleCreateTemplate} className="lg:col-span-5 p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4 h-fit">
-            <h2 className="font-display text-base font-semibold text-white">Nova resposta rápida</h2>
-            <input required placeholder="ex.: apresentacao_site_comercial" value={tplForm.name} onChange={(e) => setTplForm({ ...tplForm, name: e.target.value })} className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono text-xs text-white" />
-            <select value={tplForm.category} onChange={(e) => setTplForm({ ...tplForm, category: e.target.value as typeof tplForm.category })} className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white">
-              <option value="UTILITY">Atendimento / Retorno</option>
-              <option value="MARKETING">Apresentação comercial</option>
-              <option value="AUTHENTICATION">Confirmação</option>
-            </select>
-            <textarea required rows={4} placeholder="Texto reutilizável para respostas rápidas com instrução de opt-out (SAIR)." value={tplForm.body_text} onChange={(e) => setTplForm({ ...tplForm, body_text: e.target.value })} className="w-full p-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white" />
-            <button type="submit" className="w-full h-10 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-semibold cursor-pointer">
-              Salvar resposta rápida
-            </button>
-          </form>
+      {tab === 'templates' && (() => {
+        const filteredTemplates =
+          stageFilter === 'todas'
+            ? templates
+            : templates.filter((t) => (t.stage || 'apresentacao') === stageFilter);
+        const activeAgentCount = templates.filter((t) => t.active_for_agent !== false).length;
 
-          <div className="lg:col-span-7 p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-3">
-            <h2 className="font-display text-base font-semibold text-white">Respostas rápidas salvas</h2>
-            <div className="divide-y divide-white/[0.05]">
-              {templates.map((tpl) => (
-                <div key={tpl.id} className="py-3.5 space-y-1 text-xs">
-                  <div className="flex justify-between gap-2">
-                    <span className="font-mono font-semibold text-white">{tpl.name}</span>
-                    <span className="text-[11px] text-slate-400">{tpl.category}</span>
-                  </div>
-                  <p className="text-slate-400 leading-relaxed">{tpl.body_text}</p>
+        return (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+              <div className="space-y-0.5">
+                <div className="text-sm font-semibold text-white flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-[#8FA3FF]" />
+                  Roteiro padrão do agente comercial
                 </div>
-              ))}
+                <p className="text-xs text-slate-400">
+                  Edite as respostas desde a identificação inicial até o fechamento. O agente comercial usa as etapas ativas ({activeAgentCount} de {templates.length}) como padrão oficial no WhatsApp e no MCP.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleSeedPlaybook}
+                disabled={seedingPlaybook}
+                className="px-3.5 h-9 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-slate-100 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {seedingPlaybook ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                Completar etapas padrão
+              </button>
+            </div>
+
+            <div className="grid lg:grid-cols-12 gap-6">
+              <form onSubmit={handleSaveTemplate} className="lg:col-span-5 p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4 h-fit">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-display text-base font-semibold text-white">
+                    {editingTplId ? 'Editar resposta rápida' : 'Nova resposta rápida'}
+                  </h2>
+                  {editingTplId && (
+                    <button
+                      type="button"
+                      onClick={resetTplForm}
+                      className="text-xs text-slate-400 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      Cancelar edição
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[11px] text-slate-400">Título da etapa *</label>
+                  <input
+                    required
+                    placeholder="Ex.: Primeiro contato e identificação"
+                    value={tplForm.label}
+                    onChange={(e) => {
+                      const nextLabel = e.target.value;
+                      setTplForm((prev) => ({
+                        ...prev,
+                        label: nextLabel,
+                        name:
+                          editingTplId || prev.name
+                            ? prev.name
+                            : nextLabel
+                                .normalize('NFD')
+                                .replace(/[\u0300-\u036f]/g, '')
+                                .toLowerCase()
+                                .replace(/[^a-z0-9]+/g, '_')
+                                .replace(/^_+|_+$/g, '')
+                                .slice(0, 60),
+                      }));
+                    }}
+                    className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[11px] text-slate-400">Identificador (slug)</label>
+                  <input
+                    placeholder="ex.: identificacao_primeiro_contato"
+                    value={tplForm.name}
+                    onChange={(e) => setTplForm({ ...tplForm, name: e.target.value })}
+                    className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono text-xs text-white"
+                  />
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="col-span-2 space-y-1">
+                    <label className="text-[11px] text-slate-400">Etapa do funil comercial</label>
+                    <select
+                      value={tplForm.stage}
+                      onChange={(e) => {
+                        const nextStage = e.target.value as WhatsAppTemplateStage;
+                        const meta = templateStages.find((s) => s.id === nextStage);
+                        setTplForm({
+                          ...tplForm,
+                          stage: nextStage,
+                          stage_order: meta?.order || tplForm.stage_order,
+                        });
+                      }}
+                      className="w-full h-10 px-2.5 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white"
+                    >
+                      {templateStages.map((st) => (
+                        <option key={st.id} value={st.id}>
+                          {st.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-slate-400">Ordem</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={99}
+                      value={tplForm.stage_order}
+                      onChange={(e) => setTplForm({ ...tplForm, stage_order: Number(e.target.value) || 1 })}
+                      className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[11px] text-slate-400">Categoria WhatsApp</label>
+                  <select
+                    value={tplForm.category}
+                    onChange={(e) => setTplForm({ ...tplForm, category: e.target.value as typeof tplForm.category })}
+                    className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white"
+                  >
+                    <option value="UTILITY">Atendimento / Comercial (UTILITY)</option>
+                    <option value="MARKETING">Apresentação / Oferta (MARKETING)</option>
+                    <option value="AUTHENTICATION">Confirmação (AUTHENTICATION)</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-[11px] text-slate-400">Mensagem padrão *</label>
+                  <textarea
+                    required
+                    rows={6}
+                    placeholder="Escreva a mensagem padrão com opção de saída (SAIR) quando for primeiro contato ou retorno."
+                    value={tplForm.body_text}
+                    onChange={(e) => setTplForm({ ...tplForm, body_text: e.target.value })}
+                    className="w-full p-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white leading-relaxed"
+                  />
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {TEMPLATE_VARIABLES.map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        onClick={() =>
+                          setTplForm((prev) => ({
+                            ...prev,
+                            body_text: `${prev.body_text}${prev.body_text && !prev.body_text.endsWith(' ') ? ' ' : ''}${v}`,
+                          }))
+                        }
+                        className="px-2 py-0.5 rounded bg-white/[0.05] hover:bg-white/[0.12] border border-white/[0.08] font-mono text-[10px] text-[#8FA3FF] cursor-pointer"
+                      >
+                        {v}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={tplForm.active_for_agent}
+                    onChange={(e) => setTplForm({ ...tplForm, active_for_agent: e.target.checked })}
+                  />
+                  Usar como padrão no agente comercial (IA)
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={savingTpl}
+                  className="w-full h-10 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {savingTpl ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : editingTplId ? <Check className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+                  {editingTplId ? 'Salvar alterações' : 'Salvar resposta rápida'}
+                </button>
+              </form>
+
+              <div className="lg:col-span-7 p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="font-display text-base font-semibold text-white">
+                    Respostas rápidas ({filteredTemplates.length})
+                  </h2>
+                  <select
+                    value={stageFilter}
+                    onChange={(e) => setStageFilter(e.target.value as 'todas' | WhatsAppTemplateStage)}
+                    className="h-8 px-2.5 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-slate-200"
+                  >
+                    <option value="todas">Todas as etapas</option>
+                    {templateStages.map((st) => (
+                      <option key={st.id} value={st.id}>
+                        {st.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {filteredTemplates.length === 0 ? (
+                  <div className="p-6 rounded-lg bg-[#08090C] border border-white/[0.06] text-xs text-slate-400">
+                    Nenhuma resposta cadastrada nesta etapa. Crie uma ao lado ou clique em &ldquo;Completar etapas padrão&rdquo;.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {filteredTemplates.map((tpl) => {
+                      const stageMeta = templateStages.find((s) => s.id === tpl.stage);
+                      const isEditing = editingTplId === tpl.id;
+                      const isAgentActive = tpl.active_for_agent !== false;
+                      return (
+                        <div
+                          key={tpl.id}
+                          className={`p-4 rounded-xl border space-y-2.5 text-xs transition-colors ${
+                            isEditing
+                              ? 'bg-[#131926] border-[#4F6BFF]/60'
+                              : 'bg-[#08090C] border-white/[0.07]'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="px-2 py-0.5 rounded bg-[#4F6BFF]/15 border border-[#4F6BFF]/30 text-[10px] font-medium text-[#9EB0FF]">
+                                  {stageMeta?.shortLabel || `Etapa ${tpl.stage_order || '-'}`}
+                                </span>
+                                <span className="font-semibold text-white">
+                                  {tpl.label || tpl.name.replace(/_/g, ' ')}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10px] font-medium ${
+                                    isAgentActive
+                                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                      : 'bg-white/[0.05] text-slate-400 border border-white/[0.08]'
+                                  }`}
+                                >
+                                  {isAgentActive ? 'IA ativa' : 'Só manual'}
+                                </span>
+                              </div>
+                              <div className="font-mono text-[10px] text-slate-500">
+                                {tpl.name} · {tpl.category} · ordem {tpl.stage_order || stageMeta?.order || '-'}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleToggleTemplateAgent(tpl)}
+                                title={isAgentActive ? 'Desativar no agente IA' : 'Ativar no agente IA'}
+                                className="px-2 h-7 rounded bg-white/[0.05] hover:bg-white/[0.10] text-slate-300 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Bot className="w-3 h-3" />
+                                {isAgentActive ? 'Pausar IA' : 'Usar na IA'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleStartEditTemplate(tpl)}
+                                className="px-2.5 h-7 rounded bg-[#4F6BFF]/15 hover:bg-[#4F6BFF]/25 text-[#9EB0FF] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3" />
+                                Editar
+                              </button>
+                              {confirmDeleteTplId === tpl.id ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteTemplate(tpl.id)}
+                                    className="px-2 h-7 rounded bg-red-600 hover:bg-red-500 text-white text-[11px] font-medium cursor-pointer"
+                                  >
+                                    Confirmar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteTplId(null)}
+                                    className="px-1.5 h-7 rounded bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 text-[11px] cursor-pointer"
+                                  >
+                                    Não
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteTplId(tpl.id)}
+                                  title="Excluir resposta rápida"
+                                  className="p-1.5 h-7 rounded bg-white/[0.04] hover:bg-red-500/20 text-slate-400 hover:text-red-300 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <p className="text-slate-300 leading-relaxed whitespace-pre-line">
+                            {tpl.body_text}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

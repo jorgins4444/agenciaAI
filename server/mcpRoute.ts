@@ -12,6 +12,15 @@ import {
 } from './store.ts';
 import { getProviderEnvStatus } from './aiProvider.ts';
 import { getWhatsAppEnvStatus, isPhoneSuppressed, sendWhatsAppMessage } from './whatsappService.ts';
+import {
+  WHATSAPP_TEMPLATE_STAGES,
+  WHATSAPP_TEMPLATE_STAGE_IDS,
+  buildDefaultCommercialPlaybook,
+  extractTemplateVariables,
+  normalizeTemplate,
+  slugifyTemplateName,
+  sortWhatsAppTemplates,
+} from './whatsappTemplates.ts';
 import { normalizeBrazilianPhone } from './tavilyService.ts';
 import { getZaiPublicStatus, runZaiJob, testZaiConnection } from './zaiService.ts';
 import {
@@ -1439,6 +1448,214 @@ function buildTools(): ToolDefinition[] {
         connections: loadDb().whatsapp_connections || [],
         env: getWhatsAppEnvStatus(),
       }),
+    },
+    {
+      name: 'whatsapp_templates_list',
+      description:
+        'Lista as respostas rápidas do WhatsApp (roteiro comercial padrão do primeiro contato até o fechamento) ordenadas por etapa do funil.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          stage: { type: 'string', enum: WHATSAPP_TEMPLATE_STAGE_IDS },
+          category: { type: 'string', enum: ['UTILITY', 'MARKETING', 'AUTHENTICATION'] },
+          active_only: { type: 'boolean', description: 'Se true, retorna apenas respostas ativas para o agente comercial.' },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const input = z
+          .object({
+            stage: z.enum(WHATSAPP_TEMPLATE_STAGE_IDS).optional(),
+            category: z.enum(['UTILITY', 'MARKETING', 'AUTHENTICATION']).optional(),
+            active_only: z.boolean().optional(),
+          })
+          .parse(args || {});
+        const db = loadDb();
+        let list = sortWhatsAppTemplates(
+          (db.whatsapp_templates || []).filter((t) => t.company_id === DEFAULT_COMPANY_ID),
+        );
+        if (input.stage) list = list.filter((t) => t.stage === input.stage);
+        if (input.category) list = list.filter((t) => t.category === input.category);
+        if (input.active_only) list = list.filter((t) => t.active_for_agent !== false);
+        return {
+          total: list.length,
+          active_for_agent_count: list.filter((t) => t.active_for_agent !== false).length,
+          stages: WHATSAPP_TEMPLATE_STAGES,
+          templates: list,
+        };
+      },
+    },
+    {
+      name: 'whatsapp_templates_create',
+      description:
+        'Cria uma nova resposta rápida no WhatsApp para o roteiro comercial do agente (identificação, qualificação, demonstração, proposta, objeções, follow-up, fechamento ou pós-venda).',
+      inputSchema: {
+        type: 'object',
+        required: ['body_text'],
+        properties: {
+          label: { type: 'string', description: 'Título legível da etapa.' },
+          name: { type: 'string', description: 'Identificador snake_case (gerado automaticamente a partir do label se omitido).' },
+          stage: { type: 'string', enum: WHATSAPP_TEMPLATE_STAGE_IDS },
+          stage_order: { type: 'integer', minimum: 1, maximum: 99 },
+          category: { type: 'string', enum: ['UTILITY', 'MARKETING', 'AUTHENTICATION'] },
+          active_for_agent: { type: 'boolean' },
+          status: { type: 'string', enum: ['aprovado', 'pendente', 'rejeitado'] },
+          body_text: { type: 'string', description: 'Texto padrão com variáveis opcionais ({{nome}}, {{empresa}}, {{cidade}}, {{nicho}}, {{link_demo}}, {{valor_inicial}}, {{valor_mensal}}).' },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const input = z
+          .object({
+            label: z.string().trim().min(2).max(120).optional(),
+            name: z.string().trim().min(2).max(80).optional(),
+            stage: z.enum(WHATSAPP_TEMPLATE_STAGE_IDS).optional(),
+            stage_order: z.number().int().min(1).max(99).optional(),
+            category: z.enum(['UTILITY', 'MARKETING', 'AUTHENTICATION']).default('UTILITY'),
+            active_for_agent: z.boolean().default(true),
+            status: z.enum(['aprovado', 'pendente', 'rejeitado']).default('aprovado'),
+            body_text: z.string().trim().min(10).max(2000),
+          })
+          .parse(args);
+        const slug = slugifyTemplateName(input.name || input.label || '');
+        if (slug.length < 3) throw new Error('Informe label ou name com pelo menos 3 caracteres alfanuméricos.');
+        const db = loadDb();
+        if (!db.whatsapp_templates) db.whatsapp_templates = [];
+        const now = new Date().toISOString();
+        const tpl = normalizeTemplate({
+          id: `tpl-wa-${crypto.randomUUID().slice(0, 6)}`,
+          company_id: DEFAULT_COMPANY_ID,
+          connection_id: null,
+          name: slug,
+          label: input.label || slug.replace(/_/g, ' '),
+          language: 'pt_BR',
+          category: input.category,
+          status: input.status,
+          stage: input.stage,
+          stage_order: input.stage_order,
+          active_for_agent: input.active_for_agent,
+          body_text: input.body_text,
+          variables: extractTemplateVariables(input.body_text),
+          created_at: now,
+          updated_at: now,
+        });
+        db.whatsapp_templates.push(tpl);
+        persistDb();
+        logActivity('whatsapp_template', tpl.id, 'criado', `Resposta rápida "${tpl.label}" (${tpl.name}) criada via MCP.`, 'mcp');
+        return { template: tpl };
+      },
+    },
+    {
+      name: 'whatsapp_templates_update',
+      description:
+        'Edita uma resposta rápida existente do WhatsApp pelo ID ou name (permite ajustar o padrão do agente comercial da identificação ao fechamento).',
+      inputSchema: {
+        type: 'object',
+        required: ['id'],
+        properties: {
+          id: { type: 'string', description: 'ID da resposta rápida (ex.: tpl-wa-identificacao).' },
+          label: { type: 'string' },
+          name: { type: 'string' },
+          stage: { type: 'string', enum: WHATSAPP_TEMPLATE_STAGE_IDS },
+          stage_order: { type: 'integer', minimum: 1, maximum: 99 },
+          category: { type: 'string', enum: ['UTILITY', 'MARKETING', 'AUTHENTICATION'] },
+          active_for_agent: { type: 'boolean' },
+          status: { type: 'string', enum: ['aprovado', 'pendente', 'rejeitado'] },
+          body_text: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const input = z
+          .object({
+            id: z.string().trim().min(1),
+            label: z.string().trim().min(2).max(120).optional(),
+            name: z.string().trim().min(2).max(80).optional(),
+            stage: z.enum(WHATSAPP_TEMPLATE_STAGE_IDS).optional(),
+            stage_order: z.number().int().min(1).max(99).optional(),
+            category: z.enum(['UTILITY', 'MARKETING', 'AUTHENTICATION']).optional(),
+            active_for_agent: z.boolean().optional(),
+            status: z.enum(['aprovado', 'pendente', 'rejeitado']).optional(),
+            body_text: z.string().trim().min(10).max(2000).optional(),
+          })
+          .parse(args);
+        const db = loadDb();
+        if (!db.whatsapp_templates) db.whatsapp_templates = [];
+        const idx = db.whatsapp_templates.findIndex(
+          (t) => (t.id === input.id || t.name === input.id) && t.company_id === DEFAULT_COMPANY_ID,
+        );
+        if (idx === -1) throw new Error('Resposta rápida não encontrada.');
+        const existing = db.whatsapp_templates[idx];
+        const nextName = input.name ? slugifyTemplateName(input.name) : existing.name;
+        if (nextName.length < 3) throw new Error('Identificador (name) inválido.');
+        const nextBody = input.body_text ?? existing.body_text;
+        const { id: _ignoreId, ...patch } = input;
+        const updated = normalizeTemplate({
+          ...existing,
+          ...patch,
+          name: nextName,
+          label: input.label ?? existing.label ?? nextName.replace(/_/g, ' '),
+          body_text: nextBody,
+          variables: extractTemplateVariables(nextBody),
+          updated_at: new Date().toISOString(),
+        });
+        db.whatsapp_templates[idx] = updated;
+        persistDb();
+        logActivity('whatsapp_template', updated.id, 'editado', `Resposta rápida "${updated.label}" atualizada via MCP.`, 'mcp');
+        return { template: updated };
+      },
+    },
+    {
+      name: 'whatsapp_templates_delete',
+      description: 'Exclui uma resposta rápida do WhatsApp pelo ID.',
+      inputSchema: {
+        type: 'object',
+        required: ['id'],
+        properties: {
+          id: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const { id } = z.object({ id: z.string().trim().min(1) }).parse(args);
+        const db = loadDb();
+        if (!db.whatsapp_templates) db.whatsapp_templates = [];
+        const target = db.whatsapp_templates.find(
+          (t) => t.id === id && t.company_id === DEFAULT_COMPANY_ID,
+        );
+        if (!target) throw new Error('Resposta rápida não encontrada.');
+        db.whatsapp_templates = db.whatsapp_templates.filter(
+          (t) => !(t.id === id && t.company_id === DEFAULT_COMPANY_ID),
+        );
+        persistDb();
+        logActivity('whatsapp_template', target.id, 'excluido', `Resposta rápida "${target.label || target.name}" excluída via MCP.`, 'mcp');
+        return { ok: true, deleted_id: target.id, deleted_name: target.name };
+      },
+    },
+    {
+      name: 'whatsapp_templates_seed_playbook',
+      description:
+        'Adiciona as etapas padrão ausentes do roteiro comercial (da identificação ao pós-venda) sem sobrescrever respostas já editadas pelo usuário.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      execute: () => {
+        const db = loadDb();
+        if (!db.whatsapp_templates) db.whatsapp_templates = [];
+        const existing = db.whatsapp_templates
+          .filter((t) => t.company_id === DEFAULT_COMPANY_ID)
+          .map(normalizeTemplate);
+        const existingStages = new Set(existing.map((t) => t.stage));
+        const defaults = buildDefaultCommercialPlaybook(DEFAULT_COMPANY_ID);
+        const added = defaults.filter((d) => !existingStages.has(d.stage));
+        if (added.length > 0) {
+          db.whatsapp_templates.push(...added);
+          persistDb();
+          logActivity('whatsapp_template', 'playbook', 'roteiro_carregado', `${added.length} etapa(s) padrão adicionada(s) via MCP.`, 'mcp');
+        }
+        const templates = sortWhatsAppTemplates(
+          db.whatsapp_templates.filter((t) => t.company_id === DEFAULT_COMPANY_ID),
+        );
+        return { added_count: added.length, total: templates.length, templates };
+      },
     },
     {
       name: 'followups_list',

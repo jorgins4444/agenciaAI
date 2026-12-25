@@ -22,6 +22,15 @@ import {
   upsertLeadsBatchToSupabase,
 } from './server/supabaseLeads.ts';
 import { ALLOWED_SALES_STAGES, GeminiService } from './server/geminiService.ts';
+import {
+  WHATSAPP_TEMPLATE_STAGES,
+  WHATSAPP_TEMPLATE_STAGE_IDS,
+  buildDefaultCommercialPlaybook,
+  extractTemplateVariables,
+  normalizeTemplate,
+  slugifyTemplateName,
+  sortWhatsAppTemplates,
+} from './server/whatsappTemplates.ts';
 import { REGISTERED_CITY_STATES, getCitiesForState } from './src/data/brazilianCities.ts';
 import { enqueuePersistentTask, runWorkerCycle, type WorkerServiceName } from './server/agentWorkers.ts';
 import {
@@ -2353,40 +2362,147 @@ app.delete('/api/whatsapp/connections/:id', requireAuth, async (req: AuthRequest
 app.get('/api/whatsapp/templates', requireAuth, (req: AuthRequest, res) => {
   const db = loadDb();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const templates = sortWhatsAppTemplates(
+    (db.whatsapp_templates || []).filter((t) => t.company_id === companyId),
+  );
   res.json({
-    templates: (db.whatsapp_templates || []).filter((t) => t.company_id === companyId),
+    templates,
+    stages: WHATSAPP_TEMPLATE_STAGES,
   });
 });
 
 app.post('/api/whatsapp/templates', requireAuth, (req: AuthRequest, res) => {
   const schema = z.object({
-    name: z.string().trim().min(3).max(80).regex(/^[a-z0-9_]+$/),
-    category: z.enum(['UTILITY', 'MARKETING', 'AUTHENTICATION']),
-    body_text: z.string().trim().min(10).max(1024),
+    name: z.string().trim().min(2).max(80).optional(),
+    label: z.string().trim().min(2).max(120).optional(),
+    category: z.enum(['UTILITY', 'MARKETING', 'AUTHENTICATION']).default('UTILITY'),
+    stage: z.enum(WHATSAPP_TEMPLATE_STAGE_IDS).optional(),
+    stage_order: z.number().int().min(1).max(99).optional(),
+    active_for_agent: z.boolean().optional(),
+    status: z.enum(['aprovado', 'pendente', 'rejeitado']).optional(),
+    body_text: z.string().trim().min(10).max(2000),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    safeError(res, 400, 'Nome em minúsculas com underline e texto válido são obrigatórios.');
+    safeError(res, 400, 'Informe um título/nome válido e o texto da resposta (mínimo 10 caracteres).');
+    return;
+  }
+  const slug = slugifyTemplateName(parsed.data.name || parsed.data.label || '');
+  if (slug.length < 3) {
+    safeError(res, 400, 'Informe um identificador válido (mínimo 3 caracteres alfanuméricos).');
     return;
   }
   const db = loadDb();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
   if (!db.whatsapp_templates) db.whatsapp_templates = [];
-  const tpl = {
+  const now = new Date().toISOString();
+  const tpl = normalizeTemplate({
     id: `tpl-wa-${crypto.randomUUID().slice(0, 6)}`,
     company_id: companyId,
     connection_id: null,
-    name: parsed.data.name,
+    name: slug,
+    label: parsed.data.label || slug.replace(/_/g, ' '),
     language: 'pt_BR',
     category: parsed.data.category,
-    status: 'pendente' as const,
+    status: parsed.data.status || 'aprovado',
+    stage: parsed.data.stage,
+    stage_order: parsed.data.stage_order,
+    active_for_agent: parsed.data.active_for_agent ?? true,
     body_text: parsed.data.body_text,
-    variables: [],
-    created_at: new Date().toISOString(),
-  };
-  db.whatsapp_templates.unshift(tpl);
+    variables: extractTemplateVariables(parsed.data.body_text),
+    created_at: now,
+    updated_at: now,
+  });
+  db.whatsapp_templates.push(tpl);
   persistDb();
+  logActivity('whatsapp_template', tpl.id, 'criado', `Resposta rápida "${tpl.label}" (${tpl.name}) criada.`, req.user?.email || 'sistema');
   res.status(201).json({ template: tpl });
+});
+
+app.patch('/api/whatsapp/templates/:id', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    name: z.string().trim().min(2).max(80).optional(),
+    label: z.string().trim().min(2).max(120).optional(),
+    category: z.enum(['UTILITY', 'MARKETING', 'AUTHENTICATION']).optional(),
+    stage: z.enum(WHATSAPP_TEMPLATE_STAGE_IDS).optional(),
+    stage_order: z.number().int().min(1).max(99).optional(),
+    active_for_agent: z.boolean().optional(),
+    status: z.enum(['aprovado', 'pendente', 'rejeitado']).optional(),
+    body_text: z.string().trim().min(10).max(2000).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Dados inválidos para atualizar a resposta rápida (texto mínimo 10 caracteres).');
+    return;
+  }
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  if (!db.whatsapp_templates) db.whatsapp_templates = [];
+  const idx = db.whatsapp_templates.findIndex(
+    (t) => t.id === req.params.id && t.company_id === companyId,
+  );
+  if (idx === -1) {
+    safeError(res, 404, 'Resposta rápida não encontrada.');
+    return;
+  }
+  const existing = db.whatsapp_templates[idx];
+  const nextName = parsed.data.name ? slugifyTemplateName(parsed.data.name) : existing.name;
+  if (nextName.length < 3) {
+    safeError(res, 400, 'Identificador inválido (mínimo 3 caracteres alfanuméricos).');
+    return;
+  }
+  const nextBody = parsed.data.body_text ?? existing.body_text;
+  const updated = normalizeTemplate({
+    ...existing,
+    ...parsed.data,
+    name: nextName,
+    label: parsed.data.label ?? existing.label ?? nextName.replace(/_/g, ' '),
+    body_text: nextBody,
+    variables: extractTemplateVariables(nextBody),
+    updated_at: new Date().toISOString(),
+  });
+  db.whatsapp_templates[idx] = updated;
+  persistDb();
+  logActivity('whatsapp_template', updated.id, 'editado', `Resposta rápida "${updated.label}" (${updated.name}) atualizada.`, req.user?.email || 'sistema');
+  res.json({ template: updated });
+});
+
+app.delete('/api/whatsapp/templates/:id', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  if (!db.whatsapp_templates) db.whatsapp_templates = [];
+  const target = db.whatsapp_templates.find(
+    (t) => t.id === req.params.id && t.company_id === companyId,
+  );
+  if (!target) {
+    safeError(res, 404, 'Resposta rápida não encontrada.');
+    return;
+  }
+  db.whatsapp_templates = db.whatsapp_templates.filter(
+    (t) => !(t.id === req.params.id && t.company_id === companyId),
+  );
+  persistDb();
+  logActivity('whatsapp_template', target.id, 'excluido', `Resposta rápida "${target.label || target.name}" excluída.`, req.user?.email || 'sistema');
+  res.json({ ok: true, deleted_id: target.id });
+});
+
+app.post('/api/whatsapp/templates/seed-playbook', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  if (!db.whatsapp_templates) db.whatsapp_templates = [];
+  const existing = db.whatsapp_templates.filter((t) => t.company_id === companyId).map(normalizeTemplate);
+  const existingStages = new Set(existing.map((t) => t.stage));
+  const defaults = buildDefaultCommercialPlaybook(companyId);
+  const added = defaults.filter((d) => !existingStages.has(d.stage));
+  if (added.length > 0) {
+    db.whatsapp_templates.push(...added);
+    persistDb();
+    logActivity('whatsapp_template', 'playbook', 'roteiro_carregado', `${added.length} etapa(s) padrão adicionada(s) ao roteiro comercial.`, req.user?.email || 'sistema');
+  }
+  const templates = sortWhatsAppTemplates(
+    db.whatsapp_templates.filter((t) => t.company_id === companyId),
+  );
+  res.json({ added_count: added.length, templates, stages: WHATSAPP_TEMPLATE_STAGES });
 });
 
 app.get('/api/conversations', requireAuth, (req: AuthRequest, res) => {
