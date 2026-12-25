@@ -138,6 +138,21 @@ export default function App() {
     };
   }, [user, activeSection, fetchDashboard]);
 
+  // Mantém a sincronização com o Bridge WhatsApp externo ativa mesmo navegando entre telas
+  useEffect(() => {
+    if (!user) return;
+    const syncExternalBridge = () => {
+      if (document.visibilityState !== 'visible') return;
+      apiRequest('/api/integrations/whatsapp/bridges').catch(() => {});
+    };
+    const timer = window.setInterval(syncExternalBridge, 30000);
+    document.addEventListener('visibilitychange', syncExternalBridge);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', syncExternalBridge);
+    };
+  }, [user]);
+
   const handleOpenPublicDemo = (slug: string, publicUrl?: string) => {
     let targetPath = `/demonstracao/${slug}`;
     if (publicUrl) {

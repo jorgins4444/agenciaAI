@@ -71,8 +71,10 @@ import {
   registerOrUpdateBridge,
   retryBridgeCommand,
   sendMessageViaBridge,
+  syncBridgesWithAbly,
   verifyBridgeWebhookAuth,
 } from './server/whatsappBridgeService.ts';
+import { loadBridgesFromSupabase } from './server/whatsappBridgeDb.ts';
 import { normalizeBrazilianPhone } from './server/tavilyService.ts';
 import {
   enqueueZaiJob,
@@ -2172,9 +2174,10 @@ app.post('/api/ai/run-now', requireAuth, async (req: AuthRequest, res) => {
 // ============================================================================
 // CENTRAL DE WHATSAPP (BAILEYS DIRETO + EVOLUTION API — QR CODE PERSISTENTE)
 // ============================================================================
-app.get('/api/whatsapp/connections', requireAuth, (req: AuthRequest, res) => {
+app.get('/api/whatsapp/connections', requireAuth, async (req: AuthRequest, res) => {
   const db = loadDb();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  await syncBridgesWithAbly(companyId);
   const stored = (db.whatsapp_connections || []).filter((c) => c.company_id === companyId);
   const envConn = getEnvBackedConnection(companyId);
   const list = envConn && !stored.some((c) => c.instance_name === envConn.instance_name)
@@ -2535,9 +2538,10 @@ app.post('/api/whatsapp/templates/seed-playbook', requireAuth, (req: AuthRequest
   res.json({ added_count: added.length, templates, stages: WHATSAPP_TEMPLATE_STAGES });
 });
 
-app.get('/api/conversations', requireAuth, (req: AuthRequest, res) => {
+app.get('/api/conversations', requireAuth, async (req: AuthRequest, res) => {
   const db = loadDb();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  await syncBridgesWithAbly(companyId);
   const filter = String(req.query.filter || '');
   const search = String(req.query.search || '').trim().toLowerCase();
   const searchDigits = search.replace(/\D/g, '');
@@ -2778,6 +2782,7 @@ app.post('/api/webhooks/evolution', async (req, res) => {
 app.get('/api/integrations/whatsapp/bridges', requireAuth, async (req: AuthRequest, res) => {
   await ensureRuntimeConfigLoaded();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  await syncBridgesWithAbly(companyId, { forceAbly: req.query.sync === '1' });
   const summary = getBridgeIntegrationPublicSummary(companyId);
   res.json({
     ...summary,
@@ -2890,7 +2895,7 @@ app.post('/api/integrations/whatsapp/ably-test', requireAuth, requireAdmin, asyn
   res.status(testResult.ok ? 200 : 400).json(testResult);
 });
 
-app.post('/api/integrations/whatsapp/bridges', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/integrations/whatsapp/bridges', requireAuth, async (req: AuthRequest, res) => {
   const schema = z.object({
     bridge_id: z
       .string()
@@ -2901,8 +2906,9 @@ app.post('/api/integrations/whatsapp/bridges', requireAuth, (req: AuthRequest, r
     name: z.string().trim().min(2).max(120).optional(),
     command_channel: z.string().trim().max(160).optional(),
     event_channel: z.string().trim().max(160).optional(),
-    heartbeat_ttl_sec: z.number().int().min(30).max(600).optional(),
+    heartbeat_ttl_sec: z.number().int().min(30).max(86_400).optional(),
     phone_number: z.string().trim().max(30).optional(),
+    persistent_external: z.boolean().optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -2910,6 +2916,7 @@ app.post('/api/integrations/whatsapp/bridges', requireAuth, (req: AuthRequest, r
     return;
   }
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  await loadBridgesFromSupabase(companyId);
   const bridge = registerOrUpdateBridge({ companyId, ...parsed.data });
   logActivity(
     'whatsapp_bridge',
@@ -2921,13 +2928,14 @@ app.post('/api/integrations/whatsapp/bridges', requireAuth, (req: AuthRequest, r
   res.status(201).json({ bridge });
 });
 
-app.patch('/api/integrations/whatsapp/bridges/:bridgeId', requireAuth, (req: AuthRequest, res) => {
+app.patch('/api/integrations/whatsapp/bridges/:bridgeId', requireAuth, async (req: AuthRequest, res) => {
   const schema = z.object({
     name: z.string().trim().min(2).max(120).optional(),
     command_channel: z.string().trim().max(160).optional(),
     event_channel: z.string().trim().max(160).optional(),
-    heartbeat_ttl_sec: z.number().int().min(30).max(600).optional(),
+    heartbeat_ttl_sec: z.number().int().min(30).max(86_400).optional(),
     phone_number: z.string().trim().max(30).optional(),
+    persistent_external: z.boolean().optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -2935,6 +2943,7 @@ app.patch('/api/integrations/whatsapp/bridges/:bridgeId', requireAuth, (req: Aut
     return;
   }
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  await loadBridgesFromSupabase(companyId);
   const bridge = registerOrUpdateBridge({
     companyId,
     bridge_id: req.params.bridgeId,
@@ -2971,6 +2980,7 @@ app.post('/api/integrations/whatsapp/bridges/:bridgeId/command', requireAuth, as
     return;
   }
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  await loadBridgesFromSupabase(companyId);
   const result = await dispatchBridgeCommand({
     companyId,
     bridgeId: req.params.bridgeId,
@@ -2982,9 +2992,10 @@ app.post('/api/integrations/whatsapp/bridges/:bridgeId/command', requireAuth, as
   res.status(result.ok ? 200 : 502).json(result);
 });
 
-app.get('/api/integrations/whatsapp/commands', requireAuth, (req: AuthRequest, res) => {
-  const db = loadDb();
+app.get('/api/integrations/whatsapp/commands', requireAuth, async (req: AuthRequest, res) => {
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  await syncBridgesWithAbly(companyId);
+  const db = loadDb();
   const bridgeId = String(req.query.bridge_id || '').trim();
   const commands = (db.whatsapp_commands || [])
     .filter((c) => c.company_id === companyId && (!bridgeId || c.bridge_id === bridgeId))
@@ -3080,7 +3091,10 @@ app.post('/api/integrations/whatsapp/events', async (req: Request & { rawBody?: 
     return;
   }
 
-  const result = await processBridgeWebhookEvent(req.body, req.headers);
+  const result = await (async () => {
+    await loadBridgesFromSupabase(DEFAULT_COMPANY_ID);
+    return processBridgeWebhookEvent(req.body, req.headers);
+  })();
   res.status(result.statusCode).json(result);
 });
 

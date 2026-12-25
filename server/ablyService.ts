@@ -198,3 +198,108 @@ export async function verifyAblyApiKey(
     };
   }
 }
+
+export interface AblyPresenceMember {
+  clientId?: string;
+  connectionId?: string;
+  action?: number;
+  data?: unknown;
+  timestamp?: number;
+}
+
+export interface AblyChannelMessageItem {
+  id: string;
+  name?: string;
+  clientId?: string;
+  timestamp?: number;
+  data: unknown;
+}
+
+export async function fetchAblyChannelPresence(
+  channel: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ ok: boolean; members: AblyPresenceMember[]; error?: string }> {
+  const apiKey = (process.env.ABLY_API_KEY || '').trim();
+  const cleanChannel = channel.trim();
+  if (!apiKey || !apiKey.includes(':') || !cleanChannel) {
+    return { ok: false, members: [] };
+  }
+  const endpoint = `${ABLY_REST_BASE}/channels/${encodeURIComponent(cleanChannel)}/presence?limit=50&clientType=server`;
+  const basicToken = Buffer.from(apiKey, 'utf8').toString('base64');
+  try {
+    const resp = await fetchImpl(endpoint, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Basic ${basicToken}`,
+      },
+      signal: AbortSignal.timeout(6_000),
+    });
+    if (!resp.ok) {
+      return { ok: false, members: [], error: `Ably presence HTTP ${resp.status}` };
+    }
+    const parsed = (await resp.json().catch(() => [])) as unknown;
+    const members = Array.isArray(parsed) ? (parsed as AblyPresenceMember[]) : [];
+    return { ok: true, members };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      members: [],
+      error: err instanceof Error ? err.message : 'Erro ao consultar presença no Ably.',
+    };
+  }
+}
+
+export async function fetchAblyChannelMessages(
+  channel: string,
+  limit = 20,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ ok: boolean; messages: AblyChannelMessageItem[]; error?: string }> {
+  const apiKey = (process.env.ABLY_API_KEY || '').trim();
+  const cleanChannel = channel.trim();
+  if (!apiKey || !apiKey.includes(':') || !cleanChannel) {
+    return { ok: false, messages: [] };
+  }
+  const boundedLimit = Math.max(1, Math.min(50, Math.round(limit)));
+  const endpoint = `${ABLY_REST_BASE}/channels/${encodeURIComponent(cleanChannel)}/messages?limit=${boundedLimit}&direction=backwards&clientType=server`;
+  const basicToken = Buffer.from(apiKey, 'utf8').toString('base64');
+  try {
+    const resp = await fetchImpl(endpoint, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Basic ${basicToken}`,
+      },
+      signal: AbortSignal.timeout(6_000),
+    });
+    if (!resp.ok) {
+      return { ok: false, messages: [], error: `Ably history HTTP ${resp.status}` };
+    }
+    const parsed = (await resp.json().catch(() => [])) as unknown;
+    const rawList = Array.isArray(parsed) ? (parsed as Array<Record<string, unknown>>) : [];
+    const messages: AblyChannelMessageItem[] = rawList.map((item) => {
+      let data: unknown = item.data;
+      if (typeof data === 'string') {
+        try {
+          data = JSON.parse(data);
+        } catch {
+          // mantém texto bruto se não for JSON
+        }
+      }
+      return {
+        id: String(item.id || ''),
+        name: typeof item.name === 'string' ? item.name : undefined,
+        clientId: typeof item.clientId === 'string' ? item.clientId : undefined,
+        timestamp: typeof item.timestamp === 'number' ? item.timestamp : undefined,
+        data,
+      };
+    });
+    return { ok: true, messages };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      messages: [],
+      error: err instanceof Error ? err.message : 'Erro ao consultar histórico no Ably.',
+    };
+  }
+}

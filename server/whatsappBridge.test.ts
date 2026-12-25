@@ -17,6 +17,7 @@ import {
   processBridgeWebhookEvent,
   registerOrUpdateBridge,
   sendMessageViaBridge,
+  syncBridgesWithAbly,
   verifyBridgeWebhookAuth,
 } from './whatsappBridgeService.ts';
 
@@ -358,7 +359,59 @@ async function runTests(): Promise<void> {
     await deleteRuntimeConfigKey('ABLY_API_KEY');
     await deleteRuntimeConfigKey('WHATSAPP_BRIDGE_WEBHOOK_SECRET');
 
-    console.log('13/13 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
+    // 14. Conexão persistente externa + sincronização REST via Ably (history/presence)
+    process.env.ABLY_API_KEY = 'appTest.keyTest:secretTest123456';
+    const persistentBridge = registerOrUpdateBridge({
+      companyId,
+      bridge_id: 'empresa-principal',
+      persistent_external: true,
+      heartbeat_ttl_sec: 120,
+    });
+    persistentBridge.status = 'online';
+    persistentBridge.whatsapp_status = 'conectado';
+    persistentBridge.last_seen_at = new Date(Date.now() - 3600_000).toISOString();
+    evaluateBridgeExpiration(persistentBridge, Date.now());
+    assert.equal(persistentBridge.status, 'online', 'Teste 14a: Bridge persistente não expira ao mudar de tela/quietude');
+    assert.equal(persistentBridge.whatsapp_status, 'conectado');
+
+    persistentBridge.status = 'offline';
+    persistentBridge.whatsapp_status = 'desconectado';
+    persistDb();
+    const syncedList = await syncBridgesWithAbly(companyId, {
+      forceAbly: true,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        assert.ok(url.includes('clientType=server'), 'Teste 14b: Consultas Ably REST devem enviar clientType=server');
+        if (url.includes('/messages')) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: 'ably-msg-recon-99',
+                name: 'connection.update',
+                timestamp: Date.now(),
+                data: {
+                  eventId: 'evt-ably-sync-99',
+                  bridgeId: 'empresa-principal',
+                  eventType: 'connection.update',
+                  data: { state: 'open', phoneNumber: '5599922334455' },
+                },
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify([{ clientId: 'bridge:empresa-principal', data: { whatsappStatus: 'open' } }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+    const syncedMain = syncedList.find((b) => b.bridge_id === 'empresa-principal')!;
+    assert.equal(syncedMain.status, 'online', 'Teste 14c: Sincronização Ably REST recupera status online');
+    assert.equal(syncedMain.whatsapp_status, 'conectado', 'Teste 14d: Sincronização Ably REST atualiza whatsapp_status');
+    assert.equal(syncedMain.phone_number, '5599922334455');
+
+    console.log('14/14 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
   } finally {
     // Restaura estado original em disco e variáveis de ambiente sem deixar resíduos de teste
     for (const [k, v] of Object.entries(savedEnv)) {

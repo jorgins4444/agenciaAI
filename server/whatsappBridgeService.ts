@@ -7,6 +7,8 @@ import {
   persistDb,
 } from './store.ts';
 import {
+  fetchAblyChannelMessages,
+  fetchAblyChannelPresence,
   getAblyBridgeEnvConfig,
   publishToAblyChannel,
   resolveCommandChannel,
@@ -14,7 +16,10 @@ import {
   type BridgeCommandEnvelope,
 } from './ablyService.ts';
 import {
+  deleteBridgeFromSupabase,
   hasSupabaseEventId,
+  loadBridgesFromSupabase,
+  loadCommandsFromSupabase,
   persistBridgeRecordToSupabase,
   persistCommandToSupabase,
   persistContactToSupabase,
@@ -37,9 +42,11 @@ const DEFAULT_HEARTBEAT_TTL_SEC = 120;
 const WEBHOOK_MAX_AGE_MS = 5 * 60 * 1000;
 const MAX_COMMANDS_PER_MIN_PER_BRIDGE = 60;
 const COMMAND_DEDUP_WINDOW_MS = 30 * 1000;
+const ABLY_SYNC_THROTTLE_MS = 5_000;
 
 const bridgeBurstBuckets = new Map<string, { count: number; resetAt: number }>();
 const bridgeConversationLocks = new Set<string>();
+const lastAblySyncByCompany = new Map<string, number>();
 
 export type BridgeInboundAiCallback = (params: {
   companyId: string;
@@ -80,11 +87,21 @@ export function isBridgePhoneSuppressed(phone: string): boolean {
   return db.suppression_list.some((s) => normalizePhoneDigits(s.identifier) === normalized);
 }
 
+export function isBridgePersistentExternal(bridge: WhatsAppBridge): boolean {
+  return bridge.metadata?.persistent_external === true;
+}
+
 export function evaluateBridgeExpiration(
   bridge: WhatsAppBridge,
   nowMs = Date.now(),
 ): WhatsAppBridge {
-  const ttlSec = Math.max(30, Math.min(600, Number(bridge.heartbeat_ttl_sec) || DEFAULT_HEARTBEAT_TTL_SEC));
+  // Se o servidor externo está em modo conexão persistente, não derruba status/sessão
+  // apenas por navegar entre telas ou intervalos silenciosos sem mensagens;
+  // apenas eventos explícitos de desconexão/erro alteram o estado.
+  if (isBridgePersistentExternal(bridge)) {
+    return bridge;
+  }
+  const ttlSec = Math.max(30, Math.min(86_400, Number(bridge.heartbeat_ttl_sec) || DEFAULT_HEARTBEAT_TTL_SEC));
   if (bridge.status === 'online') {
     const lastSeenMs = bridge.last_seen_at ? Date.parse(bridge.last_seen_at) : NaN;
     if (!Number.isFinite(lastSeenMs) || nowMs - lastSeenMs > ttlSec * 1000) {
@@ -119,17 +136,18 @@ export function ensureDefaultBridge(companyId: string): WhatsAppBridge {
       phone_number: '',
       command_channel: env.defaultCommandChannel,
       event_channel: env.defaultEventChannel,
-      heartbeat_ttl_sec: DEFAULT_HEARTBEAT_TTL_SEC,
+      heartbeat_ttl_sec: 1800,
       last_seen_at: null,
       last_inbound_at: null,
       last_outbound_at: null,
       last_error: null,
-      metadata: {},
+      metadata: { persistent_external: true },
       created_at: now,
       updated_at: now,
     };
     db.whatsapp_bridges.unshift(existing);
     persistDb();
+    void persistBridgeRecordToSupabase(existing);
   }
   return evaluateBridgeExpiration(existing);
 }
@@ -177,6 +195,7 @@ export function registerOrUpdateBridge(params: {
   event_channel?: string;
   heartbeat_ttl_sec?: number;
   phone_number?: string;
+  persistent_external?: boolean;
 }): WhatsAppBridge {
   const db = loadDb();
   if (!db.whatsapp_bridges) db.whatsapp_bridges = [];
@@ -192,9 +211,15 @@ export function registerOrUpdateBridge(params: {
     if (params.command_channel !== undefined) existing.command_channel = params.command_channel.trim();
     if (params.event_channel !== undefined) existing.event_channel = params.event_channel.trim();
     if (params.heartbeat_ttl_sec !== undefined) {
-      existing.heartbeat_ttl_sec = Math.max(30, Math.min(600, Math.round(params.heartbeat_ttl_sec)));
+      existing.heartbeat_ttl_sec = Math.max(30, Math.min(86_400, Math.round(params.heartbeat_ttl_sec)));
     }
     if (params.phone_number !== undefined) existing.phone_number = normalizePhoneDigits(params.phone_number) || params.phone_number.trim();
+    if (params.persistent_external !== undefined) {
+      existing.metadata = {
+        ...(existing.metadata || {}),
+        persistent_external: params.persistent_external,
+      };
+    }
     existing.updated_at = now;
     persistDb();
     void persistBridgeRecordToSupabase(existing);
@@ -212,13 +237,13 @@ export function registerOrUpdateBridge(params: {
     command_channel: params.command_channel?.trim() ?? env.defaultCommandChannel,
     event_channel: params.event_channel?.trim() ?? env.defaultEventChannel,
     heartbeat_ttl_sec: params.heartbeat_ttl_sec
-      ? Math.max(30, Math.min(600, Math.round(params.heartbeat_ttl_sec)))
+      ? Math.max(30, Math.min(86_400, Math.round(params.heartbeat_ttl_sec)))
       : DEFAULT_HEARTBEAT_TTL_SEC,
     last_seen_at: null,
     last_inbound_at: null,
     last_outbound_at: null,
     last_error: null,
-    metadata: {},
+    metadata: params.persistent_external !== undefined ? { persistent_external: params.persistent_external } : {},
     created_at: now,
     updated_at: now,
   };
@@ -237,6 +262,7 @@ export function deleteBridgeRecord(companyId: string, bridgeId: string): boolean
   );
   if (db.whatsapp_bridges.length === before) return false;
   persistDb();
+  void deleteBridgeFromSupabase(companyId, bridgeId);
   return true;
 }
 
@@ -546,6 +572,9 @@ export async function dispatchBridgeCommand(
     command.published_at = new Date().toISOString();
     bridge.last_outbound_at = command.published_at;
     bridge.last_error = null;
+    if (params.action === 'reconnect' && bridge.whatsapp_status === 'desconectado') {
+      bridge.whatsapp_status = 'reconectando';
+    }
     bridge.updated_at = command.published_at;
   } else {
     command.status = 'falha';
@@ -1420,6 +1449,100 @@ export async function processBridgeWebhookEvent(
       error: eventRecord.error_message,
     };
   }
+}
+
+export async function syncBridgesWithAbly(
+  companyId: string,
+  opts?: { forceAbly?: boolean; fetchImpl?: typeof fetch },
+): Promise<WhatsAppBridge[]> {
+  await Promise.all([loadBridgesFromSupabase(companyId), loadCommandsFromSupabase(companyId)]);
+  const bridges = listBridges(companyId);
+  const env = getAblyBridgeEnvConfig();
+  if (!env.ablyConfigured) {
+    return bridges;
+  }
+
+  const nowMs = Date.now();
+  const lastSync = lastAblySyncByCompany.get(companyId) || 0;
+  if (!opts?.forceAbly && nowMs - lastSync < ABLY_SYNC_THROTTLE_MS) {
+    return bridges;
+  }
+  lastAblySyncByCompany.set(companyId, nowMs);
+
+  const fetchImpl = opts?.fetchImpl || fetch;
+  const checkedChannels = new Set<string>();
+
+  for (const bridge of bridges) {
+    const evtChannel = resolveEventChannel(bridge.event_channel);
+    const cmdChannel = resolveCommandChannel(bridge.command_channel);
+
+    // 1. Consulta histórico recente do canal de eventos no Ably REST (idempotente por eventId)
+    if (evtChannel && !checkedChannels.has(`msg:${evtChannel}`)) {
+      checkedChannels.add(`msg:${evtChannel}`);
+      const hist = await fetchAblyChannelMessages(evtChannel, 20, fetchImpl);
+      if (hist.ok && hist.messages.length > 0) {
+        const ordered = [...hist.messages].reverse();
+        for (const msg of ordered) {
+          const rawObj =
+            msg.data && typeof msg.data === 'object' ? (msg.data as Record<string, unknown>) : null;
+          const eventType = String(
+            rawObj?.eventType || rawObj?.event || rawObj?.type || msg.name || '',
+          ).trim();
+          if (!eventType || !msg.id) continue;
+
+          const msgBridgeId = String(
+            rawObj?.bridgeId || rawObj?.bridge_id || bridge.bridge_id,
+          ).trim();
+          if (msgBridgeId !== bridge.bridge_id) continue;
+
+          const normalizedEnvelope: Record<string, unknown> = {
+            ...(rawObj || {}),
+            eventId: String(rawObj?.eventId || rawObj?.event_id || rawObj?.id || `ably:${msg.id}`),
+            bridgeId: msgBridgeId,
+            eventType,
+            timestamp: rawObj?.timestamp || msg.timestamp || nowMs,
+            data: (rawObj?.data || rawObj?.payload || rawObj || {}) as Record<string, unknown>,
+          };
+          await processBridgeWebhookEvent(normalizedEnvelope, {}, fetchImpl);
+        }
+      }
+    }
+
+    // 2. Verifica presença ativa do serviço externo nos canais Ably (Presence REST)
+    const presenceChannels = [evtChannel, cmdChannel].filter(Boolean);
+    for (const ch of presenceChannels) {
+      const pres = await fetchAblyChannelPresence(ch, fetchImpl);
+      if (pres.ok && pres.members.length > 0) {
+        const matchingMember =
+          pres.members.find((m) => String(m.clientId || '').includes(bridge.bridge_id)) ||
+          (bridges.length === 1 ? pres.members[0] : undefined);
+        if (matchingMember) {
+          const updatedAt = new Date().toISOString();
+          bridge.status = 'online';
+          bridge.last_seen_at = updatedAt;
+          bridge.updated_at = updatedAt;
+          if (bridge.last_error && /offline/i.test(bridge.last_error)) {
+            bridge.last_error = null;
+          }
+          const memberData =
+            matchingMember.data && typeof matchingMember.data === 'object'
+              ? (matchingMember.data as Record<string, unknown>)
+              : null;
+          if (memberData) {
+            const st = String(memberData.whatsappStatus || memberData.status || memberData.state || '');
+            if (st) bridge.whatsapp_status = mapWhatsappStatus(st);
+            const phone = String(memberData.phoneNumber || memberData.phone || '');
+            if (phone) bridge.phone_number = normalizePhoneDigits(phone) || phone;
+          }
+          persistDb();
+          void persistBridgeRecordToSupabase(bridge);
+          break;
+        }
+      }
+    }
+  }
+
+  return listBridges(companyId);
 }
 
 export function getBridgeIntegrationPublicSummary(companyId: string) {

@@ -250,3 +250,155 @@ async function ensureCompanyRow(companyUuid: string): Promise<void> {
     { onConflict: 'id' },
   );
 }
+
+/**
+ * Hidrata o estado persistido de `whatsapp_bridges` direto do PostgreSQL (Supabase)
+ * evitando que cold starts na Vercel ou trocas de instância exibam status offline falso.
+ */
+export async function loadBridgesFromSupabase(companyId: string): Promise<void> {
+  if (!isSupabaseMode()) return;
+  const sb = getSupabaseAdmin();
+  if (!sb) return;
+  try {
+    const companyUuid = toUuid(companyId || DEFAULT_COMPANY_ID)!;
+    const { data, error } = await sb
+      .from('whatsapp_bridges')
+      .select(
+        'id, company_id, bridge_id, name, status, whatsapp_status, phone_number, command_channel, event_channel, heartbeat_ttl_sec, last_seen_at, last_inbound_at, last_outbound_at, last_error, metadata, created_at, updated_at',
+      )
+      .eq('company_id', companyUuid);
+
+    if (error || !Array.isArray(data) || data.length === 0) return;
+
+    const db = loadDb();
+    if (!db.whatsapp_bridges) db.whatsapp_bridges = [];
+
+    for (const row of data) {
+      const bridgeId = String(row.bridge_id || '').trim();
+      if (!bridgeId) continue;
+      const remoteUpdatedMs = row.updated_at ? Date.parse(String(row.updated_at)) : 0;
+      const remote: WhatsAppBridge = {
+        id: String(row.id || `wabridge-${bridgeId}`),
+        company_id: companyId,
+        bridge_id: bridgeId,
+        name: String(row.name || `Bridge ${bridgeId}`),
+        status: (row.status as WhatsAppBridge['status']) || 'offline',
+        whatsapp_status: (row.whatsapp_status as WhatsAppBridge['whatsapp_status']) || 'desconectado',
+        phone_number: String(row.phone_number || ''),
+        command_channel: String(row.command_channel || ''),
+        event_channel: String(row.event_channel || ''),
+        heartbeat_ttl_sec: Number(row.heartbeat_ttl_sec) || 120,
+        last_seen_at: row.last_seen_at ? String(row.last_seen_at) : null,
+        last_inbound_at: row.last_inbound_at ? String(row.last_inbound_at) : null,
+        last_outbound_at: row.last_outbound_at ? String(row.last_outbound_at) : null,
+        last_error: row.last_error ? String(row.last_error) : null,
+        metadata:
+          row.metadata && typeof row.metadata === 'object'
+            ? (row.metadata as Record<string, unknown>)
+            : {},
+        created_at: String(row.created_at || new Date().toISOString()),
+        updated_at: String(row.updated_at || new Date().toISOString()),
+      };
+
+      const idx = db.whatsapp_bridges.findIndex(
+        (b) => b.company_id === companyId && b.bridge_id === bridgeId,
+      );
+      if (idx === -1) {
+        db.whatsapp_bridges.push(remote);
+      } else {
+        const localUpdatedMs = db.whatsapp_bridges[idx].updated_at
+          ? Date.parse(db.whatsapp_bridges[idx].updated_at)
+          : 0;
+        const localLastSeenMs = db.whatsapp_bridges[idx].last_seen_at
+          ? Date.parse(db.whatsapp_bridges[idx].last_seen_at!)
+          : 0;
+        const remoteLastSeenMs = remote.last_seen_at ? Date.parse(remote.last_seen_at) : 0;
+        if (remoteUpdatedMs >= localUpdatedMs || remoteLastSeenMs > localLastSeenMs) {
+          db.whatsapp_bridges[idx] = remote;
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Erro ao carregar whatsapp_bridges do Supabase:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function loadCommandsFromSupabase(companyId: string): Promise<void> {
+  if (!isSupabaseMode()) return;
+  const sb = getSupabaseAdmin();
+  if (!sb) return;
+  try {
+    const companyUuid = toUuid(companyId || DEFAULT_COMPANY_ID)!;
+    const { data, error } = await sb
+      .from('whatsapp_commands')
+      .select(
+        'id, company_id, command_id, bridge_id, conversation_id, message_id, action, payload, status, attempts, idempotency_key, error_message, created_at, published_at, processed_at',
+      )
+      .eq('company_id', companyUuid)
+      .order('created_at', { ascending: false })
+      .limit(60);
+
+    if (error || !Array.isArray(data) || data.length === 0) return;
+    const db = loadDb();
+    if (!db.whatsapp_commands) db.whatsapp_commands = [];
+
+    for (const row of data) {
+      const commandId = String(row.command_id || '').trim();
+      if (!commandId) continue;
+      const remote: WhatsAppCommand = {
+        id: String(row.id || `wacmd-${commandId.slice(0, 8)}`),
+        company_id: companyId,
+        command_id: commandId,
+        bridge_id: String(row.bridge_id || ''),
+        conversation_id: row.conversation_id ? String(row.conversation_id) : null,
+        message_id: row.message_id ? String(row.message_id) : null,
+        action: (row.action as WhatsAppCommand['action']) || 'ping',
+        payload:
+          row.payload && typeof row.payload === 'object'
+            ? (row.payload as Record<string, unknown>)
+            : {},
+        status: (row.status as WhatsAppCommand['status']) || 'pendente',
+        attempts: Number(row.attempts) || 1,
+        idempotency_key: String(row.idempotency_key || commandId),
+        error_message: row.error_message ? String(row.error_message) : null,
+        created_at: String(row.created_at || new Date().toISOString()),
+        published_at: row.published_at ? String(row.published_at) : null,
+        processed_at: row.processed_at ? String(row.processed_at) : null,
+      };
+      const idx = db.whatsapp_commands.findIndex(
+        (c) => c.company_id === companyId && c.command_id === commandId,
+      );
+      if (idx === -1) {
+        db.whatsapp_commands.push(remote);
+      } else {
+        const localProcessed = db.whatsapp_commands[idx].processed_at || db.whatsapp_commands[idx].published_at || '';
+        const remoteProcessed = remote.processed_at || remote.published_at || '';
+        if (remoteProcessed >= localProcessed) {
+          db.whatsapp_commands[idx] = remote;
+        }
+      }
+    }
+    db.whatsapp_commands.sort((a, b) => b.created_at.localeCompare(a.created_at));
+    if (db.whatsapp_commands.length > 300) {
+      db.whatsapp_commands = db.whatsapp_commands.slice(0, 300);
+    }
+  } catch (err) {
+    console.error('Erro ao carregar whatsapp_commands do Supabase:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function deleteBridgeFromSupabase(companyId: string, bridgeId: string): Promise<void> {
+  if (!isSupabaseMode()) return;
+  const sb = getSupabaseAdmin();
+  if (!sb) return;
+  try {
+    const companyUuid = toUuid(companyId || DEFAULT_COMPANY_ID)!;
+    await sb
+      .from('whatsapp_bridges')
+      .delete()
+      .eq('company_id', companyUuid)
+      .eq('bridge_id', bridgeId);
+  } catch (err) {
+    console.error('Erro ao remover whatsapp_bridges no Supabase:', err instanceof Error ? err.message : err);
+  }
+}

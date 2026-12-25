@@ -78,7 +78,22 @@ interface ConversationsViewProps {
 }
 
 export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) => {
-  const [tab, setTab] = useState<'inbox' | 'connection' | 'templates'>('inbox');
+  const [tab, setTab] = useState<'inbox' | 'connection' | 'templates'>(() => {
+    try {
+      const saved = window.sessionStorage.getItem(`agencia_wa_tab_${mode}`);
+      if (saved === 'inbox' || saved === 'connection' || saved === 'templates') return saved;
+    } catch {
+      // ignora sessionStorage indisponível
+    }
+    return 'inbox';
+  });
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(`agencia_wa_tab_${mode}`, tab);
+    } catch {
+      // ignora
+    }
+  }, [mode, tab]);
   const [filter, setFilter] = useState<'todas' | 'nao_lidas' | 'em_atendimento' | 'aguardando_resposta' | 'finalizadas'>('todas');
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [salesStages, setSalesStages] = useState<string[]>([]);
@@ -159,7 +174,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
     name: '',
     command_channel: '',
     event_channel: '',
-    heartbeat_ttl_sec: 120,
+    heartbeat_ttl_sec: 1800,
+    persistent_external: true,
   });
   const [showBridgeConfig, setShowBridgeConfig] = useState(false);
   const [bridgeEnvConfig, setBridgeEnvConfig] = useState<{
@@ -269,7 +285,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
       .catch(() => {});
   };
 
-  const loadBridges = () => {
+  const loadBridges = (forceSync = false) => {
     apiRequest<{
       ably_configured: boolean;
       webhook_secret_configured: boolean;
@@ -279,10 +295,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
       events_webhook_url: string;
       bridges: WhatsAppBridge[];
       recent_commands: WhatsAppCommand[];
-    }>('/api/integrations/whatsapp/bridges')
+      online_count?: number;
+    }>(`/api/integrations/whatsapp/bridges${forceSync ? '?sync=1' : ''}`)
       .then((res) => {
         setBridges(res.bridges || []);
         setBridgeCommands(res.recent_commands || []);
+        if ((res.online_count || 0) > 0 || (res.ably_configured && res.webhook_secret_configured)) {
+          setWaConfigured(true);
+        }
         setBridgeConfigStatus({
           ably_configured: res.ably_configured,
           webhook_secret_configured: res.webhook_secret_configured,
@@ -326,7 +346,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
   useEffect(() => {
     loadList();
     loadConnections();
-    loadBridges();
+    loadBridges(true);
     loadBridgeConfig();
     loadContacts();
     loadTemplates();
@@ -469,18 +489,53 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
     setError(null);
     setFeedback(null);
     try {
+      const targetBridge = bridges.find((b) => b.bridge_id === bridgeId);
+      if (action === 'reconnect' && targetBridge && targetBridge.metadata?.persistent_external === undefined) {
+        await apiRequest(`/api/integrations/whatsapp/bridges/${encodeURIComponent(bridgeId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ persistent_external: true, heartbeat_ttl_sec: 1800 }),
+        }).catch(() => {});
+      }
       const res = await apiRequest<{ ok: boolean; error?: string; command?: WhatsAppCommand }>(
         `/api/integrations/whatsapp/bridges/${encodeURIComponent(bridgeId)}/command`,
         { method: 'POST', body: JSON.stringify({ action }) },
       );
       setFeedback(
         res.ok
-          ? `Comando "${action}" enviado para o Bridge ${bridgeId} via Ably.`
+          ? `Comando "${action}" enviado para o Bridge ${bridgeId} via Ably. Sincronizando resposta...`
           : res.error || `Falha ao enviar comando "${action}".`,
       );
-      loadBridges();
+      loadBridges(true);
+      window.setTimeout(() => loadBridges(true), 1500);
+      window.setTimeout(() => loadBridges(true), 4000);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Erro ao enviar comando ao Bridge.');
+    } finally {
+      setBusyBridgeId(null);
+    }
+  };
+
+  const handleToggleBridgePersistent = async (bridge: WhatsAppBridge) => {
+    const currentlyPersistent = bridge.metadata?.persistent_external === true;
+    const nextPersistent = !currentlyPersistent;
+    setBusyBridgeId(bridge.bridge_id);
+    setError(null);
+    try {
+      await apiRequest(`/api/integrations/whatsapp/bridges/${encodeURIComponent(bridge.bridge_id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          persistent_external: nextPersistent,
+          heartbeat_ttl_sec: nextPersistent ? 1800 : 120,
+        }),
+      });
+      setFeedback(
+        nextPersistent
+          ? `Conexão persistente ativada para ${bridge.bridge_id}: o estado conectado não cairá ao mudar de tela.`
+          : `Modo heartbeat temporário (120s) ativado para ${bridge.bridge_id}.`,
+      );
+      loadBridges(true);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao atualizar modo persistente do Bridge.');
     } finally {
       setBusyBridgeId(null);
     }
@@ -498,9 +553,16 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
         body: JSON.stringify(bridgeForm),
       });
       setFeedback(`Bridge "${bridgeForm.bridge_id.trim()}" salvo no ERP.`);
-      setBridgeForm({ bridge_id: '', name: '', command_channel: '', event_channel: '', heartbeat_ttl_sec: 120 });
+      setBridgeForm({
+        bridge_id: '',
+        name: '',
+        command_channel: '',
+        event_channel: '',
+        heartbeat_ttl_sec: 1800,
+        persistent_external: true,
+      });
       setShowBridgeForm(false);
-      loadBridges();
+      loadBridges(true);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Erro ao salvar Bridge.');
     } finally {
@@ -1415,7 +1477,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
                 <button
                   type="button"
                   onClick={() => {
-                    loadBridges();
+                    loadBridges(true);
                     loadBridgeConfig();
                   }}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#08090C] border border-white/[0.10] text-xs text-slate-300 hover:text-white cursor-pointer"
@@ -1584,6 +1646,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
                 >
                   {savingBridge ? 'Salvando...' : 'Salvar Bridge'}
                 </button>
+                <label className="md:col-span-5 flex items-center gap-2 text-xs text-slate-300 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={bridgeForm.persistent_external}
+                    onChange={(e) => setBridgeForm({ ...bridgeForm, persistent_external: e.target.checked })}
+                  />
+                  Conexão persistente (servidor externo — manter online/conectado ao trocar de tela)
+                </label>
               </form>
             )}
 
@@ -1591,6 +1661,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
               {bridges.map((b) => {
                 const isBusy = busyBridgeId === b.bridge_id;
                 const isOnline = b.status === 'online';
+                const isPersistent = b.metadata?.persistent_external === true;
                 return (
                   <div key={b.id} className="p-4 rounded-xl bg-[#08090C] border border-white/[0.07] space-y-3 text-xs">
                     <div className="flex items-start justify-between gap-2">
@@ -1607,6 +1678,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
                           >
                             {b.status}
                           </span>
+                          {isPersistent && (
+                            <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-[#4F6BFF]/15 text-[#9EB0FF] border border-[#4F6BFF]/30">
+                              Persistente
+                            </span>
+                          )}
                         </div>
                         <div className="text-[11px] text-slate-400">
                           WhatsApp: <span className={b.whatsapp_status === 'conectado' ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold'}>{b.whatsapp_status}</span>
@@ -1645,31 +1721,42 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
                       </div>
                     )}
 
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => handleBridgeCommand(b.bridge_id, 'ping')}
-                        className="px-2.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-slate-200 cursor-pointer disabled:opacity-50"
-                      >
-                        Ping
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => handleBridgeCommand(b.bridge_id, 'get_status')}
-                        className="px-2.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-slate-200 cursor-pointer disabled:opacity-50"
-                      >
-                        Solicitar status
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => handleBridgeCommand(b.bridge_id, 'reconnect')}
-                        className="px-2.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-slate-200 cursor-pointer disabled:opacity-50"
-                      >
-                        Reconectar
-                      </button>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={isPersistent}
+                          disabled={isBusy}
+                          onChange={() => handleToggleBridgePersistent(b)}
+                        />
+                        Manter conexão persistente
+                      </label>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleBridgeCommand(b.bridge_id, 'ping')}
+                          className="px-2.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-slate-200 cursor-pointer disabled:opacity-50"
+                        >
+                          Ping
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleBridgeCommand(b.bridge_id, 'get_status')}
+                          className="px-2.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-slate-200 cursor-pointer disabled:opacity-50"
+                        >
+                          Solicitar status
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleBridgeCommand(b.bridge_id, 'reconnect')}
+                          className="px-2.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-slate-200 cursor-pointer disabled:opacity-50"
+                        >
+                          Reconectar
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
