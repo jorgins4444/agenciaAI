@@ -1041,7 +1041,12 @@ app.get('/api/prospecting/history', requireAuth, (req: AuthRequest, res) => {
   res.json({
     searches: db.prospect_searches,
     jobs: (db.tavily_jobs || []).slice(0, 10),
-    active_engine: geminiConfigured ? 'google' : 'zai',
+    active_engine:
+      geminiConfigured && zaiStatus.configured
+        ? 'hybrid'
+        : zaiStatus.configured
+          ? 'zai'
+          : 'google',
     zai_configured: zaiStatus.configured,
     zai_status: zaiStatus,
     tavily_configured: TavilyKeyManager.hasAnyConfiguredKey(companyId),
@@ -1273,6 +1278,13 @@ app.post('/api/prospecting/jobs', requireAuth, async (req: AuthRequest, res) => 
       : job.status === 'concluido'
         ? 200
         : 202;
+  if (statusCode >= 400) {
+    res.status(statusCode).json({
+      error: job.error_message || job.progress_message || 'Falha ao executar a prospecção.',
+      job,
+    });
+    return;
+  }
   res.status(statusCode).json({ job });
 });
 

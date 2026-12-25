@@ -46,10 +46,21 @@ export async function apiRequest<T>(
   }
 
   if (!response.ok) {
-    const msg =
-      payload && typeof payload === 'object' && 'error' in payload && typeof (payload as { error?: unknown }).error === 'string'
-        ? (payload as { error: string }).error
-        : `Falha na requisição (HTTP ${response.status}).`;
+    let msg = `Falha na requisição (HTTP ${response.status}).`;
+    if (payload && typeof payload === 'object') {
+      const obj = payload as {
+        error?: unknown;
+        message?: unknown;
+        job?: { error_message?: unknown; progress_message?: unknown };
+      };
+      if (typeof obj.error === 'string' && obj.error.trim()) {
+        msg = obj.error;
+      } else if (typeof obj.job?.error_message === 'string' && obj.job.error_message.trim()) {
+        msg = obj.job.error_message;
+      } else if (typeof obj.message === 'string' && obj.message.trim()) {
+        msg = obj.message.slice(0, 260);
+      }
+    }
     throw new ApiError(msg, response.status);
   }
   return payload as T;

@@ -85,12 +85,14 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const pollTimer = useRef<number | null>(null);
+  const engineInitializedRef = useRef(false);
   const niches = segment === 'food' ? FOOD_NICHES : SERVICE_NICHES;
 
   const loadDashboard = () => {
     apiRequest<{
       searches: ProspectSearchLog[];
       jobs: TavilySearchJob[];
+      active_engine?: 'google' | 'zai' | 'hybrid';
       gemini_configured?: boolean;
       zai_configured?: boolean;
       zai_status?: ZaiPublicStatus;
@@ -99,8 +101,20 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
     }>('/api/prospecting/history')
       .then((res) => {
         setHistory(res.searches);
-        setGeminiConfigured(res.gemini_configured !== false);
-        setZaiConfigured(Boolean(res.zai_configured));
+        const hasGemini = res.gemini_configured !== false;
+        const hasZai = Boolean(res.zai_configured);
+        setGeminiConfigured(hasGemini);
+        setZaiConfigured(hasZai);
+        if (!engineInitializedRef.current) {
+          engineInitializedRef.current = true;
+          if (res.active_engine === 'google' || res.active_engine === 'zai' || res.active_engine === 'hybrid') {
+            setEngine(res.active_engine);
+          } else if (hasGemini && hasZai) {
+            setEngine('hybrid');
+          } else if (hasZai) {
+            setEngine('zai');
+          }
+        }
         if (res.zai_status) setZaiStatus(res.zai_status);
         setSettings(res.settings);
         setAnalytics(res.analytics);

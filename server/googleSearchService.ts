@@ -167,6 +167,35 @@ export function matchGroundedSource(
   return '';
 }
 
+function formatGoogleSearchError(err: unknown): { message: string; quotaExceeded: boolean } {
+  const anyErr = err as { status?: number; statusCode?: number; message?: string };
+  const status = anyErr?.status || anyErr?.statusCode;
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const isQuota =
+    status === 429 ||
+    /429|quota|too_many_requests|rate.?limit|exceeded your current quota/i.test(raw);
+  if (isQuota) {
+    return {
+      quotaExceeded: true,
+      message:
+        'A cota da busca Google (google_search) na GEMINI_API_KEY foi atingida (HTTP 429). Use o motor GLM Z.AI Web Search ou verifique o plano/cota da chave Gemini em Configurações.',
+    };
+  }
+  if (status === 401 || status === 403 || /api.?key|permission|unauthorized/i.test(raw)) {
+    return {
+      quotaExceeded: false,
+      message:
+        'A GEMINI_API_KEY foi recusada ou não tem permissão para busca Google. Verifique a chave em Configurações ou use o motor GLM Z.AI.',
+    };
+  }
+  return {
+    quotaExceeded: false,
+    message: raw
+      ? `Falha na busca google.com.br com IA: ${raw.slice(0, 220)}`
+      : 'Falha na busca google.com.br com IA.',
+  };
+}
+
 export async function searchLeadsWithGoogleGrounding(
   params: TavilySearchParams,
   existingLeads: Lead[],
@@ -176,6 +205,7 @@ export async function searchLeadsWithGoogleGrounding(
   citationsCount: number;
   rejectedCount: number;
   error?: string;
+  quotaExceeded?: boolean;
 }> {
   const queriesUsed = buildGoogleBrQueries(params);
   if (!isGeminiSearchConfigured()) {
@@ -197,6 +227,9 @@ export async function searchLeadsWithGoogleGrounding(
   const uniqueCitationUrls = new Set<string>();
   const now = new Date().toISOString();
 
+  let lastError: string | undefined;
+  let quotaExceeded = false;
+
   for (const query of queriesUsed) {
     const prompt = [
       `Use a ferramenta de pesquisa do Google (priorizando resultados do Brasil / google.com.br) para encontrar empresas REAIS e ativas que correspondam à busca:`,
@@ -216,34 +249,54 @@ export async function searchLeadsWithGoogleGrounding(
       'Se nenhuma empresa real for encontrada com evidência na pesquisa, responda [].',
     ].join('\n');
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: prompt,
-      tools: [{ type: 'google_search' }],
-      generation_config: { thinking_level: 'low' },
-      store: false,
-    });
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: prompt,
+        tools: [{ type: 'google_search' }],
+        generation_config: { thinking_level: 'low' },
+        store: false,
+      });
 
-    const citations: GroundedCitation[] = [];
-    for (const step of interaction.steps ?? []) {
-      if (step.type === 'model_output') {
-        for (const block of step.content ?? []) {
-          if (block.type === 'text') {
-            for (const ann of block.annotations ?? []) {
-              if (ann.type === 'url_citation' && ann.url && isValidPublicSourceUrl(ann.url)) {
-                citations.push({ url: ann.url, title: ann.title || '' });
-                uniqueCitationUrls.add(ann.url);
+      const citations: GroundedCitation[] = [];
+      for (const step of interaction.steps ?? []) {
+        if (step.type === 'model_output') {
+          for (const block of step.content ?? []) {
+            if (block.type === 'text') {
+              for (const ann of block.annotations ?? []) {
+                if (ann.type === 'url_citation' && ann.url && isValidPublicSourceUrl(ann.url)) {
+                  citations.push({ url: ann.url, title: ann.title || '' });
+                  uniqueCitationUrls.add(ann.url);
+                }
               }
             }
           }
         }
       }
-    }
 
-    const parsed = extractJsonArray(interaction.output_text || '') as GoogleLeadExtraction[];
-    for (const item of parsed) {
-      allExtractions.push({ item, citations });
+      const parsed = extractJsonArray(interaction.output_text || '') as GoogleLeadExtraction[];
+      for (const item of parsed) {
+        allExtractions.push({ item, citations });
+      }
+    } catch (err) {
+      const formatted = formatGoogleSearchError(err);
+      lastError = formatted.message;
+      if (formatted.quotaExceeded) {
+        quotaExceeded = true;
+        break;
+      }
     }
+  }
+
+  if (allExtractions.length === 0 && lastError) {
+    return {
+      candidates: [],
+      queriesUsed,
+      citationsCount: uniqueCitationUrls.size,
+      rejectedCount: 0,
+      error: lastError,
+      quotaExceeded,
+    };
   }
 
   const seenNames = new Set<string>();

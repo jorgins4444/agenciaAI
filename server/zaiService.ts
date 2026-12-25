@@ -882,10 +882,23 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
       totalCitations += gRes.citationsCount;
       totalRejected += gRes.rejectedCount;
       if (gRes.error && gRes.candidates.length === 0) {
-        throw new Error(gRes.error);
+        if (zaiAvailable) {
+          warnings.push('Google Search sem cota/indisponível — executado via GLM Z.AI');
+          const zRes = await runZaiOnlySearch(params, job, cfg);
+          queriesUsed.push(...zRes.queriesUsed);
+          totalRejected += zRes.rejectedCount;
+          aiUsed = zRes.aiUsed;
+          anyCache = zRes.anyCache;
+          finalCandidates = zRes.candidates;
+        } else if (gRes.quotaExceeded) {
+          throw new ZaiLimitError(gRes.error, 429);
+        } else {
+          throw new Error(gRes.error);
+        }
+      } else {
+        finalCandidates = gRes.candidates;
+        aiUsed = true;
       }
-      finalCandidates = gRes.candidates;
-      aiUsed = true;
     } else if (engine === 'zai') {
       const zRes = await runZaiOnlySearch(params, job, cfg);
       queriesUsed.push(...zRes.queriesUsed);
