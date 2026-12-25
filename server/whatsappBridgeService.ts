@@ -545,6 +545,7 @@ export async function dispatchBridgeCommand(
     command.status = 'publicado';
     command.published_at = new Date().toISOString();
     bridge.last_outbound_at = command.published_at;
+    bridge.last_error = null;
     bridge.updated_at = command.published_at;
   } else {
     command.status = 'falha';
@@ -611,6 +612,7 @@ export async function retryBridgeCommand(
     cmd.published_at = now;
     cmd.error_message = null;
     bridge.last_outbound_at = now;
+    bridge.last_error = null;
     if (cmd.message_id) {
       const msg = db.messages.find((m) => m.id === cmd.message_id);
       if (msg && msg.delivery_status === 'falha') {

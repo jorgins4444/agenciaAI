@@ -109,8 +109,9 @@ async function runTests(): Promise<void> {
     assert.equal(publishedEnvelope.action, 'ping', 'Teste 2: action deve corresponder');
     assert.ok(typeof publishedEnvelope.createdAt === 'string', 'Teste 2: createdAt ISO obrigatório');
     assert.ok(
-      ablyPublishedEnvelopes[0].url.includes(encodeURIComponent('erp:whatsapp:empresa-principal:commands')),
-      'Teste 2: Publicado no canal configurado',
+      ablyPublishedEnvelopes[0].url.includes(encodeURIComponent('erp:whatsapp:empresa-principal:commands')) &&
+        ablyPublishedEnvelopes[0].url.includes('clientType=server'),
+      'Teste 2: Publicado no canal configurado com clientType=server (MAU pricing)',
     );
 
     // 3. Envio de mensagem pelo WhatsApp (número informado + prevenção de duplicidade)
@@ -347,8 +348,13 @@ async function runTests(): Promise<void> {
     await ensureRuntimeConfigLoaded(true);
     assert.equal(process.env.ABLY_API_KEY, 'appAbly12.keyId99:secretAblyToken123456', 'Teste 13e: Recarga do banco deve restaurar ABLY_API_KEY em process.env');
 
-    const ablyCheck = await verifyAblyApiKey(async () => new Response('[]', { status: 200 }));
+    let verifiedAblyUrl = '';
+    const ablyCheck = await verifyAblyApiKey(async (input) => {
+      verifiedAblyUrl = String(input);
+      return new Response('[]', { status: 200 });
+    });
     assert.equal(ablyCheck.ok, true, 'Teste 13f: Verificação REST da chave Ably salva deve passar');
+    assert.ok(verifiedAblyUrl.includes('clientType=server'), 'Teste 13g: Verificação Ably REST deve enviar clientType=server');
     await deleteRuntimeConfigKey('ABLY_API_KEY');
     await deleteRuntimeConfigKey('WHATSAPP_BRIDGE_WEBHOOK_SECRET');
 

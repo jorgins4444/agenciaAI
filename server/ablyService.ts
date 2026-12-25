@@ -84,7 +84,7 @@ export async function publishToAblyChannel(
     };
   }
 
-  const endpoint = `${ABLY_REST_BASE}/channels/${encodeURIComponent(cleanChannel)}/messages`;
+  const endpoint = `${ABLY_REST_BASE}/channels/${encodeURIComponent(cleanChannel)}/messages?clientType=server`;
   const basicToken = Buffer.from(apiKey, 'utf8').toString('base64');
 
   const body = JSON.stringify({
@@ -157,7 +157,7 @@ export async function verifyAblyApiKey(
   const basicToken = Buffer.from(apiKey, 'utf8').toString('base64');
 
   try {
-    const resp = await fetchImpl(`${ABLY_REST_BASE}/channels?limit=1`, {
+    const resp = await fetchImpl(`${ABLY_REST_BASE}/channels?limit=1&clientType=server`, {
       method: 'GET',
       headers: {
         Accept: 'application/json',
