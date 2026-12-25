@@ -13,8 +13,20 @@ import {
 import { getProviderEnvStatus } from './aiProvider.ts';
 import { getWhatsAppEnvStatus, isPhoneSuppressed, sendWhatsAppMessage } from './whatsappService.ts';
 import { normalizeBrazilianPhone } from './tavilyService.ts';
-import { runZaiJob } from './zaiService.ts';
-import { REGISTERED_CITY_STATES, pickRandomCityForState } from '../src/data/brazilianCities.ts';
+import { getZaiPublicStatus, runZaiJob, testZaiConnection } from './zaiService.ts';
+import {
+  getProspectingEnginesPublicStatus,
+  testProspectingEngine,
+} from './prospectingEngines.ts';
+import {
+  isExampleOrFictitiousLead,
+  isValidPublicSourceUrl,
+} from './leadVerifier.ts';
+import {
+  REGISTERED_CITY_STATES,
+  getCitiesForState,
+  pickRandomCityForState,
+} from '../src/data/brazilianCities.ts';
 import { ensureRuntimeConfigLoaded } from './runtimeConfig.ts';
 import {
   getBaseOrigin,
@@ -22,9 +34,11 @@ import {
   verifyMcpOAuthAccessToken,
 } from './mcpOAuth.ts';
 import {
+  deleteAllLeadsFromSupabase,
   findLeadById,
   loadLeadsFromSupabase,
   upsertLeadToSupabase,
+  upsertLeadsBatchToSupabase,
 } from './supabaseLeads.ts';
 import type { LeadStatus } from '../src/types/domain.ts';
 
@@ -352,12 +366,13 @@ function buildTools(): ToolDefinition[] {
     // Leads CRM & Prospecção
     {
       name: 'leads_list',
-      description: 'Lista leads do CRM com filtros opcionais por busca, status, nicho ou cidade.',
+      description: 'Lista leads do CRM com filtros opcionais por busca, status, estado (UF), nicho ou cidade.',
       inputSchema: {
         type: 'object',
         properties: {
           search: { type: 'string' },
           status: { type: 'string' },
+          state: { type: 'string' },
           niche: { type: 'string' },
           city: { type: 'string' },
         },
@@ -367,33 +382,49 @@ function buildTools(): ToolDefinition[] {
           .object({
             search: z.string().optional(),
             status: z.string().optional(),
+            state: z.string().optional(),
             niche: z.string().optional(),
             city: z.string().optional(),
           })
           .parse(args);
+        const norm = (v: string) =>
+          v
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase()
+            .trim();
         await loadLeadsFromSupabase();
         const db = loadDb();
         let leads = db.leads.filter((l) => !l.deleted_at);
+        const exampleLeadsCount = leads.filter((l) => isExampleOrFictitiousLead(l)).length;
         if (filters.status) leads = leads.filter((l) => l.status === filters.status);
+        if (filters.state) {
+          const uf = filters.state.trim().toUpperCase();
+          leads = leads.filter((l) => (l.state || '').trim().toUpperCase() === uf);
+        }
         if (filters.niche) {
-          const n = filters.niche.toLowerCase();
-          leads = leads.filter((l) => l.niche.toLowerCase().includes(n));
+          const n = norm(filters.niche);
+          leads = leads.filter((l) => norm(l.niche).includes(n));
         }
         if (filters.city) {
-          const c = filters.city.toLowerCase();
-          leads = leads.filter((l) => l.city.toLowerCase().includes(c));
+          const c = norm(filters.city);
+          leads = leads.filter((l) => norm(l.city).includes(c));
         }
         if (filters.search) {
-          const q = filters.search.toLowerCase();
+          const q = norm(filters.search);
           leads = leads.filter(
             (l) =>
-              l.company_name.toLowerCase().includes(q) ||
-              l.contact_name.toLowerCase().includes(q) ||
-              l.city.toLowerCase().includes(q) ||
-              l.niche.toLowerCase().includes(q),
+              norm(l.company_name).includes(q) ||
+              norm(l.contact_name).includes(q) ||
+              norm(l.city).includes(q) ||
+              norm(l.state).includes(q) ||
+              norm(l.niche).includes(q) ||
+              norm(l.neighborhood || '').includes(q) ||
+              l.phone.includes(q) ||
+              l.whatsapp.includes(q),
           );
         }
-        return { leads, total: leads.length };
+        return { leads, total: leads.length, example_leads_count: exampleLeadsCount };
       },
     },
     {
@@ -587,8 +618,123 @@ function buildTools(): ToolDefinition[] {
       },
     },
     {
+      name: 'leads_delete',
+      description: 'Arquiva (exclusão lógica) um lead específico do CRM pelo ID, sincronizando com o Supabase.',
+      inputSchema: {
+        type: 'object',
+        required: ['id'],
+        properties: {
+          id: { type: 'string' },
+        },
+      },
+      execute: async (args) => {
+        const { id } = z.object({ id: z.string().min(1) }).parse(args);
+        await loadLeadsFromSupabase(true);
+        const db = loadDb();
+        const found = findLeadById(db.leads, id);
+        const lead = found && !found.deleted_at ? found : undefined;
+        if (!lead) throw new Error('Lead não encontrado.');
+        const now = new Date().toISOString();
+        lead.deleted_at = now;
+        lead.updated_at = now;
+        lead.history.unshift({
+          at: now,
+          event: 'Lead arquivado (exclusão lógica) via MCP',
+          actor: 'Integração MCP',
+        });
+        persistDb();
+        const sbSave = await upsertLeadToSupabase(lead);
+        if (!sbSave.ok && isSupabaseMode()) {
+          throw new Error(`Falha ao excluir lead no Supabase: ${sbSave.error}`);
+        }
+        logActivity('leads', lead.id, 'exclusao_logica', `Lead arquivado via MCP: ${lead.company_name}`, 'Integração MCP');
+        return { deleted: true, id: lead.id, company_name: lead.company_name };
+      },
+    },
+    {
+      name: 'leads_cleanup_examples',
+      description: 'Identifica e remove todos os leads de exemplo/fictícios da base (sincronizando com o Supabase).',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      execute: async () => {
+        await loadLeadsFromSupabase(true);
+        const db = loadDb();
+        const now = new Date().toISOString();
+        const removed: typeof db.leads = [];
+        for (const lead of db.leads) {
+          if (lead.deleted_at) continue;
+          if (isExampleOrFictitiousLead(lead)) {
+            lead.deleted_at = now;
+            lead.updated_at = now;
+            lead.history.unshift({
+              at: now,
+              event: 'Removido na limpeza de leads de exemplo fictícios via MCP',
+              actor: 'Integração MCP',
+            });
+            removed.push(lead);
+          }
+        }
+        if (removed.length > 0) {
+          persistDb();
+          const sbSave = await upsertLeadsBatchToSupabase(removed);
+          if (!sbSave.ok && isSupabaseMode()) {
+            throw new Error(`Falha ao remover leads de exemplo no Supabase: ${sbSave.error}`);
+          }
+          logActivity(
+            'leads',
+            null,
+            'limpeza_exemplos',
+            `${removed.length} lead(s) de exemplo fictício removido(s) via MCP.`,
+            'Integração MCP',
+          );
+        }
+        return {
+          removed_count: removed.length,
+          removed_names: removed.map((l) => l.company_name),
+        };
+      },
+    },
+    {
+      name: 'leads_delete_all',
+      description: 'Apaga PERMANENTEMENTE todos os leads e registros de consentimento do sistema (Supabase e base local). Exige confirm_text igual a "APAGAR".',
+      inputSchema: {
+        type: 'object',
+        required: ['confirm_text'],
+        properties: {
+          confirm_text: { type: 'string', description: 'Confirmação obrigatória: envie exatamente "APAGAR".' },
+        },
+      },
+      execute: async (args) => {
+        const { confirm_text } = z.object({ confirm_text: z.string().trim() }).parse(args);
+        if (confirm_text.toUpperCase() !== 'APAGAR') {
+          throw new Error('Confirmação inválida. Envie confirm_text: "APAGAR" para apagar todos os leads.');
+        }
+        await loadLeadsFromSupabase(true);
+        const db = loadDb();
+        const previousCount = db.leads.filter((l) => !l.deleted_at).length;
+        const totalStored = db.leads.length;
+
+        const sbDel = await deleteAllLeadsFromSupabase(DEFAULT_COMPANY_ID);
+        if (!sbDel.ok && isSupabaseMode()) {
+          throw new Error(`Falha ao apagar leads no Supabase: ${sbDel.error}`);
+        }
+
+        db.leads = [];
+        db.consents = [];
+        persistDb();
+
+        logActivity(
+          'leads',
+          null,
+          'exclusao_total_leads',
+          `Exclusão total via MCP: ${previousCount} lead(s) ativo(s) (${totalStored} registro(s) no total) removido(s) permanentemente.`,
+          'Integração MCP',
+        );
+        return { deleted_count: previousCount, total_removed: totalStored };
+      },
+    },
+    {
       name: 'prospecting_start_job',
-      description: 'Inicia uma pesquisa de prospecção de empresas reais verificadas via Keenable Search, Parallel MCP, GLM Z.AI ou modo combinado.',
+      description: `Inicia uma prospecção real com leitura de sites/listas públicas e enriquecimento de CNPJ ativo via Receita Federal (BrasilAPI), usando Keenable Search, Parallel MCP, GLM Z.AI ou modo combinado. Aceita max_results = 0 (ilimitado) ou >= 30. Quando city for omitida nos estados cadastrados (${REGISTERED_CITY_STATES.join(', ')}), sorteia automaticamente um município oficial do IBGE.`,
       inputSchema: {
         type: 'object',
         required: ['state', 'niche'],
@@ -599,9 +745,12 @@ function buildTools(): ToolDefinition[] {
           subcategory: { type: 'string' },
           keywords: { type: 'string' },
           segment: { type: 'string', enum: ['food', 'servicos'] },
-          max_results: { type: 'number' },
+          max_results: { type: 'number', description: 'Mínimo 30 ou 0 para ilimitado (padrão 30).' },
           search_depth: { type: 'string', enum: ['basic', 'advanced'] },
           engine: { type: 'string', enum: ['keenable', 'parallel', 'hybrid', 'zai'] },
+          require_phone: { type: 'boolean' },
+          require_website: { type: 'boolean' },
+          require_instagram: { type: 'boolean' },
         },
       },
       execute: async (args) => {
@@ -618,29 +767,272 @@ function buildTools(): ToolDefinition[] {
               .int()
               .refine((v) => v === 0 || v >= 30, 'Use no mínimo 30 ou 0 para ilimitado.')
               .default(30),
-            search_depth: z.enum(['basic', 'advanced']).default('basic'),
+            search_depth: z.enum(['basic', 'advanced']).default('advanced'),
             engine: z.enum(['keenable', 'parallel', 'hybrid', 'zai']).optional(),
+            require_phone: z.boolean().optional().default(false),
+            require_website: z.boolean().optional().default(false),
+            require_instagram: z.boolean().optional().default(false),
           })
           .parse(args);
         const stateUf = input.state.toUpperCase();
-        const city = input.city || pickRandomCityForState(stateUf) || '';
+        let city = input.city;
         if (!city) {
-          throw new Error(
-            `Informe a cidade para ${stateUf} ou use um estado cadastrado (${REGISTERED_CITY_STATES.join(', ')}) para sorteio automático.`,
-          );
+          const stateCities = getCitiesForState(stateUf);
+          if (stateCities.length === 0) {
+            throw new Error(
+              `Informe a cidade para ${stateUf} ou use um estado cadastrado (${REGISTERED_CITY_STATES.join(', ')}) para sorteio automático.`,
+            );
+          }
+          const lastCity = (loadDb().prospect_searches.find((s) => s.state.toUpperCase() === stateUf)?.city || '').toLowerCase();
+          const pool = stateCities.length > 1 ? stateCities.filter((c) => c.toLowerCase() !== lastCity) : stateCities;
+          city = pool[Math.floor(Math.random() * pool.length)] || pickRandomCityForState(stateUf) || stateCities[0];
         }
         const job = await runZaiJob(
           {
             ...input,
             state: stateUf,
             city,
-            require_phone: false,
-            require_website: false,
-            require_instagram: false,
           },
           'Integração MCP',
         );
         return { job };
+      },
+    },
+    {
+      name: 'prospecting_import_candidates',
+      description: 'Importa candidatos verificados de uma pesquisa de prospecção (job_id) para o CRM e Supabase, aplicando barreira anti-fictícios e deduplicação.',
+      inputSchema: {
+        type: 'object',
+        required: ['job_id'],
+        properties: {
+          job_id: { type: 'string' },
+          candidate_temp_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Opcional: IDs (temp_id) específicos. Se omitido, importa todos os candidatos válidos não duplicados do job.',
+          },
+        },
+      },
+      execute: async (args) => {
+        const input = z
+          .object({
+            job_id: z.string().min(1),
+            candidate_temp_ids: z.array(z.string()).optional(),
+          })
+          .parse(args);
+        await loadLeadsFromSupabase(true);
+        const db = loadDb();
+        const job = (db.tavily_jobs || []).find((j) => j.id === input.job_id);
+        if (!job) throw new Error('Pesquisa de prospecção (job_id) não encontrada.');
+
+        const chosenSet = input.candidate_temp_ids && input.candidate_temp_ids.length > 0
+          ? new Set(input.candidate_temp_ids)
+          : null;
+        const selected = job.candidates.filter((c) =>
+          chosenSet ? chosenSet.has(c.temp_id) : !c.duplicate_in_crm && !c.duplicate_in_batch,
+        );
+
+        let imported = 0;
+        let skipped = 0;
+        let rejectedUnverified = 0;
+        const createdLeads: typeof db.leads = [];
+        const now = new Date().toISOString();
+
+        for (const item of selected) {
+          if (
+            isExampleOrFictitiousLead({
+              company_name: item.company_name,
+              source_external_id: item.source_external_id,
+              current_website: item.current_website,
+              source_url: item.source_url,
+            }) ||
+            !isValidPublicSourceUrl(item.source_url || '')
+          ) {
+            rejectedUnverified += 1;
+            continue;
+          }
+          const normPhone = normalizeBrazilianPhone(item.phone || '');
+          const normWa = normalizeBrazilianPhone(item.whatsapp || '');
+          const duplicate = db.leads.some(
+            (l) =>
+              !l.deleted_at &&
+              (l.source_external_id === item.source_external_id ||
+                (l.company_name.toLowerCase() === item.company_name.toLowerCase() &&
+                  l.city.toLowerCase() === item.city.toLowerCase()) ||
+                (normPhone && (normalizeBrazilianPhone(l.phone) === normPhone || normalizeBrazilianPhone(l.whatsapp) === normPhone))),
+          );
+          if (duplicate) {
+            skipped += 1;
+            continue;
+          }
+
+          const scored = computeOpportunityScore({
+            current_website: item.current_website,
+            website_status: item.website_status,
+            has_digital_menu: item.segment === 'food' ? false : null,
+            phone: normPhone,
+            whatsapp: normWa,
+            instagram: item.instagram,
+            segment: item.segment,
+            niche: item.niche,
+          });
+          const sourceLabel = item.source_external_id.startsWith('keenable_')
+            ? 'Keenable Search'
+            : item.source_external_id.startsWith('parallel_')
+              ? 'Parallel MCP'
+              : item.source_external_id.startsWith('zai_')
+                ? 'GLM Z.AI Search'
+                : 'Prospecção MCP';
+
+          const lead = {
+            id: `lead-${crypto.randomUUID().slice(0, 8)}`,
+            company_id: DEFAULT_COMPANY_ID,
+            company_name: item.company_name,
+            contact_name: '',
+            phone: normPhone,
+            whatsapp: normWa,
+            email: (item.email || '').trim().toLowerCase(),
+            address: item.address,
+            neighborhood: item.neighborhood,
+            city: item.city,
+            state: item.state.toUpperCase(),
+            cep: item.cep,
+            niche: item.niche,
+            subcategory: item.subcategory,
+            category: item.segment === 'food' ? 'Alimentação' : 'Serviços',
+            segment: item.segment,
+            current_website: item.current_website,
+            website_status: item.website_status,
+            has_digital_menu: item.segment === 'food' ? false : null,
+            instagram: item.instagram,
+            facebook: item.facebook,
+            source_name: sourceLabel,
+            source_external_id: item.source_external_id,
+            source_url: item.source_url,
+            collected_at: item.collected_at || now,
+            field_sources: item.field_sources,
+            data_quality: item.data_quality,
+            validation_status: 'pendente' as const,
+            status: (isPhoneSuppressed(normWa || normPhone) ? 'nao_contatar' : 'novo') as LeadStatus,
+            opportunity_score: scored.score,
+            score_explanation: scored.explanation,
+            estimated_value: 250,
+            notes: [
+              item.cnpj ? `CNPJ: ${item.cnpj}` : '',
+              item.activity_description ? `Atividade identificada: ${item.activity_description}` : '',
+              `Fonte: ${item.source_url}`,
+            ]
+              .filter(Boolean)
+              .join('\n'),
+            consent_status: 'pendente' as const,
+            consent_origin: 'Aguardando autorização (telefone público não autoriza disparo)',
+            consent_date: null,
+            history: [
+              {
+                at: now,
+                event: `Importado via MCP da pesquisa ${sourceLabel} (fonte verificada · qualidade: ${item.data_quality})`,
+                actor: 'Integração MCP',
+              },
+            ],
+            deleted_at: null,
+            created_at: now,
+            updated_at: now,
+          };
+          db.leads.unshift(lead);
+          createdLeads.push(lead);
+          item.duplicate_in_crm = true;
+          imported += 1;
+        }
+
+        if (createdLeads.length > 0) {
+          job.imported_count += imported;
+          const srch = db.prospect_searches.find((s) => s.id === job.id);
+          if (srch) srch.imported_count = (srch.imported_count || 0) + imported;
+          persistDb();
+          const sbSave = await upsertLeadsBatchToSupabase(createdLeads);
+          if (!sbSave.ok && isSupabaseMode()) {
+            throw new Error(`Falha ao salvar leads importados no Supabase: ${sbSave.error}`);
+          }
+          logActivity(
+            'prospecting',
+            job.id,
+            'importacao_mcp',
+            `${imported} lead(s) real(is) importado(s) via MCP do job ${job.id}.`,
+            'Integração MCP',
+          );
+        }
+
+        return {
+          imported,
+          skipped,
+          rejected_unverified: rejectedUnverified,
+          imported_lead_ids: createdLeads.map((l) => l.id),
+        };
+      },
+    },
+    {
+      name: 'prospecting_list_cities',
+      description: 'Lista os estados com municípios oficiais do IBGE cadastrados (MA, PI, CE, BA, MG, PB, MT, PE), suas cidades ou sorteia uma cidade aleatória.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          state: { type: 'string', description: 'UF opcional (ex.: MA, PI, CE, BA, MG, PB, MT, PE).' },
+          random: { type: 'boolean', description: 'Se true, sorteia uma cidade aleatória do estado informado.' },
+        },
+      },
+      execute: (args) => {
+        const input = z
+          .object({
+            state: z.string().trim().max(2).optional(),
+            random: z.boolean().optional().default(false),
+          })
+          .parse(args);
+        if (!input.state) {
+          return {
+            registered_states: REGISTERED_CITY_STATES.map((uf) => ({
+              state: uf,
+              cities_count: getCitiesForState(uf).length,
+            })),
+          };
+        }
+        const uf = input.state.toUpperCase();
+        const cities = getCitiesForState(uf);
+        if (cities.length === 0) {
+          throw new Error(`Estado ${uf} não possui lista cadastrada. Disponíveis: ${REGISTERED_CITY_STATES.join(', ')}.`);
+        }
+        if (input.random) {
+          return { state: uf, random_city: pickRandomCityForState(uf), total: cities.length };
+        }
+        return { state: uf, total: cities.length, cities };
+      },
+    },
+    {
+      name: 'prospecting_engines_status',
+      description: 'Consulta o status (sem expor chaves) dos motores de busca e extração da prospecção: Keenable, Parallel MCP, NVIDIA NIM, HAL-X, AI Sense e GLM Z.AI.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      execute: () => ({
+        engines: getProspectingEnginesPublicStatus(),
+        zai: getZaiPublicStatus(),
+      }),
+    },
+    {
+      name: 'prospecting_test_engine',
+      description: 'Testa a conectividade real de um motor de prospecção (keenable, parallel, nvidia, halx ou zai).',
+      inputSchema: {
+        type: 'object',
+        required: ['target'],
+        properties: {
+          target: { type: 'string', enum: ['keenable', 'parallel', 'nvidia', 'halx', 'zai'] },
+        },
+      },
+      execute: async (args) => {
+        const { target } = z
+          .object({ target: z.enum(['keenable', 'parallel', 'nvidia', 'halx', 'zai']) })
+          .parse(args);
+        if (target === 'zai') {
+          return testZaiConnection();
+        }
+        return testProspectingEngine(target);
       },
     },
     {
