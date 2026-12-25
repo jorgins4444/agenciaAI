@@ -22,7 +22,14 @@ import type { DashboardPayload, NavSectionId, UserProfile } from './types/domain
 
 function detectDemoSlug(): string | null {
   if (typeof window === 'undefined') return null;
-  const match = window.location.pathname.match(/^\/demo\/([a-z0-9-]+)\/?$/i);
+  const decodedPath = (() => {
+    try {
+      return decodeURIComponent(window.location.pathname);
+    } catch {
+      return window.location.pathname;
+    }
+  })();
+  const match = decodedPath.match(/^\/(?:demonstracao|demonstração|demo)\/([a-z0-9-]+)\/?$/i);
   return match ? match[1] : null;
 }
 
@@ -131,8 +138,25 @@ export default function App() {
     };
   }, [user, activeSection, fetchDashboard]);
 
-  const handleOpenPublicDemo = (slug: string) => {
-    window.history.pushState({}, '', `/demo/${slug}`);
+  const handleOpenPublicDemo = (slug: string, publicUrl?: string) => {
+    let targetPath = `/demonstracao/${slug}`;
+    if (publicUrl) {
+      if (publicUrl.startsWith('/')) {
+        targetPath = publicUrl;
+      } else {
+        try {
+          const parsed = new URL(publicUrl);
+          if (parsed.origin === window.location.origin) {
+            targetPath = parsed.pathname;
+          } else {
+            targetPath = parsed.pathname || `/demonstracao/${slug}`;
+          }
+        } catch {
+          targetPath = `/demonstracao/${slug}`;
+        }
+      }
+    }
+    window.history.pushState({}, '', targetPath);
     setPublicDemoSlug(slug);
   };
 

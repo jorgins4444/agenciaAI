@@ -22,6 +22,7 @@ import {
   sortWhatsAppTemplates,
 } from './whatsappTemplates.ts';
 import { normalizeBrazilianPhone } from './tavilyService.ts';
+import { buildDemoPublicUrl } from './demoUrl.ts';
 import { getZaiPublicStatus, runZaiJob, testZaiConnection } from './zaiService.ts';
 import {
   getProspectingEnginesPublicStatus,
@@ -1117,35 +1118,147 @@ function buildTools(): ToolDefinition[] {
     },
     {
       name: 'demos_list',
-      description: 'Lista os sites demonstrativos criados para leads.',
-      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-      execute: () => ({ demonstrations: loadDb().demonstrations }),
+      description: 'Lista os sites demonstrativos criados para leads (com filtros opcionais por lead_id e status).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          lead_id: { type: 'string' },
+          status: { type: 'string', enum: ['rascunho', 'publicada', 'aprovada', 'ajustes_solicitados', 'expirada'] },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const input = z
+          .object({
+            lead_id: z.string().optional(),
+            status: z.enum(['rascunho', 'publicada', 'aprovada', 'ajustes_solicitados', 'expirada']).optional(),
+          })
+          .parse(args || {});
+        let list = loadDb().demonstrations;
+        if (input.lead_id) list = list.filter((d) => d.lead_id === input.lead_id);
+        if (input.status) list = list.filter((d) => d.status === input.status);
+        return { total: list.length, demonstrations: list };
+      },
+    },
+    {
+      name: 'demos_get',
+      description: 'Busca uma demonstração específica pelo id, slug ou lead_id.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          slug: { type: 'string' },
+          lead_id: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const input = z
+          .object({
+            id: z.string().optional(),
+            slug: z.string().optional(),
+            lead_id: z.string().optional(),
+          })
+          .parse(args || {});
+        const db = loadDb();
+        const demo = input.id
+          ? db.demonstrations.find((d) => d.id === input.id)
+          : input.slug
+            ? db.demonstrations.find((d) => d.slug === input.slug)
+            : input.lead_id
+              ? db.demonstrations.find((d) => d.lead_id === input.lead_id && d.status !== 'expirada') ||
+                db.demonstrations.find((d) => d.lead_id === input.lead_id)
+              : undefined;
+        if (!demo) throw new Error('Demonstração não encontrada.');
+        return { demonstration: demo };
+      },
     },
     {
       name: 'demos_generate',
-      description: 'Gera uma demonstração personalizada de site para um lead existente.',
+      description:
+        'Cria e salva autonomamente no sistema uma demonstração personalizada completa para um lead existente (no padrão configurado em Domínio padrão das demonstrações).',
       inputSchema: {
         type: 'object',
         required: ['lead_id'],
         properties: {
           lead_id: { type: 'string' },
           template_id: { type: 'string' },
+          title: { type: 'string' },
+          headline: { type: 'string' },
+          subheadline: { type: 'string' },
+          about: { type: 'string' },
+          hours: { type: 'string' },
+          address: { type: 'string' },
+          whatsapp: { type: 'string' },
+          cta_label: { type: 'string' },
+          accent_color: { type: 'string' },
+          cover_image_url: { type: 'string' },
+          valid_days: { type: 'integer', minimum: 1, maximum: 180 },
+          status: { type: 'string', enum: ['rascunho', 'publicada', 'aprovada', 'ajustes_solicitados', 'expirada'] },
+          force_new: { type: 'boolean', description: 'Se false, reaproveita demo ativa existente para o lead (padrão true).' },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              required: ['name'],
+              properties: {
+                name: { type: 'string' },
+                description: { type: 'string' },
+                priceLabel: { type: 'string' },
+              },
+            },
+          },
         },
+        additionalProperties: false,
       },
       execute: (args) => {
         const input = z
-          .object({ lead_id: z.string().min(1), template_id: z.string().optional() })
+          .object({
+            lead_id: z.string().min(1),
+            template_id: z.string().optional(),
+            title: z.string().trim().max(140).optional(),
+            headline: z.string().trim().max(180).optional(),
+            subheadline: z.string().trim().max(280).optional(),
+            about: z.string().trim().max(600).optional(),
+            hours: z.string().trim().max(160).optional(),
+            address: z.string().trim().max(200).optional(),
+            whatsapp: z.string().trim().max(40).optional(),
+            cta_label: z.string().trim().max(60).optional(),
+            accent_color: z.string().trim().regex(/^#[0-9a-f]{3,8}$/i).optional(),
+            cover_image_url: z.string().url().optional(),
+            valid_days: z.number().int().min(1).max(180).default(30),
+            status: z.enum(['rascunho', 'publicada', 'aprovada', 'ajustes_solicitados', 'expirada']).default('publicada'),
+            force_new: z.boolean().default(true),
+            items: z
+              .array(
+                z.object({
+                  name: z.string().trim().min(1).max(120),
+                  description: z.string().trim().max(260).default(''),
+                  priceLabel: z.string().trim().max(60).default('A confirmar'),
+                }),
+              )
+              .max(30)
+              .optional(),
+          })
           .parse(args);
         const db = loadDb();
         const lead = db.leads.find((l) => l.id === input.lead_id && !l.deleted_at);
         if (!lead) throw new Error('Lead não encontrado.');
+        if (!input.force_new) {
+          const existing = db.demonstrations.find((d) => d.lead_id === lead.id && d.status !== 'expirada');
+          if (existing) return { demonstration: existing, reused: true };
+        }
         const template =
           db.templates.find((t) => t.id === input.template_id) ||
           db.templates.find((t) => t.niche.toLowerCase() === lead.niche.toLowerCase()) ||
+          db.templates.find((t) => t.segment === lead.segment) ||
           db.templates[0];
         if (!template) throw new Error('Nenhum template disponível.');
         const now = new Date().toISOString();
-        const slug = `${createSlug(lead.company_name)}-${crypto.randomUUID().slice(0, 4)}`;
+        const baseSlug = createSlug(lead.company_name) || 'empresa';
+        const slug = db.demonstrations.some((d) => d.slug === baseSlug)
+          ? `${baseSlug}-${crypto.randomUUID().slice(0, 4)}`
+          : baseSlug;
         const demo = {
           id: `demo-${crypto.randomUUID().slice(0, 8)}`,
           lead_id: lead.id,
@@ -1155,34 +1268,166 @@ function buildTools(): ToolDefinition[] {
           niche: lead.niche,
           segment: lead.segment,
           slug,
-          public_url: `/demo/${slug}`,
-          title: `${lead.company_name} — Demonstração`,
-          status: 'publicada' as const,
+          public_url: buildDemoPublicUrl(db.system_settings.default_demo_domain, slug, process.env.APP_URL || ''),
+          title: input.title || `${lead.company_name} — Demonstração`,
+          status: input.status,
           noindex: true,
           unofficial_notice: true,
-          accent_color: template.accent_color,
-          cover_image_url: template.cover_image_url || null,
+          accent_color: input.accent_color || template.accent_color,
+          cover_image_url: input.cover_image_url ?? template.cover_image_url ?? null,
           content: {
-            headline: template.headline.replace('{empresa}', lead.company_name),
-            subheadline: template.subheadline,
-            about: `Prévia demonstrativa desenvolvida para ${lead.company_name} em ${lead.city}/${lead.state}.`,
-            hours: 'Seg a Sáb • 09h às 20h',
-            address: lead.address || `${lead.city}/${lead.state}`,
-            whatsapp: lead.whatsapp || lead.phone || '',
-            cta_label: 'Falar no WhatsApp',
-            items: template.offerings,
+            headline: input.headline || template.headline.replace('{empresa}', lead.company_name),
+            subheadline: input.subheadline || template.subheadline,
+            about:
+              input.about ||
+              `Prévia demonstrativa desenvolvida para ${lead.company_name} em ${lead.city}/${lead.state}.`,
+            hours: input.hours || 'A confirmar com o responsável',
+            address: input.address || lead.address || `${lead.city}/${lead.state}`,
+            whatsapp: input.whatsapp || lead.whatsapp || lead.phone || '',
+            cta_label: input.cta_label || 'Falar no WhatsApp',
+            items: input.items && input.items.length > 0 ? input.items : template.offerings,
           },
           client_feedback: '',
-          expires_at: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-          approved_at: null,
+          expires_at: new Date(Date.now() + input.valid_days * 24 * 60 * 60 * 1000).toISOString(),
+          approved_at: input.status === 'aprovada' ? now : null,
           created_at: now,
           updated_at: now,
         };
         db.demonstrations.unshift(demo);
         lead.status = 'demo_criada';
         lead.updated_at = now;
+        lead.history.unshift({
+          at: now,
+          event: `Demonstração criada via MCP (${demo.public_url})`,
+          actor: 'mcp',
+        });
         persistDb();
+        logActivity('demonstrations', demo.id, 'geracao_mcp', `Demonstração criada via MCP para ${lead.company_name}`, 'mcp');
+        return { demonstration: demo, reused: false };
+      },
+    },
+    {
+      name: 'demos_update',
+      description:
+        'Edita autonomamente qualquer campo de uma demonstração salva (título, headline, subtítulo, itens, cor, horários, endereço, WhatsApp, CTA, validade, status ou feedback).',
+      inputSchema: {
+        type: 'object',
+        required: ['id'],
+        properties: {
+          id: { type: 'string' },
+          title: { type: 'string' },
+          headline: { type: 'string' },
+          subheadline: { type: 'string' },
+          about: { type: 'string' },
+          hours: { type: 'string' },
+          address: { type: 'string' },
+          whatsapp: { type: 'string' },
+          cta_label: { type: 'string' },
+          accent_color: { type: 'string' },
+          cover_image_url: { type: 'string' },
+          status: { type: 'string', enum: ['rascunho', 'publicada', 'aprovada', 'ajustes_solicitados', 'expirada'] },
+          client_feedback: { type: 'string' },
+          valid_days: { type: 'integer', minimum: 1, maximum: 180 },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              required: ['name'],
+              properties: {
+                name: { type: 'string' },
+                description: { type: 'string' },
+                priceLabel: { type: 'string' },
+              },
+            },
+          },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const input = z
+          .object({
+            id: z.string().min(1),
+            title: z.string().trim().max(140).optional(),
+            headline: z.string().trim().max(180).optional(),
+            subheadline: z.string().trim().max(280).optional(),
+            about: z.string().trim().max(600).optional(),
+            hours: z.string().trim().max(160).optional(),
+            address: z.string().trim().max(200).optional(),
+            whatsapp: z.string().trim().max(40).optional(),
+            cta_label: z.string().trim().max(60).optional(),
+            accent_color: z.string().trim().regex(/^#[0-9a-f]{3,8}$/i).optional(),
+            cover_image_url: z.string().url().optional(),
+            status: z.enum(['rascunho', 'publicada', 'aprovada', 'ajustes_solicitados', 'expirada']).optional(),
+            client_feedback: z.string().trim().max(1000).optional(),
+            valid_days: z.number().int().min(1).max(180).optional(),
+            items: z
+              .array(
+                z.object({
+                  name: z.string().trim().min(1).max(120),
+                  description: z.string().trim().max(260).default(''),
+                  priceLabel: z.string().trim().max(60).default('A confirmar'),
+                }),
+              )
+              .max(30)
+              .optional(),
+          })
+          .parse(args);
+        const db = loadDb();
+        const demo = db.demonstrations.find((d) => d.id === input.id || d.slug === input.id);
+        if (!demo) throw new Error('Demonstração não encontrada.');
+        const now = new Date().toISOString();
+        if (input.title !== undefined) demo.title = input.title;
+        if (input.status !== undefined) {
+          demo.status = input.status;
+          if (input.status === 'aprovada') demo.approved_at = now;
+        }
+        if (input.accent_color !== undefined) demo.accent_color = input.accent_color;
+        if (input.cover_image_url !== undefined) demo.cover_image_url = input.cover_image_url;
+        if (input.headline !== undefined) demo.content.headline = input.headline;
+        if (input.subheadline !== undefined) demo.content.subheadline = input.subheadline;
+        if (input.about !== undefined) demo.content.about = input.about;
+        if (input.hours !== undefined) demo.content.hours = input.hours;
+        if (input.address !== undefined) demo.content.address = input.address;
+        if (input.whatsapp !== undefined) demo.content.whatsapp = input.whatsapp;
+        if (input.cta_label !== undefined) demo.content.cta_label = input.cta_label;
+        if (input.items !== undefined) demo.content.items = input.items;
+        if (input.client_feedback !== undefined) demo.client_feedback = input.client_feedback;
+        if (input.valid_days !== undefined) {
+          demo.expires_at = new Date(Date.now() + input.valid_days * 24 * 60 * 60 * 1000).toISOString();
+        }
+        demo.updated_at = now;
+        const lead = db.leads.find((l) => l.id === demo.lead_id);
+        if (lead) {
+          lead.updated_at = now;
+          lead.history.unshift({
+            at: now,
+            event: `Demonstração atualizada via MCP (${demo.public_url})`,
+            actor: 'mcp',
+          });
+        }
+        persistDb();
+        logActivity('demonstrations', demo.id, 'edicao_mcp', `Demonstração ${demo.slug} atualizada via MCP`, 'mcp');
         return { demonstration: demo };
+      },
+    },
+    {
+      name: 'demos_delete',
+      description: 'Remove uma demonstração salva pelo id ou slug.',
+      inputSchema: {
+        type: 'object',
+        required: ['id'],
+        properties: { id: { type: 'string' } },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const { id } = z.object({ id: z.string().min(1) }).parse(args);
+        const db = loadDb();
+        const target = db.demonstrations.find((d) => d.id === id || d.slug === id);
+        if (!target) throw new Error('Demonstração não encontrada.');
+        db.demonstrations = db.demonstrations.filter((d) => d.id !== target.id);
+        persistDb();
+        logActivity('demonstrations', target.id, 'exclusao_mcp', `Demonstração ${target.slug} excluída via MCP`, 'mcp');
+        return { ok: true, deleted_id: target.id, deleted_slug: target.slug };
       },
     },
     {

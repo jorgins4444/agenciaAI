@@ -5,7 +5,7 @@ import { formatDateBR } from '../lib/formatters';
 import type { Demonstration, Lead, SiteTemplate } from '../types/domain';
 
 interface DemosViewProps {
-  onOpenPublicDemo: (slug: string) => void;
+  onOpenPublicDemo: (slug: string, publicUrl?: string) => void;
   onDataChanged: () => void;
 }
 
@@ -179,7 +179,7 @@ export const DemosView: React.FC<DemosViewProps> = ({ onOpenPublicDemo, onDataCh
               <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-white/[0.06]">
                 <button
                   type="button"
-                  onClick={() => onOpenPublicDemo(demo.slug)}
+                  onClick={() => onOpenPublicDemo(demo.slug, demo.public_url)}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-medium cursor-pointer"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />

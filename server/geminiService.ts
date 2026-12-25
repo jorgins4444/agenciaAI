@@ -15,6 +15,7 @@ import {
   persistDb,
 } from './store.ts';
 import { enqueueTavilyJob, normalizeBrazilianPhone } from './tavilyService.ts';
+import { buildDemoPublicUrl } from './demoUrl.ts';
 import { formatTemplatesForAgentPrompt } from './whatsappTemplates.ts';
 
 const DEPRECATED_MODELS = new Set([
@@ -170,13 +171,75 @@ export const GEMINI_AGENT_TOOLS = [
   {
     type: 'function' as const,
     name: 'create_demonstration',
-    description: 'Cria uma página demonstrativa real não indexada para um lead usando o template compatível.',
+    description:
+      'Cria e salva autonomamente uma página demonstrativa real não indexada para um lead no sistema (usando o domínio padrão das demonstrações configurado). Use livremente ao abordar ou vender para uma empresa que ainda não tem demo, personalizando texto, itens e cores com dados reais do cliente.',
     parameters: {
       type: 'object',
       properties: {
         lead_id: { type: 'string', description: 'ID do lead.' },
+        template_id: { type: 'string', description: 'ID de um template específico (opcional; se omitido escolhe pelo nicho/segmento).' },
+        title: { type: 'string', description: 'Título da página demonstrativa.' },
+        headline: { type: 'string', description: 'Chamada principal personalizada para a empresa.' },
+        subheadline: { type: 'string', description: 'Subtítulo persuasivo e objetivo.' },
+        about: { type: 'string', description: 'Descrição curta da empresa baseada em dados confirmados.' },
+        hours: { type: 'string', description: 'Horário de funcionamento (se confirmado).' },
+        address: { type: 'string', description: 'Endereço da empresa.' },
+        whatsapp: { type: 'string', description: 'WhatsApp comercial da empresa.' },
+        cta_label: { type: 'string', description: 'Texto do botão principal (CTA).' },
+        accent_color: { type: 'string', description: 'Cor hexadecimal principal (ex.: #4F6BFF).' },
+        valid_days: { type: 'number', description: 'Validade da prévia em dias (1 a 90; padrão 14).' },
+        force_new: { type: 'boolean', description: 'Se true, cria uma nova demonstração mesmo se já existir uma ativa.' },
+        items: {
+          type: 'array',
+          description: 'Lista opcional de produtos/serviços exibidos na prévia.',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              description: { type: 'string' },
+              priceLabel: { type: 'string' },
+            },
+            required: ['name'],
+          },
+        },
       },
       required: ['lead_id'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'update_demonstration',
+    description:
+      'Atualiza e salva autonomamente uma demonstração já existente (conteúdo, headline, itens, cores, horários, status ou feedback) usando demo_id ou lead_id.',
+    parameters: {
+      type: 'object',
+      properties: {
+        demo_id: { type: 'string', description: 'ID da demonstração.' },
+        lead_id: { type: 'string', description: 'ID do lead (atualiza a demonstração ativa mais recente desse lead).' },
+        title: { type: 'string' },
+        headline: { type: 'string' },
+        subheadline: { type: 'string' },
+        about: { type: 'string' },
+        hours: { type: 'string' },
+        address: { type: 'string' },
+        whatsapp: { type: 'string' },
+        cta_label: { type: 'string' },
+        accent_color: { type: 'string' },
+        status: { type: 'string', description: 'rascunho, publicada, aprovada, ajustes_solicitados ou expirada.' },
+        client_feedback: { type: 'string' },
+        items: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              description: { type: 'string' },
+              priceLabel: { type: 'string' },
+            },
+            required: ['name'],
+          },
+        },
+      },
     },
   },
   {
@@ -452,24 +515,65 @@ export async function executeAgentTool(
       case 'create_demonstration': {
         const lead = getScopedLead(String(args.lead_id || ''), ctx.companyId);
         if (!lead) return { ok: false, result: { error: 'Lead não encontrado.' }, summary: 'Lead inexistente' };
-        const existing = db.demonstrations.find((d) => d.lead_id === lead.id && d.status !== 'expirada');
-        if (existing) {
-          return {
-            ok: true,
-            result: { demo_id: existing.id, public_url: existing.public_url, reused: true },
-            summary: `Demo existente reutilizada: ${existing.slug}`,
-          };
+        const forceNew = args.force_new === true;
+        if (!forceNew) {
+          const existing = db.demonstrations.find((d) => d.lead_id === lead.id && d.status !== 'expirada');
+          if (existing) {
+            return {
+              ok: true,
+              result: {
+                demo_id: existing.id,
+                slug: existing.slug,
+                public_url: existing.public_url,
+                reused: true,
+                note: 'Já existe demonstração ativa para este lead. Use update_demonstration para personalizá-la ou create_demonstration com force_new=true.',
+              },
+              summary: `Demo existente reutilizada: ${existing.slug}`,
+            };
+          }
         }
+        const requestedTplId = String(args.template_id || '').trim();
         const tpl =
+          (requestedTplId ? db.templates.find((t) => t.id === requestedTplId) : undefined) ||
           db.templates.find((t) => t.niche.toLowerCase() === lead.niche.toLowerCase()) ||
           db.templates.find((t) => t.segment === lead.segment) ||
           db.templates[0];
         if (!tpl) {
           return { ok: false, result: { error: 'Nenhum template disponível.' }, summary: 'Sem template' };
         }
-        const slug = `${createSlug(lead.company_name)}-${crypto.randomUUID().slice(0, 4)}`;
-        const baseUrl = process.env.APP_URL || '';
-        const publicUrl = baseUrl ? `${baseUrl.replace(/\/$/, '')}/demo/${slug}` : `/demo/${slug}`;
+        const baseSlug = createSlug(lead.company_name) || 'empresa';
+        const slug = db.demonstrations.some((d) => d.slug === baseSlug)
+          ? `${baseSlug}-${crypto.randomUUID().slice(0, 4)}`
+          : baseSlug;
+        const publicUrl = buildDemoPublicUrl(
+          db.system_settings.default_demo_domain,
+          slug,
+          process.env.APP_URL || '',
+        );
+        const validDaysRaw = Number(args.valid_days);
+        const validDays =
+          Number.isFinite(validDaysRaw) && validDaysRaw >= 1 && validDaysRaw <= 90
+            ? Math.round(validDaysRaw)
+            : 14;
+        const rawItems = Array.isArray(args.items) ? args.items : null;
+        const items =
+          rawItems && rawItems.length > 0
+            ? rawItems
+                .slice(0, 20)
+                .map((it) => {
+                  const row = it as Record<string, unknown>;
+                  return {
+                    name: String(row.name || '').trim().slice(0, 120),
+                    description: String(row.description || '').trim().slice(0, 260),
+                    priceLabel: String(row.priceLabel || 'A confirmar').trim().slice(0, 60),
+                  };
+                })
+                .filter((it) => it.name.length > 0)
+            : tpl.offerings;
+        const accentColor =
+          typeof args.accent_color === 'string' && /^#[0-9a-f]{3,8}$/i.test(args.accent_color.trim())
+            ? args.accent_color.trim()
+            : tpl.accent_color;
         const demo = {
           id: `demo-${crypto.randomUUID().slice(0, 8)}`,
           lead_id: lead.id,
@@ -480,24 +584,30 @@ export async function executeAgentTool(
           segment: lead.segment,
           slug,
           public_url: publicUrl,
-          title: `Demonstração — ${lead.company_name}`,
+          title: String(args.title || '').trim().slice(0, 140) || `Demonstração — ${lead.company_name}`,
           status: 'publicada' as const,
           noindex: true,
           unofficial_notice: true,
-          accent_color: tpl.accent_color,
+          accent_color: accentColor,
           cover_image_url: tpl.cover_image_url,
           content: {
-            headline: `${lead.company_name} — ${tpl.headline}`,
-            subheadline: tpl.subheadline,
-            about: `Prévia ilustrativa preparada para ${lead.company_name} em ${lead.city}/${lead.state}.`,
-            hours: 'Horário comercial a confirmar com o estabelecimento',
-            address: lead.address || `${lead.city}/${lead.state}`,
-            whatsapp: lead.whatsapp || '',
-            cta_label: lead.segment === 'food' ? 'Ver cardápio e pedir' : 'Solicitar atendimento',
-            items: tpl.offerings,
+            headline:
+              String(args.headline || '').trim().slice(0, 180) ||
+              `${lead.company_name} — ${tpl.headline}`,
+            subheadline: String(args.subheadline || '').trim().slice(0, 280) || tpl.subheadline,
+            about:
+              String(args.about || '').trim().slice(0, 600) ||
+              `Prévia ilustrativa preparada para ${lead.company_name} em ${lead.city}/${lead.state}.`,
+            hours: String(args.hours || '').trim().slice(0, 160) || 'Horário comercial a confirmar com o estabelecimento',
+            address: String(args.address || '').trim().slice(0, 200) || lead.address || `${lead.city}/${lead.state}`,
+            whatsapp: String(args.whatsapp || '').trim().slice(0, 40) || lead.whatsapp || lead.phone || '',
+            cta_label:
+              String(args.cta_label || '').trim().slice(0, 60) ||
+              (lead.segment === 'food' ? 'Ver cardápio e pedir' : 'Solicitar atendimento'),
+            items: items.length > 0 ? items : tpl.offerings,
           },
           client_feedback: '',
-          expires_at: new Date(Date.now() + 14 * 86_400_000).toISOString(),
+          expires_at: new Date(Date.now() + validDays * 86_400_000).toISOString(),
           approved_at: null,
           created_at: now,
           updated_at: now,
@@ -505,12 +615,85 @@ export async function executeAgentTool(
         db.demonstrations.unshift(demo);
         lead.status = 'demo_criada';
         lead.updated_at = now;
+        lead.history.unshift({
+          at: now,
+          event: `Demonstração criada autonomamente pela IA (${demo.public_url})`,
+          actor: ctx.actor,
+        });
         persistDb();
-        logActivity('demos', demo.id, 'criacao_ia', `Demonstração criada pelo agente Gemini para ${lead.company_name}`, ctx.actor);
+        logActivity('demos', demo.id, 'criacao_ia', `Demonstração criada autonomamente pelo agente Gemini para ${lead.company_name}`, ctx.actor);
         return {
           ok: true,
-          result: { demo_id: demo.id, slug: demo.slug, public_url: demo.public_url },
+          result: { demo_id: demo.id, slug: demo.slug, public_url: demo.public_url, reused: false },
           summary: `Demo criada: ${demo.slug}`,
+        };
+      }
+
+      case 'update_demonstration': {
+        const demoId = String(args.demo_id || '').trim();
+        const leadId = String(args.lead_id || '').trim();
+        const demo = demoId
+          ? db.demonstrations.find((d) => d.id === demoId)
+          : leadId
+            ? db.demonstrations.find((d) => d.lead_id === leadId && d.status !== 'expirada') ||
+              db.demonstrations.find((d) => d.lead_id === leadId)
+            : undefined;
+        if (!demo) {
+          return {
+            ok: false,
+            result: { error: 'Demonstração não encontrada. Use create_demonstration para criar uma nova.' },
+            summary: 'Demo inexistente',
+          };
+        }
+        const allowedStatuses = new Set(['rascunho', 'publicada', 'aprovada', 'ajustes_solicitados', 'expirada']);
+        if (typeof args.status === 'string' && allowedStatuses.has(args.status)) {
+          demo.status = args.status as typeof demo.status;
+          if (args.status === 'aprovada') demo.approved_at = now;
+        }
+        if (typeof args.title === 'string' && args.title.trim()) demo.title = args.title.trim().slice(0, 140);
+        if (typeof args.headline === 'string' && args.headline.trim()) demo.content.headline = args.headline.trim().slice(0, 180);
+        if (typeof args.subheadline === 'string' && args.subheadline.trim()) demo.content.subheadline = args.subheadline.trim().slice(0, 280);
+        if (typeof args.about === 'string' && args.about.trim()) demo.content.about = args.about.trim().slice(0, 600);
+        if (typeof args.hours === 'string' && args.hours.trim()) demo.content.hours = args.hours.trim().slice(0, 160);
+        if (typeof args.address === 'string' && args.address.trim()) demo.content.address = args.address.trim().slice(0, 200);
+        if (typeof args.whatsapp === 'string' && args.whatsapp.trim()) demo.content.whatsapp = args.whatsapp.trim().slice(0, 40);
+        if (typeof args.cta_label === 'string' && args.cta_label.trim()) demo.content.cta_label = args.cta_label.trim().slice(0, 60);
+        if (typeof args.accent_color === 'string' && /^#[0-9a-f]{3,8}$/i.test(args.accent_color.trim())) {
+          demo.accent_color = args.accent_color.trim();
+        }
+        if (typeof args.client_feedback === 'string') {
+          demo.client_feedback = args.client_feedback.trim().slice(0, 1000);
+        }
+        if (Array.isArray(args.items) && args.items.length > 0) {
+          const parsedItems = args.items
+            .slice(0, 20)
+            .map((it) => {
+              const row = it as Record<string, unknown>;
+              return {
+                name: String(row.name || '').trim().slice(0, 120),
+                description: String(row.description || '').trim().slice(0, 260),
+                priceLabel: String(row.priceLabel || 'A confirmar').trim().slice(0, 60),
+              };
+            })
+            .filter((it) => it.name.length > 0);
+          if (parsedItems.length > 0) demo.content.items = parsedItems;
+        }
+        demo.updated_at = now;
+        const lead = db.leads.find((l) => l.id === demo.lead_id);
+        if (lead) {
+          lead.updated_at = now;
+          lead.history.unshift({
+            at: now,
+            event: `Demonstração atualizada autonomamente pela IA (${demo.public_url})`,
+            actor: ctx.actor,
+          });
+        }
+        persistDb();
+        logActivity('demos', demo.id, 'edicao_ia', `Demonstração ${demo.slug} atualizada pelo agente Gemini`, ctx.actor);
+        return {
+          ok: true,
+          result: { demo_id: demo.id, slug: demo.slug, public_url: demo.public_url, status: demo.status },
+          summary: `Demo atualizada: ${demo.slug}`,
         };
       }
 
@@ -523,13 +706,17 @@ export async function executeAgentTool(
         if (!demo) {
           return {
             ok: true,
-            result: { available: false, message: 'Nenhuma demonstração publicada para este lead ainda.' },
+            result: {
+              available: false,
+              message:
+                'Nenhuma demonstração publicada para este lead ainda. Você tem autonomia total para criar e salvar uma agora usando create_demonstration.',
+            },
             summary: 'Sem demo publicada',
           };
         }
         return {
           ok: true,
-          result: { available: true, public_url: demo.public_url, title: demo.title, status: demo.status },
+          result: { available: true, demo_id: demo.id, public_url: demo.public_url, title: demo.title, status: demo.status },
           summary: `Link real: ${demo.public_url}`,
         };
       }
@@ -791,7 +978,8 @@ export const GeminiService = {
       `- Manutenção opcional: R$ ${agent.maintenance_price.toFixed(2)}/mês`,
       `- Desconto máximo autorizado: ${agent.max_discount_pct}%`,
       `Regras inegociáveis: ${agent.rules.join(' | ')}`,
-      '- Nunca invente links de demonstração: consulte sempre get_demonstration_url ou create_demonstration.',
+      '- Nunca invente links de demonstração: consulte sempre get_demonstration_url ou crie/personalize uma demonstração real.',
+      '- Autonomia total em demonstrações: sempre que estiver abordando, apresentando ou vendendo para uma empresa (lead) que ainda não tenha prévia — ou quando o cliente pedir ajustes — você tem autonomia total para criar, personalizar com os dados reais da empresa e salvar a demonstração no sistema usando create_demonstration ou update_demonstration, sem precisar pedir permissão interna. Depois envie exatamente o public_url retornado.',
       '- Nunca confirme pagamento sem validação do sistema financeiro.',
       '- Nunca prometa descontos ou recursos não autorizados.',
       '- Respeite opt-out imediato (SAIR, PARAR, CANCELAR) e nunca insista após recusa.',

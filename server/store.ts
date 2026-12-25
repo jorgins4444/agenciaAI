@@ -320,7 +320,7 @@ function buildInitialDb(): AgencyDatabase {
       agency_name: 'Agência Digital IA',
       timezone: 'America/Sao_Paulo',
       currency: 'BRL',
-      default_demo_domain: 'demo.suaagencia.com.br',
+      default_demo_domain: '',
       whatsapp_business_number: '',
       payment_provider_name: 'Gateway compatível via webhook HMAC',
     },

@@ -988,7 +988,7 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
           leadInfo,
           `Histórico recente:\n${recentMsgs}`,
           `Nova mensagem do cliente: "${textBody}"`,
-          'Responda de forma natural, educada, consultiva e objetiva em português brasileiro. Se necessário, use as ferramentas (get_product_pricing, get_demonstration_url, update_sales_stage, request_human_handoff). Retorne apenas o texto final a enviar ao cliente.',
+          'Responda de forma natural, educada, consultiva e objetiva em português brasileiro. Se necessário, use as ferramentas (get_product_pricing, get_demonstration_url, create_demonstration, update_demonstration, update_sales_stage, request_human_handoff). Você tem autonomia total para criar, personalizar e salvar uma demonstração real para a empresa quando fizer sentido na venda. Retorne apenas o texto final a enviar ao cliente.',
         ].join('\n\n');
 
         const aiRes = await GeminiService.run({
@@ -999,7 +999,7 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
           leadId: conv.lead_id || null,
           conversationId: conv.id,
           enableTools: true,
-          maxToolTurns: 3,
+          maxToolTurns: 4,
           sendWhatsApp: async (cId, t, s) => {
             const r = await sendWhatsAppMessage({ companyId, conversationId: cId, senderType: s, body: t });
             return { ok: r.ok, error: r.error, delivery_status: r.delivery_status };

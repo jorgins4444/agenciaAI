@@ -531,7 +531,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
     const company = activeLead?.company_name || activeConv?.lead_name || '';
     const city = activeLead ? `${activeLead.city}/${activeLead.state}` : '';
     const niche = activeLead?.niche || activeConv?.niche || '';
-    const demoUrl = activeDemo ? `${window.location.origin}${activeDemo.public_url}` : '';
+    const demoUrl = activeDemo
+      ? /^https?:\/\//i.test(activeDemo.public_url)
+        ? activeDemo.public_url
+        : `${window.location.origin}${activeDemo.public_url}`
+      : '';
     const proposalVal = activeProposal ? formatBRL(activeProposal.total_initial || activeProposal.setup_fee) : '';
     const hostingVal = activeProposal ? formatBRL(activeProposal.hosting_fee) : '';
     let filled = tpl.body_text;

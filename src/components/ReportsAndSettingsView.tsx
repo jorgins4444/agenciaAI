@@ -112,7 +112,9 @@ export const SettingsView: React.FC = () => {
   const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null);
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [agencyName, setAgencyName] = useState('Agência Digital IA');
-  const [demoDomain, setDemoDomain] = useState('demo.suaagencia.com.br');
+  const currentDefaultDemoBase =
+    typeof window !== 'undefined' ? `${window.location.origin}/demonstracao` : '/demonstracao';
+  const [demoDomain, setDemoDomain] = useState(currentDefaultDemoBase);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const loadAll = () => {
@@ -132,7 +134,9 @@ export const SettingsView: React.FC = () => {
         setLogs(a.activity_logs);
         setIntegrations(a.integrations);
         setAgencyName(a.system_settings.agency_name);
-        setDemoDomain(a.system_settings.default_demo_domain);
+        const rawDemo = (a.system_settings.default_demo_domain || '').trim();
+        const isLegacy = /^https?:\/\/(demo\.)?suaagencia\.com\.br/i.test(rawDemo) || /^(demo\.)?suaagencia\.com\.br/i.test(rawDemo);
+        setDemoDomain(!rawDemo || isLegacy ? currentDefaultDemoBase : rawDemo);
         setUsers(u.users);
       })
       .catch(() => {});
@@ -215,8 +219,25 @@ export const SettingsView: React.FC = () => {
             <input value={agencyName} onChange={(e) => setAgencyName(e.target.value)} className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white" />
           </div>
           <div className="space-y-1.5">
-            <label className="text-xs text-slate-400">Domínio padrão das demonstrações</label>
-            <input value={demoDomain} onChange={(e) => setDemoDomain(e.target.value)} className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono text-sm text-white" />
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs text-slate-400">Domínio padrão das demonstrações</label>
+              <button
+                type="button"
+                onClick={() => setDemoDomain(currentDefaultDemoBase)}
+                className="text-[11px] text-[#8FA3FF] hover:text-white cursor-pointer"
+              >
+                Usar domínio atual (/demonstracao)
+              </button>
+            </div>
+            <input
+              value={demoDomain}
+              onChange={(e) => setDemoDomain(e.target.value)}
+              placeholder={currentDefaultDemoBase}
+              className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono text-sm text-white"
+            />
+            <div className="text-[11px] text-slate-500 break-all">
+              Padrão dos novos links: <span className="font-mono text-slate-300">{`${(demoDomain || currentDefaultDemoBase).replace(/\/+$/, '')}/nome-do-cliente`}</span>
+            </div>
           </div>
           <div className="text-xs text-slate-500">
             Fuso horário: <span className="font-mono text-slate-300">America/Sao_Paulo</span> · Moeda: <span className="font-mono text-slate-300">BRL (R$)</span>

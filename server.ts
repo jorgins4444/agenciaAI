@@ -22,6 +22,7 @@ import {
   upsertLeadsBatchToSupabase,
 } from './server/supabaseLeads.ts';
 import { ALLOWED_SALES_STAGES, GeminiService } from './server/geminiService.ts';
+import { buildDemoPublicUrl, resolveDemoBaseUrl } from './server/demoUrl.ts';
 import {
   WHATSAPP_TEMPLATE_STAGES,
   WHATSAPP_TEMPLATE_STAGE_IDS,
@@ -1781,7 +1782,15 @@ app.post('/api/demos/generate', requireAuth, (req: AuthRequest, res) => {
     niche: lead.niche,
     segment: lead.segment,
     slug: uniqueSlug,
-    public_url: `/demo/${uniqueSlug}`,
+    public_url: buildDemoPublicUrl(
+      db.system_settings.default_demo_domain,
+      uniqueSlug,
+      (() => {
+        const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+        const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+        return host ? `${proto}://${host}` : process.env.APP_URL || '';
+      })(),
+    ),
     title: `${lead.company_name} — Prévia Demonstrativa`,
     status: 'publicada' as const,
     noindex: true,
@@ -3024,13 +3033,20 @@ app.post('/api/tickets', requireAuth, (req: AuthRequest, res) => {
 // ============================================================================
 // AUTOMAÇÃO 24H, FILAS, AGENDADOR E CONFIGURAÇÕES
 // ============================================================================
-app.get('/api/automation', requireAuth, (_req, res) => {
+app.get('/api/automation', requireAuth, (req, res) => {
   const db = loadDb();
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+  const origin = host ? `${proto}://${host}` : process.env.APP_URL || '';
+  const resolvedDemoDomain = resolveDemoBaseUrl(db.system_settings.default_demo_domain, origin);
   res.json({
     tasks: db.tasks,
     scheduler: db.scheduler,
     activity_logs: db.activity_logs.slice(0, 50),
-    system_settings: db.system_settings,
+    system_settings: {
+      ...db.system_settings,
+      default_demo_domain: resolvedDemoDomain,
+    },
     integrations: {
       database_mode: isSupabaseMode() ? 'supabase' : 'local_persistente',
       ...getProviderEnvStatus(),
@@ -3121,7 +3137,7 @@ app.post('/api/automation/tasks/:id/run', requireAuth, (req: AuthRequest, res) =
 app.patch('/api/settings', requireAuth, (req: AuthRequest, res) => {
   const schema = z.object({
     agency_name: z.string().trim().min(2).max(120).optional(),
-    default_demo_domain: z.string().trim().min(4).max(160).optional(),
+    default_demo_domain: z.string().trim().max(240).optional(),
     whatsapp_business_number: z.string().trim().max(30).optional(),
     payment_provider_name: z.string().trim().max(120).optional(),
   });
@@ -3131,7 +3147,14 @@ app.patch('/api/settings', requireAuth, (req: AuthRequest, res) => {
     return;
   }
   const db = loadDb();
-  Object.assign(db.system_settings, parsed.data);
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+  const origin = host ? `${proto}://${host}` : process.env.APP_URL || '';
+  const patch = { ...parsed.data };
+  if (patch.default_demo_domain !== undefined) {
+    patch.default_demo_domain = resolveDemoBaseUrl(patch.default_demo_domain, origin);
+  }
+  Object.assign(db.system_settings, patch);
   persistDb();
   logActivity('settings', 'system', 'atualizacao', 'Configurações gerais atualizadas', req.user?.full_name || 'Usuário');
   res.json({ system_settings: db.system_settings });
