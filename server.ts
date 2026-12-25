@@ -59,7 +59,11 @@ import {
   isExampleOrFictitiousLead,
   isValidPublicSourceUrl,
 } from './server/leadVerifier.ts';
-import { isGeminiSearchConfigured } from './server/googleSearchService.ts';
+import {
+  getProspectingEnginesPublicStatus,
+  isValidHttpsEndpoint,
+  testProspectingEngine,
+} from './server/prospectingEngines.ts';
 import { TavilyKeyManager } from './server/tavilyKeyManager.ts';
 import { getSupabaseSyncStatus, syncSnapshotToSupabase } from './server/supabaseSync.ts';
 import {
@@ -1002,11 +1006,8 @@ app.delete('/api/suppression/:id', requireAuth, (req, res) => {
 // ============================================================================
 app.get('/api/prospecting/history', requireAuth, (req: AuthRequest, res) => {
   const db = loadDb();
-  const searchLogs = db.prospect_searches.filter(
-    (s) =>
-      s.provider_used.includes('Google.com.br') ||
-      s.provider_used.includes('Z.AI') ||
-      s.provider_used.includes('Tavily'),
+  const searchLogs = db.prospect_searches.filter((s) =>
+    /Keenable|Parallel|Z\.AI|Combinado|Tavily/i.test(s.provider_used || ''),
   );
   const today = new Date().toISOString().slice(0, 10);
   const month = new Date().toISOString().slice(0, 7);
@@ -1036,22 +1037,17 @@ app.get('/api/prospecting/history', requireAuth, (req: AuthRequest, res) => {
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
   const tavilyDashboard = TavilyKeyManager.getDashboard(companyId);
   const zaiStatus = getZaiPublicStatus();
-  const geminiConfigured = isGeminiSearchConfigured();
+  const enginesStatus = getProspectingEnginesPublicStatus();
 
   res.json({
     searches: db.prospect_searches,
     jobs: (db.tavily_jobs || []).slice(0, 10),
-    active_engine:
-      geminiConfigured && zaiStatus.configured
-        ? 'hybrid'
-        : zaiStatus.configured
-          ? 'zai'
-          : 'google',
+    active_engine: 'keenable',
+    engines_status: enginesStatus,
     zai_configured: zaiStatus.configured,
     zai_status: zaiStatus,
     tavily_configured: TavilyKeyManager.hasAnyConfiguredKey(companyId),
     tavily_summary: tavilyDashboard.summary,
-    gemini_configured: geminiConfigured,
     settings: db.tavily_settings || {
       max_searches_per_day: 30,
       max_searches_per_month: 400,
@@ -1071,6 +1067,79 @@ app.get('/api/prospecting/history', requireAuth, (req: AuthRequest, res) => {
       by_niche: Array.from(byNicheMap.values()).sort((a, b) => b.searches - a.searches),
     },
   });
+});
+
+app.put('/api/prospecting/engines/config', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    keenable_base_url: z.string().trim().max(240).optional(),
+    keenable_api_key: z.string().trim().max(260).optional(),
+    parallel_mcp_url: z.string().trim().max(240).optional(),
+    parallel_api_key: z.string().trim().max(260).optional(),
+    nvidia_base_url: z.string().trim().max(240).optional(),
+    nvidia_model: z.string().trim().max(120).optional(),
+    nvidia_api_key: z.string().trim().max(260).optional(),
+    halx_base_url: z.string().trim().max(240).optional(),
+    halx_api_key: z.string().trim().max(260).optional(),
+    aisense_mcp_url: z.string().trim().max(240).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Parâmetros inválidos para configuração dos motores.');
+    return;
+  }
+  const d = parsed.data;
+  const urlChecks: Array<[string, string | undefined]> = [
+    ['KEENABLE_BASE_URL', d.keenable_base_url],
+    ['PARALLEL_MCP_URL', d.parallel_mcp_url],
+    ['NVIDIA_BASE_URL', d.nvidia_base_url],
+    ['HALX_BASE_URL', d.halx_base_url],
+    ['AISENSE_MCP_URL', d.aisense_mcp_url],
+  ];
+  for (const [label, val] of urlChecks) {
+    if (val && !isValidHttpsEndpoint(val)) {
+      safeError(res, 400, `A URL informada para ${label} deve usar HTTPS e apontar para um host público válido.`);
+      return;
+    }
+  }
+
+  const updates: Record<string, string> = {};
+  if (d.keenable_base_url) updates.KEENABLE_BASE_URL = d.keenable_base_url.replace(/\/+$/, '');
+  if (d.keenable_api_key) updates.KEENABLE_API_KEY = d.keenable_api_key;
+  if (d.parallel_mcp_url) updates.PARALLEL_MCP_URL = d.parallel_mcp_url.replace(/\/+$/, '');
+  if (d.parallel_api_key) updates.PARALLEL_API_KEY = d.parallel_api_key;
+  if (d.nvidia_base_url) updates.NVIDIA_BASE_URL = d.nvidia_base_url.replace(/\/+$/, '');
+  if (d.nvidia_model) updates.NVIDIA_MODEL = d.nvidia_model;
+  if (d.nvidia_api_key) updates.NVIDIA_API_KEY = d.nvidia_api_key;
+  if (d.halx_base_url) updates.HALX_BASE_URL = d.halx_base_url.replace(/\/+$/, '');
+  if (d.halx_api_key) updates.HALX_API_KEY = d.halx_api_key;
+  if (d.aisense_mcp_url) updates.AISENSE_MCP_URL = d.aisense_mcp_url.replace(/\/+$/, '');
+
+  if (Object.keys(updates).length > 0) {
+    const saved = await saveRuntimeConfigValues(updates, req.user?.full_name || 'Administrador');
+    if (!saved.ok) {
+      safeError(res, 500, saved.error);
+      return;
+    }
+    logActivity(
+      'prospecting',
+      null,
+      'motores_config',
+      `Configuração de motores atualizada: ${Object.keys(updates).join(', ')}`,
+      req.user?.full_name || 'Administrador',
+    );
+  }
+
+  res.json({ ok: true, engines_status: getProspectingEnginesPublicStatus() });
+});
+
+app.post('/api/prospecting/engines/test', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const parsed = z.object({ engine: z.enum(['keenable', 'parallel', 'nvidia', 'halx']) }).safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Selecione um motor válido para testar.');
+    return;
+  }
+  const result = await testProspectingEngine(parsed.data.engine);
+  res.json(result);
 });
 
 app.put('/api/prospecting/zai/config', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
@@ -1259,7 +1328,7 @@ app.post('/api/prospecting/jobs', requireAuth, async (req: AuthRequest, res) => 
     require_phone: z.boolean().optional().default(false),
     require_website: z.boolean().optional().default(false),
     require_instagram: z.boolean().optional().default(false),
-    engine: z.enum(['google', 'zai', 'hybrid']).optional(),
+    engine: z.enum(['keenable', 'parallel', 'hybrid', 'zai']).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -1383,11 +1452,13 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
       niche: item.niche,
     });
 
-    const sourceLabel = item.source_external_id.startsWith('google_')
-      ? 'Google.com.br (IA)'
-      : item.source_external_id.startsWith('zai_')
-        ? 'GLM Z.AI Search'
-        : 'Tavily Search API';
+    const sourceLabel = item.source_external_id.startsWith('keenable_')
+      ? 'Keenable Search'
+      : item.source_external_id.startsWith('parallel_')
+        ? 'Parallel MCP'
+        : item.source_external_id.startsWith('zai_')
+          ? 'GLM Z.AI Search'
+          : 'Tavily Search API';
 
     const lead = {
       id: `lead-${crypto.randomUUID().slice(0, 8)}`,
@@ -1773,7 +1844,7 @@ app.get('/api/ai/dashboard', requireAuth, (req: AuthRequest, res) => {
       leads_researched: db.leads.filter((l) => {
         if (l.deleted_at) return false;
         const s = (l.source_name || '').toLowerCase();
-        return s.includes('google') || s.includes('z.ai') || s.includes('tavily');
+        return s.includes('keenable') || s.includes('parallel') || s.includes('z.ai') || s.includes('tavily');
       }).length,
       conversations_handled: db.conversations.filter((c) => (c.company_id || DEFAULT_COMPANY_ID) === companyId).length,
       messages_sent: db.messages.filter((m) => m.direction === 'outbound' && m.delivery_status !== 'bloqueada').length,

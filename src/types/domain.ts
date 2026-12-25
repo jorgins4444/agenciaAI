@@ -152,7 +152,7 @@ export interface TavilySearchParams {
   require_phone: boolean;
   require_website: boolean;
   require_instagram: boolean;
-  engine?: 'google' | 'zai' | 'hybrid';
+  engine?: 'keenable' | 'parallel' | 'hybrid' | 'zai';
 }
 
 export interface TavilySearchJob {

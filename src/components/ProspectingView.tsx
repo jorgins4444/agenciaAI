@@ -25,6 +25,10 @@ import type {
   TavilySettings,
 } from '../types/domain';
 import { ZaiConfigPanel, type ZaiPublicStatus } from './ZaiConfigPanel';
+import {
+  ProspectingEnginesPanel,
+  type ProspectingEnginesStatus,
+} from './ProspectingEnginesPanel';
 
 interface TavilyAnalytics {
   total_searches: number;
@@ -62,9 +66,9 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
   const [requireWebsite, setRequireWebsite] = useState(false);
   const [requireInstagram, setRequireInstagram] = useState(false);
 
-  const [engine, setEngine] = useState<'google' | 'zai' | 'hybrid'>('google');
+  const [engine, setEngine] = useState<'keenable' | 'parallel' | 'hybrid' | 'zai'>('keenable');
   const [tab, setTab] = useState<'search' | 'control' | 'keys'>('search');
-  const [geminiConfigured, setGeminiConfigured] = useState(true);
+  const [enginesStatus, setEnginesStatus] = useState<ProspectingEnginesStatus | null>(null);
   const [zaiConfigured, setZaiConfigured] = useState(false);
   const [zaiStatus, setZaiStatus] = useState<ZaiPublicStatus | null>(null);
   const [history, setHistory] = useState<ProspectSearchLog[]>([]);
@@ -92,8 +96,8 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
     apiRequest<{
       searches: ProspectSearchLog[];
       jobs: TavilySearchJob[];
-      active_engine?: 'google' | 'zai' | 'hybrid';
-      gemini_configured?: boolean;
+      active_engine?: 'keenable' | 'parallel' | 'hybrid' | 'zai';
+      engines_status?: ProspectingEnginesStatus;
       zai_configured?: boolean;
       zai_status?: ZaiPublicStatus;
       settings: TavilySettings;
@@ -101,18 +105,18 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
     }>('/api/prospecting/history')
       .then((res) => {
         setHistory(res.searches);
-        const hasGemini = res.gemini_configured !== false;
+        if (res.engines_status) setEnginesStatus(res.engines_status);
         const hasZai = Boolean(res.zai_configured);
-        setGeminiConfigured(hasGemini);
         setZaiConfigured(hasZai);
         if (!engineInitializedRef.current) {
           engineInitializedRef.current = true;
-          if (res.active_engine === 'google' || res.active_engine === 'zai' || res.active_engine === 'hybrid') {
+          if (
+            res.active_engine === 'keenable' ||
+            res.active_engine === 'parallel' ||
+            res.active_engine === 'hybrid' ||
+            res.active_engine === 'zai'
+          ) {
             setEngine(res.active_engine);
-          } else if (hasGemini && hasZai) {
-            setEngine('hybrid');
-          } else if (hasZai) {
-            setEngine('zai');
           }
         }
         if (res.zai_status) setZaiStatus(res.zai_status);
@@ -312,7 +316,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
             Prospecção de empresas
           </h1>
           <p className="text-sm text-slate-400">
-            Busca real no google.com.br com IA e/ou GLM Z.AI Web Search, exigindo fonte pública verificada e validação de telefone antes da importação ao CRM.
+            Busca real via Keenable, Parallel MCP e GLM Z.AI com extração NVIDIA NIM / validação anti-fictícios antes da importação ao CRM.
           </p>
         </div>
 
@@ -342,7 +346,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
               tab === 'keys' ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
-            Configuração Z.AI
+            Motores e chaves
           </button>
         </div>
       </div>
@@ -357,32 +361,9 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
               onClick={() => setTab('keys')}
               className="underline font-semibold hover:text-white cursor-pointer"
             >
-              Configuração Z.AI
+              Motores e chaves
             </button>{' '}
-            ou selecione <strong>Google.com.br + IA</strong>.
-          </div>
-        </div>
-      )}
-      {engine === 'google' && !geminiConfigured && tab !== 'keys' && (
-        <div className="p-4 rounded-xl bg-amber-500/8 border border-amber-500/20 flex items-start gap-3 text-xs text-amber-200 leading-relaxed">
-          <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
-          <div>
-            A variável <span className="font-mono">GEMINI_API_KEY</span> não está configurada no servidor para executar a busca real no <strong>google.com.br</strong>. Configure a chave em Configurações → Variáveis de ambiente ou use <strong>GLM Z.AI</strong>.
-          </div>
-        </div>
-      )}
-      {engine === 'hybrid' && !geminiConfigured && !zaiConfigured && tab !== 'keys' && (
-        <div className="p-4 rounded-xl bg-amber-500/8 border border-amber-500/20 flex items-start gap-3 text-xs text-amber-200 leading-relaxed">
-          <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
-          <div>
-            Para usar o modo combinado, configure <span className="font-mono">GEMINI_API_KEY</span> (Google.com.br + IA) e/ou{' '}
-            <button
-              type="button"
-              onClick={() => setTab('keys')}
-              className="underline font-semibold hover:text-white cursor-pointer"
-            >
-              ZAI_API_KEY
-            </button>.
+            ou selecione <strong>Keenable Search</strong> / <strong>Parallel MCP</strong> (funcionam sem chave).
           </div>
         </div>
       )}
@@ -400,7 +381,10 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
       )}
 
       {tab === 'keys' ? (
-        <ZaiConfigPanel initialStatus={zaiStatus} onConfigChanged={loadDashboard} />
+        <div className="space-y-6">
+          <ProspectingEnginesPanel status={enginesStatus} onConfigChanged={loadDashboard} />
+          <ZaiConfigPanel initialStatus={zaiStatus} onConfigChanged={loadDashboard} />
+        </div>
       ) : tab === 'search' ? (
         <>
           {/* Formulário completo de prospecção */}
@@ -520,19 +504,27 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
               </div>
 
               <div className="space-y-1.5 sm:col-span-2 lg:col-span-4">
-                <label className="text-xs text-slate-300">Motor de busca real (anti-fictícios)</label>
-                <div className="grid sm:grid-cols-3 gap-2.5">
+                <label className="text-xs text-slate-300">
+                  Motor de busca real (extração:{' '}
+                  {enginesStatus?.nvidia.configured
+                    ? `NVIDIA ${enginesStatus.nvidia.model}`
+                    : zaiConfigured
+                      ? `GLM Z.AI`
+                      : 'extrator determinístico'}
+                  {enginesStatus?.halx.configured ? ' + HAL-X' : ''})
+                </label>
+                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                   <button
                     type="button"
-                    onClick={() => setEngine('google')}
+                    onClick={() => setEngine('keenable')}
                     className={`px-3.5 py-2.5 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
-                      engine === 'google'
+                      engine === 'keenable'
                         ? 'bg-[#4F6BFF]/15 border-[#4F6BFF] text-white'
                         : 'bg-[#08090C] border-white/[0.08] text-slate-400 hover:text-white'
                     }`}
                   >
-                    <div className="font-semibold">Google.com.br + IA</div>
-                    <div className="text-[11px] opacity-80 mt-0.5">Citações reais verificadas do Google</div>
+                    <div className="font-semibold">Keenable Search</div>
+                    <div className="text-[11px] opacity-80 mt-0.5">Público gratuito · fontes reais</div>
                   </button>
                   <button
                     type="button"
@@ -543,8 +535,20 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                         : 'bg-[#08090C] border-white/[0.08] text-slate-400 hover:text-white'
                     }`}
                   >
-                    <div className="font-semibold">Combinado (Google + GLM Z.AI)</div>
-                    <div className="text-[11px] opacity-80 mt-0.5">Soma os dois motores para mais clientes reais</div>
+                    <div className="font-semibold">Combinado</div>
+                    <div className="text-[11px] opacity-80 mt-0.5">Keenable + Parallel + Z.AI</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEngine('parallel')}
+                    className={`px-3.5 py-2.5 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
+                      engine === 'parallel'
+                        ? 'bg-[#4F6BFF]/15 border-[#4F6BFF] text-white'
+                        : 'bg-[#08090C] border-white/[0.08] text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <div className="font-semibold">Parallel MCP</div>
+                    <div className="text-[11px] opacity-80 mt-0.5">search.parallel.ai/mcp</div>
                   </button>
                   <button
                     type="button"
@@ -556,7 +560,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                     }`}
                   >
                     <div className="font-semibold">GLM Z.AI Web Search</div>
-                    <div className="text-[11px] opacity-80 mt-0.5">Pesquisa web com filtro rigoroso de URL</div>
+                    <div className="text-[11px] opacity-80 mt-0.5">Pesquisa web com chave Z.AI</div>
                   </button>
                 </div>
               </div>
@@ -599,11 +603,13 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                 </div>
                 <div className="text-slate-400 font-mono tabular-nums">
                   {activeJob.from_cache ? 'Cache local' : 'Busca ao vivo'} · Motor:{' '}
-                  {activeJob.params.engine === 'google'
-                    ? 'Google.com.br + IA'
-                    : activeJob.params.engine === 'hybrid'
-                      ? 'Google + GLM Z.AI'
-                      : `GLM Z.AI (${zaiStatus?.model || 'glm-4.5-air'})`}
+                  {activeJob.params.engine === 'keenable'
+                    ? 'Keenable Search'
+                    : activeJob.params.engine === 'parallel'
+                      ? 'Parallel MCP'
+                      : activeJob.params.engine === 'hybrid'
+                        ? 'Combinado (Keenable + Parallel + Z.AI)'
+                        : `GLM Z.AI (${zaiStatus?.model || 'glm-4.5-air'})`}
                 </div>
               </div>
               <div className="text-[11px] text-slate-500">

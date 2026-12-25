@@ -5,7 +5,7 @@ import { apiRequest } from '../lib/api';
 interface RuntimeConfigItem {
   key: string;
   label: string;
-  category: 'ia' | 'zai' | 'tavily' | 'whatsapp' | 'aplicacao' | 'pagamentos' | 'hospedagem' | 'workers';
+  category: 'ia' | 'prospeccao' | 'zai' | 'tavily' | 'whatsapp' | 'aplicacao' | 'pagamentos' | 'hospedagem' | 'workers';
   description: string;
   is_secret: boolean;
   placeholder: string;
@@ -27,6 +27,7 @@ interface RuntimeConfigResponse {
 
 const CATEGORY_LABELS: Record<RuntimeConfigItem['category'], string> = {
   ia: 'Inteligência artificial (Google Gemini)',
+  prospeccao: 'Prospecção real (Keenable · Parallel · NVIDIA · HAL-X · AI Sense)',
   zai: 'Prospecção web (GLM Z.AI)',
   tavily: 'Prospecção web (Tavily — legado)',
   whatsapp: 'WhatsApp (Evolution API)',

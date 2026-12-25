@@ -10,6 +10,7 @@ import {
 
 export type RuntimeConfigCategory =
   | 'ia'
+  | 'prospeccao'
   | 'zai'
   | 'tavily'
   | 'whatsapp'
@@ -83,6 +84,92 @@ export const RUNTIME_CONFIG_SPECS: RuntimeConfigSpec[] = [
     description: 'Identificador do modelo configurado (padrão: gemini-helium).',
     is_secret: false,
     placeholder: 'gemini-helium',
+  },
+  // Prospecção web (Keenable, Parallel MCP, NVIDIA NIM, HAL-X, AI Sense)
+  {
+    key: 'KEENABLE_BASE_URL',
+    label: 'URL base Keenable Search',
+    category: 'prospeccao',
+    description: 'Endpoint da API de busca Keenable (padrão: https://api.keenable.ai/v1).',
+    is_secret: false,
+    placeholder: 'https://api.keenable.ai/v1',
+    kind: 'url',
+  },
+  {
+    key: 'KEENABLE_API_KEY',
+    label: 'Chave da API Keenable (opcional)',
+    category: 'prospeccao',
+    description: 'Sem chave usa /v1/search/public. Com chave usa /v1/search com limite maior.',
+    is_secret: true,
+    placeholder: 'Opcional',
+  },
+  {
+    key: 'PARALLEL_MCP_URL',
+    label: 'URL do servidor Parallel MCP',
+    category: 'prospeccao',
+    description: 'Endpoint remoto MCP (padrão: https://search.parallel.ai/mcp).',
+    is_secret: false,
+    placeholder: 'https://search.parallel.ai/mcp',
+    kind: 'url',
+  },
+  {
+    key: 'PARALLEL_API_KEY',
+    label: 'Chave da API Parallel (opcional)',
+    category: 'prospeccao',
+    description: 'Token Bearer opcional para elevar o limite de requisições do Parallel MCP.',
+    is_secret: true,
+    placeholder: 'Opcional',
+  },
+  {
+    key: 'NVIDIA_BASE_URL',
+    label: 'URL base NVIDIA NIM',
+    category: 'prospeccao',
+    description: 'Endpoint OpenAI-compatible da NVIDIA (padrão: https://integrate.api.nvidia.com/v1).',
+    is_secret: false,
+    placeholder: 'https://integrate.api.nvidia.com/v1',
+    kind: 'url',
+  },
+  {
+    key: 'NVIDIA_MODEL',
+    label: 'Modelo NVIDIA NIM (extração IA)',
+    category: 'prospeccao',
+    description: 'Modelo usado para estruturar leads reais (ex.: meta/llama-3.3-70b-instruct).',
+    is_secret: false,
+    placeholder: 'meta/llama-3.3-70b-instruct',
+  },
+  {
+    key: 'NVIDIA_API_KEY',
+    label: 'Chave da API NVIDIA NIM',
+    category: 'prospeccao',
+    description: 'Chave nvapi-... usada na extração estruturada dos resultados da prospecção.',
+    is_secret: true,
+    placeholder: 'nvapi-...',
+  },
+  {
+    key: 'HALX_BASE_URL',
+    label: 'URL base HAL-X (opcional)',
+    category: 'prospeccao',
+    description: 'Endpoint do validador calibrado THX-01 (padrão: https://api.hal-x.ai).',
+    is_secret: false,
+    placeholder: 'https://api.hal-x.ai',
+    kind: 'url',
+  },
+  {
+    key: 'HALX_API_KEY',
+    label: 'Chave da API HAL-X (opcional)',
+    category: 'prospeccao',
+    description: 'Opcional para pontuação probabilística anti-fictícios na prospecção.',
+    is_secret: true,
+    placeholder: 'Opcional',
+  },
+  {
+    key: 'AISENSE_MCP_URL',
+    label: 'URL do servidor AI Sense MCP (opcional)',
+    category: 'prospeccao',
+    description: 'Servidor público MCP de ferramentas semânticas/utilitárias (padrão: https://aisenseapi.com/mcp).',
+    is_secret: false,
+    placeholder: 'https://aisenseapi.com/mcp',
+    kind: 'url',
   },
   // Prospecção web (GLM Z.AI)
   {
