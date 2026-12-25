@@ -124,9 +124,14 @@ function normalizeName(name: string): string {
 }
 
 function extractPhoneFallback(text: string): string {
-  const match = text.match(/(?:\+?55\s?)?\(?[1-9]\d\)?\s?(?:9\d{4}|\d{4})[-\s]?\d{4}/);
+  const cleaned = (text || '')
+    .replace(/\b\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}\b/g, ' ')
+    .replace(/cnpj\s*[:=]?\s*\d{14}/gi, ' ')
+    .replace(/\b\d{12,18}\b/g, ' ')
+    .replace(/\b\d{5}-\d{3}\b/g, ' ');
+  const match = cleaned.match(/(?:\+?55\s*|\()([1-9]\d)\)?[\s.-]*(9\d{4}|\d{4})[\s.-]*(\d{4})\b/);
   if (!match) return '';
-  return normalizeBrazilianPhone(match[0]);
+  return normalizeBrazilianPhone(`${match[1]}${match[2]}${match[3]}`);
 }
 
 function extractCepFallback(text: string): string {
@@ -159,6 +164,42 @@ export function buildNicheQueries(params: TavilySearchParams): string[] {
 
   // Deduplica variações mantendo no máximo 3 chamadas por job para preservar créditos
   return Array.from(new Set(queries)).slice(0, params.search_depth === 'advanced' ? 3 : 2);
+}
+
+/**
+ * Gera consultas mais amplas e precisas para descobrir sites oficiais,
+ * diretórios públicos, páginas com CNPJ e perfis sociais de empresas reais.
+ */
+export function buildDetailedProspectingQueries(params: TavilySearchParams): string[] {
+  const uf = params.state.toUpperCase();
+  const stateName = STATE_NAMES[uf] || uf;
+  const baseNiche = params.niche.trim().toLowerCase();
+  const city = params.city.trim();
+  const sub = params.subcategory.trim();
+  const kw = params.keywords.trim();
+
+  const queries: string[] = [
+    [baseNiche, sub, 'em', city, stateName, 'telefone contato', kw].filter(Boolean).join(' '),
+    [baseNiche, city, uf, 'CNPJ endereço telefone', kw].filter(Boolean).join(' '),
+    [
+      baseNiche,
+      city,
+      uf,
+      params.segment === 'food' ? 'whatsapp delivery cardápio' : 'whatsapp agendamento horário',
+      kw,
+    ].filter(Boolean).join(' '),
+  ];
+
+  if (params.search_depth === 'advanced') {
+    queries.push([baseNiche, city, uf, 'lista empresas ativos', sub, kw].filter(Boolean).join(' '));
+    queries.push(
+      params.require_instagram
+        ? `instagram ${baseNiche} ${city} ${uf} ${kw}`.trim()
+        : `${baseNiche} ${city} ${stateName} instagram whatsapp`.trim(),
+    );
+  }
+
+  return Array.from(new Set(queries.map((q) => q.replace(/\s+/g, ' ').trim()).filter(Boolean)));
 }
 
 export function classifyLeadDataQuality(data: {
@@ -241,7 +282,7 @@ async function callTavilyWithRetry(
         query,
         topic: 'general',
         search_depth: params.search_depth,
-        max_results: Math.min(20, Math.max(1, params.max_results)),
+        max_results: params.max_results <= 0 ? 20 : Math.min(20, Math.max(1, params.max_results)),
         include_answer: false,
         include_raw_content: params.search_depth === 'advanced' ? 'text' : false,
       },
@@ -527,7 +568,7 @@ function buildCandidates(
     });
   }
 
-  return candidates.slice(0, params.max_results);
+  return params.max_results > 0 ? candidates.slice(0, params.max_results) : candidates;
 }
 
 let activeJobCount = 0;

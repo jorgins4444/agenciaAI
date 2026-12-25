@@ -14,6 +14,7 @@ import {
   persistDb,
 } from './store.ts';
 import {
+  buildDetailedProspectingQueries,
   buildNicheQueries,
   classifyLeadDataQuality,
   normalizeBrazilianPhone,
@@ -22,6 +23,14 @@ import {
   isValidPublicSourceUrl,
   verifyRealCandidateInput,
 } from './leadVerifier.ts';
+import {
+  expandAndEnrichPublicPages,
+  extractCleanBrazilianPhones,
+  extractValidCnpjs,
+  isDirectoryOrListPage,
+  type DeepExtractedBusiness,
+  type DeepExtractionSummary,
+} from './publicPageExtractor.ts';
 import {
   EngineLimitError,
   extractWithNvidia,
@@ -174,10 +183,9 @@ function normalizeName(name: string): string {
     .trim();
 }
 
-function extractPhoneFallback(text: string): string {
-  const match = text.match(/(?:\+?55\s?)?\(?[1-9]\d\)?\s?(?:9\d{4}|\d{4})[-\s]?\d{4}/);
-  if (!match) return '';
-  return normalizeBrazilianPhone(match[0]);
+function extractPhoneFallback(text: string, stateUf?: string, sourceCnpj?: string): string {
+  const phones = extractCleanBrazilianPhones(text || '', stateUf, sourceCnpj);
+  return phones[0] || '';
 }
 
 function extractCepFallback(text: string): string {
@@ -282,7 +290,7 @@ async function callZaiChatWebSearchFallback(
               enable: true,
               search_query: query,
               search_result: true,
-              count: Math.min(20, Math.max(1, maxResults)),
+              count: maxResults <= 0 ? 20 : Math.min(20, Math.max(1, maxResults)),
             },
           },
         ],
@@ -321,7 +329,10 @@ async function callZaiWebSearch(
 
   const db = loadDb();
   const ttlMs = (db.tavily_settings?.cache_ttl_minutes ?? 15) * 60_000;
-  const count = Math.min(30, Math.max(5, params.max_results * (params.search_depth === 'advanced' ? 2 : 1)));
+  const isUnlimited = params.max_results <= 0;
+  const count = isUnlimited
+    ? 50
+    : Math.min(50, Math.max(30, params.max_results * (params.search_depth === 'advanced' ? 2 : 1)));
   const cacheKey = crypto
     .createHash('sha256')
     .update(JSON.stringify({ provider: 'zai', baseUrl: cfg.baseUrl, engine: cfg.searchEngine, query, count }))
@@ -465,27 +476,33 @@ export function buildCandidatesFromZai(
   const useExtracted = extracted.length > 0;
   const rows: ExtractedBiz[] = useExtracted
     ? extracted
-    : safeRaw.map((r, idx) => {
-        const text = `${r.title || ''} ${r.content || ''}`;
-        const url = r.url || '';
-        const social = isSocialOrDirectory(url);
-        const hasWaMention = /whatsapp|wa\.me|zap/i.test(text);
-        const phone = extractPhoneFallback(text);
-        return {
-          source_index: idx,
-          company_name: (r.title || '').split(/\s[|\-–—]\s/)[0].replace(/\s*\(@[^)]+\)\s*/g, '').trim(),
-          phone,
-          whatsapp: hasWaMention ? phone : '',
-          whatsapp_evidence: hasWaMention && phone ? 'Menção textual ao WhatsApp no trecho da fonte.' : '',
-          address: '',
-          neighborhood: '',
-          cep: extractCepFallback(text),
-          official_website: url && !social ? url : '',
-          instagram: url.toLowerCase().includes('instagram.com') ? url : '',
-          facebook: url.toLowerCase().includes('facebook.com') ? url : '',
-          activity_description: (r.content || '').slice(0, 220),
-        };
-      });
+    : safeRaw
+        .filter((r) => !isDirectoryOrListPage(r.url || '', r.title || '', r.content || ''))
+        .map((r, idx) => {
+          const text = `${r.title || ''} ${r.content || ''}`;
+          const url = r.url || '';
+          const social = isSocialOrDirectory(url);
+          const hasWaMention = /whatsapp|wa\.me|zap/i.test(text);
+          const cnpjInSource = extractValidCnpjs(`${url} ${text}`)[0] || '';
+          const phone = extractPhoneFallback(text, params.state, cnpjInSource);
+          return {
+            source_index: idx,
+            company_name: (r.title || '').split(/\s[|\-–—]\s/)[0].replace(/\s*\(@[^)]+\)\s*/g, '').trim(),
+            phone,
+            whatsapp: hasWaMention ? phone : '',
+            whatsapp_evidence: hasWaMention && phone ? 'Menção textual ao WhatsApp no trecho da fonte.' : '',
+            address: '',
+            neighborhood: '',
+            cep: extractCepFallback(text),
+            official_website: url && !social ? url : '',
+            instagram: url.toLowerCase().includes('instagram.com') ? url : '',
+            facebook: url.toLowerCase().includes('facebook.com') ? url : '',
+            activity_description: (r.content || '').slice(0, 220),
+          };
+        });
+
+  const nonDirRaw = safeRaw.filter((r) => !isDirectoryOrListPage(r.url || '', r.title || '', r.content || ''));
+  const sourceList = useExtracted ? safeRaw : nonDirRaw;
 
   const seenNames = new Set<string>();
   const seenPhones = new Set<string>();
@@ -495,13 +512,18 @@ export function buildCandidatesFromZai(
 
   for (const item of rows) {
     const src =
-      Number.isInteger(item.source_index) && item.source_index >= 0 && item.source_index < safeRaw.length
-        ? safeRaw[item.source_index]
+      Number.isInteger(item.source_index) && item.source_index >= 0 && item.source_index < sourceList.length
+        ? sourceList[item.source_index]
         : null;
     if (!src) {
       rejectedCount += 1;
       continue;
     }
+    if (isDirectoryOrListPage(src.url || '', src.title || '', src.content || '')) {
+      rejectedCount += 1;
+      continue;
+    }
+    const sourceCnpj = extractValidCnpjs(`${src.url || ''} ${src.title || ''} ${src.content || ''}`)[0] || '';
     const verified = verifyRealCandidateInput({
       company_name: item.company_name || '',
       source_url: src.url || '',
@@ -510,6 +532,8 @@ export function buildCandidatesFromZai(
       current_website: item.official_website || '',
       instagram: item.instagram || '',
       facebook: item.facebook || '',
+      state: params.state,
+      source_cnpj: sourceCnpj,
     });
     if (!verified.ok) {
       rejectedCount += 1;
@@ -649,9 +673,170 @@ export function buildCandidatesFromZai(
   }
 
   return {
-    candidates: candidates.slice(0, params.max_results),
+    candidates: params.max_results > 0 ? candidates.slice(0, params.max_results) : candidates,
     rejectedCount,
   };
+}
+
+function buildCandidatesFromDeepExtraction(
+  deepItems: DeepExtractedBusiness[],
+  params: TavilySearchParams,
+  existingLeads: Lead[],
+  sourcePrefix: 'keenable' | 'parallel' | 'zai' = 'keenable',
+): { candidates: TavilyCandidate[]; rejectedCount: number } {
+  const now = new Date().toISOString();
+  const candidates: TavilyCandidate[] = [];
+  let rejectedCount = 0;
+
+  for (const item of deepItems) {
+    const verified = verifyRealCandidateInput({
+      company_name: item.company_name,
+      source_url: item.source_url,
+      phone: item.phone,
+      whatsapp: item.whatsapp,
+      current_website: item.official_website,
+      instagram: item.instagram,
+      facebook: item.facebook,
+      state: params.state,
+      source_cnpj: item.cnpj,
+    });
+    if (!verified.ok) {
+      rejectedCount += 1;
+      continue;
+    }
+
+    const {
+      company_name: companyName,
+      source_url: sourceUrl,
+      phone,
+      whatsapp,
+      current_website: cleanSite,
+      instagram,
+      facebook,
+    } = verified;
+
+    if (params.require_phone && !phone && !whatsapp) continue;
+    if (params.require_website && !cleanSite) continue;
+    if (params.require_instagram && !instagram) continue;
+
+    const domain = cleanSite && !isSocialOrDirectory(cleanSite) ? extractDomain(cleanSite) : '';
+    const normName = normalizeName(companyName);
+    const extId = item.cnpj
+      ? `${sourcePrefix}_cnpj_${item.cnpj}`
+      : `${sourcePrefix}_${crypto
+          .createHash('sha256')
+          .update(`${normName}|${params.city.toLowerCase()}|${sourceUrl}`)
+          .digest('hex')
+          .slice(0, 16)}`;
+
+    let dupInCrm = false;
+    let dupReason = '';
+    for (const l of existingLeads) {
+      if (l.deleted_at) continue;
+      if (l.source_external_id === extId) {
+        dupInCrm = true;
+        dupReason = 'Empresa já importada no CRM.';
+        break;
+      }
+      if (phone && (normalizeBrazilianPhone(l.phone) === phone || normalizeBrazilianPhone(l.whatsapp) === phone)) {
+        dupInCrm = true;
+        dupReason = `Telefone já cadastrado em "${l.company_name}".`;
+        break;
+      }
+      if (domain && l.current_website && extractDomain(l.current_website) === domain) {
+        dupInCrm = true;
+        dupReason = `Domínio já cadastrado em "${l.company_name}".`;
+        break;
+      }
+      if (
+        normName.length >= 4 &&
+        normalizeName(l.company_name) === normName &&
+        l.city.toLowerCase() === params.city.toLowerCase()
+      ) {
+        dupInCrm = true;
+        dupReason = `Nome semelhante em ${l.city}.`;
+        break;
+      }
+    }
+
+    const websiteStatus: WebsiteStatus =
+      cleanSite && !isSocialOrDirectory(cleanSite)
+        ? 'confirmado_ativo'
+        : instagram || facebook
+          ? 'em_analise'
+          : 'nao_verificado';
+
+    const qualityInfo = classifyLeadDataQuality({
+      company_name: companyName,
+      phone,
+      whatsapp,
+      current_website: cleanSite,
+      instagram,
+      facebook,
+      address: item.address || '',
+    });
+
+    const scored = computeOpportunityScore({
+      current_website: cleanSite,
+      website_status: websiteStatus,
+      has_digital_menu: params.segment === 'food' ? false : null,
+      phone,
+      whatsapp,
+      instagram,
+      segment: params.segment,
+      niche: params.niche,
+    });
+
+    const fieldSources: Record<string, string> = {};
+    if (companyName) fieldSources.company_name = sourceUrl;
+    if (phone) fieldSources.phone = item.origin_kind === 'brasilapi_cnpj' && item.cnpj ? `https://brasilapi.com.br/api/cnpj/v1/${item.cnpj}` : sourceUrl;
+    if (whatsapp) fieldSources.whatsapp = sourceUrl;
+    if (item.email) fieldSources.email = item.origin_kind === 'brasilapi_cnpj' && item.cnpj ? `https://brasilapi.com.br/api/cnpj/v1/${item.cnpj}` : sourceUrl;
+    if (cleanSite) fieldSources.current_website = sourceUrl;
+    if (instagram) fieldSources.instagram = sourceUrl;
+    if (item.address) fieldSources.address = item.origin_kind === 'brasilapi_cnpj' && item.cnpj ? `https://brasilapi.com.br/api/cnpj/v1/${item.cnpj}` : sourceUrl;
+
+    candidates.push({
+      temp_id: `cand-${crypto.randomUUID().slice(0, 8)}`,
+      source_external_id: extId,
+      company_name: companyName,
+      phone,
+      whatsapp,
+      whatsapp_evidence: item.whatsapp_evidence || '',
+      email: item.email || '',
+      cnpj: item.cnpj || '',
+      address: (item.address || '').trim(),
+      neighborhood: (item.neighborhood || '').trim(),
+      city: params.city.trim(),
+      state: params.state.toUpperCase(),
+      cep: (item.cep || '').trim(),
+      current_website: cleanSite,
+      website_status: websiteStatus,
+      instagram,
+      facebook,
+      niche: params.niche,
+      subcategory: params.subcategory,
+      segment: params.segment,
+      activity_description: (item.activity_description || '').trim().slice(0, 260),
+      source_url: sourceUrl,
+      collected_at: now,
+      field_sources: fieldSources,
+      data_quality: qualityInfo.quality,
+      quality_reason:
+        item.origin_kind === 'brasilapi_cnpj' && phone
+          ? 'Dados oficiais confirmados na Receita Federal (CNPJ ativo).'
+          : qualityInfo.reason,
+      opportunity_score: scored.score,
+      score_explanation: scored.explanation,
+      duplicate_in_crm: dupInCrm,
+      duplicate_in_batch: false,
+      duplicate_reason: dupReason,
+      has_phone: Boolean(phone || whatsapp),
+      has_website: Boolean(cleanSite),
+    });
+  }
+
+  return { candidates, rejectedCount };
 }
 
 function resolveRequestedEngine(params: TavilySearchParams): 'keenable' | 'parallel' | 'hybrid' | 'zai' {
@@ -666,35 +851,98 @@ function resolveRequestedEngine(params: TavilySearchParams): 'keenable' | 'paral
   return 'keenable';
 }
 
+function candidateCompletenessScore(c: TavilyCandidate): number {
+  let s = 0;
+  if (c.cnpj) s += 4;
+  if (c.phone) s += 3;
+  if (c.whatsapp) s += 3;
+  if (c.email) s += 2;
+  if (c.address) s += 2;
+  if (c.current_website) s += 2;
+  if (c.instagram) s += 1;
+  return s;
+}
+
 function mergeCandidatesDedup(lists: TavilyCandidate[][], maxResults: number): TavilyCandidate[] {
-  const seenNames = new Set<string>();
-  const seenPhones = new Set<string>();
-  const seenDomains = new Set<string>();
+  const byKey = new Map<string, number>();
   const merged: TavilyCandidate[] = [];
 
   for (const list of lists) {
     for (const c of list) {
+      const cnpj = (c.cnpj || '').replace(/\D/g, '');
       const normName = normalizeName(c.company_name);
       const phone = normalizeBrazilianPhone(c.phone || c.whatsapp || '');
       const domain =
         c.current_website && !isSocialOrDirectory(c.current_website)
           ? extractDomain(c.current_website)
           : '';
-      if (
-        (normName.length >= 4 && seenNames.has(normName)) ||
-        (phone && seenPhones.has(phone)) ||
-        (domain && seenDomains.has(domain))
-      ) {
+
+      const keys = [
+        cnpj ? `cnpj:${cnpj}` : '',
+        normName.length >= 4 ? `name:${normName}` : '',
+        phone ? `phone:${phone}` : '',
+        domain ? `domain:${domain}` : '',
+      ].filter(Boolean);
+
+      let existingIdx: number | undefined;
+      for (const k of keys) {
+        if (byKey.has(k)) {
+          existingIdx = byKey.get(k);
+          break;
+        }
+      }
+
+      if (existingIdx !== undefined) {
+        // Mantém o registro mais completo e preenche campos faltantes do duplicado
+        const prev = merged[existingIdx];
+        const enriched: TavilyCandidate = {
+          ...prev,
+          phone: prev.phone || c.phone,
+          whatsapp: prev.whatsapp || c.whatsapp,
+          whatsapp_evidence: prev.whatsapp_evidence || c.whatsapp_evidence,
+          email: prev.email || c.email,
+          cnpj: prev.cnpj || c.cnpj,
+          address: prev.address || c.address,
+          neighborhood: prev.neighborhood || c.neighborhood,
+          cep: prev.cep || c.cep,
+          current_website: prev.current_website || c.current_website,
+          instagram: prev.instagram || c.instagram,
+          facebook: prev.facebook || c.facebook,
+          has_phone: Boolean(prev.phone || prev.whatsapp || c.phone || c.whatsapp),
+          has_website: Boolean(prev.current_website || c.current_website),
+        };
+        if (candidateCompletenessScore(c) > candidateCompletenessScore(prev)) {
+          merged[existingIdx] = {
+            ...c,
+            phone: c.phone || prev.phone,
+            whatsapp: c.whatsapp || prev.whatsapp,
+            email: c.email || prev.email,
+            cnpj: c.cnpj || prev.cnpj,
+            address: c.address || prev.address,
+            neighborhood: c.neighborhood || prev.neighborhood,
+            cep: c.cep || prev.cep,
+            current_website: c.current_website || prev.current_website,
+            instagram: c.instagram || prev.instagram,
+            facebook: c.facebook || prev.facebook,
+            has_phone: Boolean(c.phone || c.whatsapp || prev.phone || prev.whatsapp),
+            has_website: Boolean(c.current_website || prev.current_website),
+          };
+        } else {
+          merged[existingIdx] = enriched;
+        }
+        for (const k of keys) byKey.set(k, existingIdx);
         continue;
       }
-      if (normName.length >= 4) seenNames.add(normName);
-      if (phone) seenPhones.add(phone);
-      if (domain) seenDomains.add(domain);
+
+      const idx = merged.length;
       merged.push(c);
-      if (merged.length >= maxResults) return merged;
+      for (const k of keys) byKey.set(k, idx);
     }
   }
-  return merged;
+
+  // Ordena priorizando registros com telefone/WhatsApp, CNPJ oficial e mais dados
+  merged.sort((a, b) => candidateCompletenessScore(b) - candidateCompletenessScore(a));
+  return maxResults > 0 ? merged.slice(0, maxResults) : merged;
 }
 
 function isCountedSearchProvider(providerUsed: string): boolean {
@@ -861,21 +1109,72 @@ async function runHalxFilter(
   return { candidates: kept, halxRejected };
 }
 
-async function runKeenableSearchFlow(
-  params: TavilySearchParams,
-  job: TavilySearchJob,
-  dbLeads: Lead[],
-): Promise<{
+interface FlowExecutionResult {
   candidates: TavilyCandidate[];
   rejectedCount: number;
   aiUsed: boolean;
   extractorLabel: string;
   queriesUsed: string[];
+  anyCache?: boolean;
+  deepSummary: DeepExtractionSummary;
+}
+
+async function processRawResultsWithDeepExtraction(
+  rawList: EngineSearchResult[],
+  params: TavilySearchParams,
+  job: TavilySearchJob,
+  dbLeads: Lead[],
+  sourcePrefix: 'keenable' | 'parallel' | 'zai',
+): Promise<{
+  candidates: TavilyCandidate[];
+  rejectedCount: number;
+  aiUsed: boolean;
+  extractorLabel: string;
+  deepSummary: DeepExtractionSummary;
 }> {
-  const queries = buildNicheQueries(params).slice(0, params.search_depth === 'advanced' ? 3 : 2);
+  job.status = 'extraindo';
+  persistDb();
+
+  // 1. Extrai dados diretamente dos sites públicos, listas/diretórios e enriquece CNPJs via Receita Federal
+  const deepSummary = await expandAndEnrichPublicPages(rawList, params, (msg) => {
+    job.progress_message = msg;
+    persistDb();
+  });
+
+  const deepBuilt = buildCandidatesFromDeepExtraction(
+    deepSummary.businesses,
+    params,
+    dbLeads,
+    sourcePrefix,
+  );
+
+  // 2. Executa também extração via IA (NVIDIA / GLM Z.AI) ou determinística nos resultados individuais
+  const ext = await extractStructuredResults(rawList, params, job);
+  const searchBuilt = buildCandidatesFromZai(rawList, ext.items, params, dbLeads, sourcePrefix);
+
+  const merged = mergeCandidatesDedup(
+    [deepBuilt.candidates, searchBuilt.candidates],
+    params.max_results,
+  );
+
+  return {
+    candidates: merged,
+    rejectedCount: deepBuilt.rejectedCount + searchBuilt.rejectedCount,
+    aiUsed: ext.aiUsed,
+    extractorLabel: ext.extractorLabel,
+    deepSummary,
+  };
+}
+
+async function runKeenableSearchFlow(
+  params: TavilySearchParams,
+  job: TavilySearchJob,
+  dbLeads: Lead[],
+): Promise<FlowExecutionResult> {
+  const queries = buildDetailedProspectingQueries(params);
   const rawMap = new Map<string, EngineSearchResult>();
   const rawList: EngineSearchResult[] = [];
-  const perQuery = Math.min(20, Math.max(5, params.max_results));
+  const perQuery = params.max_results <= 0 ? 20 : Math.min(20, Math.max(15, params.max_results));
 
   for (let i = 0; i < queries.length; i++) {
     job.progress_message = `Consultando Keenable Search (${i + 1}/${queries.length})...`;
@@ -889,70 +1188,49 @@ async function runKeenableSearchFlow(
     }
   }
 
-  job.status = 'extraindo';
-  persistDb();
-  const ext = await extractStructuredResults(rawList, params, job);
-  const built = buildCandidatesFromZai(rawList, ext.items, params, dbLeads, 'keenable');
-  return {
-    candidates: built.candidates,
-    rejectedCount: built.rejectedCount,
-    aiUsed: ext.aiUsed,
-    extractorLabel: ext.extractorLabel,
-    queriesUsed: queries,
-  };
+  const processed = await processRawResultsWithDeepExtraction(
+    rawList,
+    params,
+    job,
+    dbLeads,
+    'keenable',
+  );
+  return { ...processed, queriesUsed: queries };
 }
 
 async function runParallelSearchFlow(
   params: TavilySearchParams,
   job: TavilySearchJob,
   dbLeads: Lead[],
-): Promise<{
-  candidates: TavilyCandidate[];
-  rejectedCount: number;
-  aiUsed: boolean;
-  extractorLabel: string;
-  queriesUsed: string[];
-}> {
+): Promise<FlowExecutionResult> {
   const queries = [
     `${params.niche} ${params.city} ${params.state.toUpperCase()} telefone`,
-    `${params.niche} ${params.city} ${params.state.toUpperCase()} WhatsApp`,
+    `${params.niche} ${params.city} ${params.state.toUpperCase()} CNPJ endereço`,
+    `${params.niche} ${params.city} ${params.state.toUpperCase()} whatsapp`,
   ];
-  if (params.subcategory) {
-    queries.push(`${params.subcategory} ${params.city} ${params.state.toUpperCase()}`);
-  }
-  const objective = `Encontrar empresas reais do nicho ${params.niche}${params.subcategory ? ` (${params.subcategory})` : ''} em ${params.city}/${params.state.toUpperCase()} com telefone, WhatsApp, endereço ou site oficial.`;
+  const objective = `Encontrar o máximo de empresas reais do nicho ${params.niche}${params.subcategory ? ` (${params.subcategory})` : ''} em ${params.city}/${params.state.toUpperCase()} com CNPJ, telefone, WhatsApp, endereço ou site oficial.`;
 
   job.progress_message = 'Consultando Parallel MCP (search.parallel.ai/mcp)...';
   persistDb();
   const rawList = await searchWithParallelMcp(objective, queries);
 
-  job.status = 'extraindo';
-  persistDb();
-  const ext = await extractStructuredResults(rawList, params, job);
-  const built = buildCandidatesFromZai(rawList, ext.items, params, dbLeads, 'parallel');
-  return {
-    candidates: built.candidates,
-    rejectedCount: built.rejectedCount,
-    aiUsed: ext.aiUsed,
-    extractorLabel: ext.extractorLabel,
-    queriesUsed: queries,
-  };
+  const processed = await processRawResultsWithDeepExtraction(
+    rawList,
+    params,
+    job,
+    dbLeads,
+    'parallel',
+  );
+  return { ...processed, queriesUsed: queries };
 }
 
 async function runZaiOnlySearch(
   params: TavilySearchParams,
   job: TavilySearchJob,
   cfg: ReturnType<typeof resolveZaiConfig>,
-): Promise<{
-  candidates: TavilyCandidate[];
-  rejectedCount: number;
-  aiUsed: boolean;
-  extractorLabel: string;
-  anyCache: boolean;
-  queriesUsed: string[];
-}> {
+): Promise<FlowExecutionResult> {
   const db = loadDb();
-  const zaiQueries = buildNicheQueries(params);
+  const zaiQueries = buildDetailedProspectingQueries(params);
   const rawMap = new Map<string, EngineSearchResult>();
   const rawList: EngineSearchResult[] = [];
   let anyCache = false;
@@ -974,17 +1252,16 @@ async function runZaiOnlySearch(
     }
   }
 
-  job.status = 'extraindo';
-  job.progress_message = `Validando e estruturando ${rawList.length} fontes públicas...`;
-  persistDb();
-
-  const ext = await extractStructuredResults(rawList, params, job);
-  const built = buildCandidatesFromZai(rawList, ext.items, params, db.leads, 'zai');
+  const processed = await processRawResultsWithDeepExtraction(
+    rawList,
+    params,
+    job,
+    db.leads,
+    'zai',
+  );
   return {
-    candidates: built.candidates,
-    rejectedCount: built.rejectedCount,
-    aiUsed: ext.aiUsed,
-    extractorLabel: ext.extractorLabel || `GLM Z.AI (${cfg.model})`,
+    ...processed,
+    extractorLabel: processed.extractorLabel || `GLM Z.AI (${cfg.model})`,
     anyCache,
     queriesUsed: zaiQueries,
   };
@@ -1020,6 +1297,17 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
     let extractorUsedLabel = '';
     const queriesUsed: string[] = [];
     const warnings: string[] = [];
+    const paywallNotes: string[] = [];
+    let totalPagesFetched = 0;
+    let totalCnpjsEnriched = 0;
+
+    const collectDeepMeta = (summary: DeepExtractionSummary) => {
+      totalPagesFetched += summary.pagesFetched;
+      totalCnpjsEnriched += summary.cnpjsEnriched;
+      for (const n of summary.paywallNotices) {
+        if (!paywallNotes.includes(n)) paywallNotes.push(n);
+      }
+    };
 
     if (engine === 'keenable') {
       const kRes = await runKeenableSearchFlow(params, job, db.leads);
@@ -1028,6 +1316,7 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
       aiUsed = kRes.aiUsed;
       extractorUsedLabel = kRes.extractorLabel;
       finalCandidates = kRes.candidates;
+      collectDeepMeta(kRes.deepSummary);
     } else if (engine === 'parallel') {
       const pRes = await runParallelSearchFlow(params, job, db.leads);
       queriesUsed.push(...pRes.queriesUsed);
@@ -1035,14 +1324,16 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
       aiUsed = pRes.aiUsed;
       extractorUsedLabel = pRes.extractorLabel;
       finalCandidates = pRes.candidates;
+      collectDeepMeta(pRes.deepSummary);
     } else if (engine === 'zai') {
       const zRes = await runZaiOnlySearch(params, job, cfg);
       queriesUsed.push(...zRes.queriesUsed);
       totalRejected += zRes.rejectedCount;
       aiUsed = zRes.aiUsed;
-      anyCache = zRes.anyCache;
+      anyCache = Boolean(zRes.anyCache);
       extractorUsedLabel = zRes.extractorLabel;
       finalCandidates = zRes.candidates;
+      collectDeepMeta(zRes.deepSummary);
     } else {
       // Modo combinado: Keenable + Parallel MCP (+ GLM Z.AI se configurado)
       const lists: TavilyCandidate[][] = [];
@@ -1053,6 +1344,7 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
         const kRes = await runKeenableSearchFlow(params, job, db.leads);
         queriesUsed.push(...kRes.queriesUsed);
         totalRejected += kRes.rejectedCount;
+        collectDeepMeta(kRes.deepSummary);
         if (kRes.aiUsed) {
           aiUsed = true;
           extractorUsedLabel = kRes.extractorLabel;
@@ -1069,6 +1361,7 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
         const pRes = await runParallelSearchFlow(params, job, db.leads);
         queriesUsed.push(...pRes.queriesUsed);
         totalRejected += pRes.rejectedCount;
+        collectDeepMeta(pRes.deepSummary);
         if (pRes.aiUsed) {
           aiUsed = true;
           extractorUsedLabel = pRes.extractorLabel;
@@ -1086,6 +1379,7 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
           const zRes = await runZaiOnlySearch(params, job, cfg);
           queriesUsed.push(...zRes.queriesUsed);
           totalRejected += zRes.rejectedCount;
+          collectDeepMeta(zRes.deepSummary);
           if (zRes.aiUsed) {
             aiUsed = true;
             extractorUsedLabel = zRes.extractorLabel;
@@ -1122,11 +1416,16 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
     job.results_found = finalCandidates.length;
     job.ai_extraction_used = aiUsed;
     job.status = 'concluido';
-    const rejectedSuffix =
-      totalRejected > 0 ? ` (${totalRejected} descartada(s) sem validação)` : '';
+    const detailParts = [
+      totalPagesFetched > 0 ? `${totalPagesFetched} página(s) pública(s) lida(s)` : '',
+      totalCnpjsEnriched > 0 ? `${totalCnpjsEnriched} CNPJ(s) ativo(s) via Receita Federal` : '',
+      totalRejected > 0 ? `${totalRejected} descartada(s) na verificação` : '',
+    ].filter(Boolean);
+    const detailSuffix = detailParts.length > 0 ? ` (${detailParts.join(' · ')})` : '';
     const extractorSuffix = extractorUsedLabel ? ` · IA: ${extractorUsedLabel}` : '';
     const warningSuffix = warnings.length > 0 ? ` · Aviso: ${warnings.join(', ')}` : '';
-    job.progress_message = `Concluído via ${providerLabel}: ${finalCandidates.length} empresa(s) real(is) verificada(s)${rejectedSuffix}${extractorSuffix}${warningSuffix}.`;
+    const paywallSuffix = paywallNotes.length > 0 ? ` · Observação: ${paywallNotes[0]}` : '';
+    job.progress_message = `Concluído via ${providerLabel}: ${finalCandidates.length} empresa(s) real(is) verificada(s)${detailSuffix}${extractorSuffix}${warningSuffix}${paywallSuffix}`;
     job.finished_at = new Date().toISOString();
 
     db.prospect_searches.unshift({
@@ -1151,7 +1450,7 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
       'prospecting',
       job.id,
       `${engine}_busca`,
-      `Prospecção ${providerLabel} concluída: ${params.niche} em ${params.city}/${params.state} (${finalCandidates.length} empresas reais verificadas${rejectedSuffix})`,
+      `Prospecção ${providerLabel} concluída: ${params.niche} em ${params.city}/${params.state} (${finalCandidates.length} empresas reais verificadas${detailSuffix})`,
       actorName,
     );
   } catch (err: unknown) {

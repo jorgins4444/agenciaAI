@@ -21,6 +21,7 @@ import {
   upsertLeadsBatchToSupabase,
 } from './server/supabaseLeads.ts';
 import { ALLOWED_SALES_STAGES, GeminiService } from './server/geminiService.ts';
+import { REGISTERED_CITY_STATES, getCitiesForState } from './src/data/brazilianCities.ts';
 import { enqueuePersistentTask, runWorkerCycle, type WorkerServiceName } from './server/agentWorkers.ts';
 import {
   createOrEnsureEvolutionInstance,
@@ -1318,12 +1319,16 @@ app.delete('/api/tavily/keys/:id', requireAuth, requireAdmin, (req: AuthRequest,
 app.post('/api/prospecting/jobs', requireAuth, async (req: AuthRequest, res) => {
   const schema = z.object({
     state: z.string().trim().min(2).max(2),
-    city: z.string().trim().min(2).max(100),
+    city: z.string().trim().max(100).optional().default(''),
     niche: z.string().trim().min(2).max(80),
     subcategory: z.string().trim().max(80).optional().default(''),
     keywords: z.string().trim().max(200).optional().default(''),
     segment: z.enum(['food', 'servicos']),
-    max_results: z.number().int().min(1).max(20).default(10),
+    max_results: z
+      .number()
+      .int()
+      .refine((v) => v === 0 || v >= 30, 'Informe no mínimo 30 empresas ou 0 para ilimitado.')
+      .default(30),
     search_depth: z.enum(['basic', 'advanced']).default('advanced'),
     require_phone: z.boolean().optional().default(false),
     require_website: z.boolean().optional().default(false),
@@ -1332,15 +1337,38 @@ app.post('/api/prospecting/jobs', requireAuth, async (req: AuthRequest, res) => 
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    safeError(res, 400, 'Preencha estado, cidade, nicho e parâmetros válidos.');
+    safeError(res, 400, 'Preencha estado, nicho e parâmetros válidos.');
     return;
   }
+
+  let resolvedCity = parsed.data.city.trim();
+  const stateUf = parsed.data.state.trim().toUpperCase();
+  if (!resolvedCity) {
+    const stateCities = getCitiesForState(stateUf);
+    if (stateCities.length === 0) {
+      safeError(
+        res,
+        400,
+        `Informe a cidade para ${stateUf} ou selecione um estado com lista cadastrada (${REGISTERED_CITY_STATES.join(', ')}) para sorteio automático.`,
+      );
+      return;
+    }
+    const dbSnap = loadDb();
+    const lastCity = (dbSnap.prospect_searches.find((s) => s.state.toUpperCase() === stateUf)?.city || '').toLowerCase();
+    const pool = stateCities.length > 1 ? stateCities.filter((c) => c.toLowerCase() !== lastCity) : stateCities;
+    resolvedCity = pool[Math.floor(Math.random() * pool.length)] || stateCities[0];
+  } else if (resolvedCity.length < 2) {
+    safeError(res, 400, 'Informe um nome de cidade válido ou deixe em Aleatória.');
+    return;
+  }
+
+  const jobParams = { ...parsed.data, state: stateUf, city: resolvedCity };
   const actorName = req.user?.full_name || 'Usuário';
   // Em ambiente serverless (Vercel), aguarda a conclusão antes de responder
   // para evitar que a função seja congelada antes do término da busca.
   const job = process.env.VERCEL
-    ? await runZaiJob(parsed.data, actorName)
-    : enqueueZaiJob(parsed.data, actorName);
+    ? await runZaiJob(jobParams, actorName)
+    : enqueueZaiJob(jobParams, actorName);
   const statusCode =
     job.status === 'erro' || job.status === 'limite_atingido'
       ? 400
@@ -1373,6 +1401,8 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
     company_name: z.string().trim().min(2).max(160),
     phone: z.string().optional().default(''),
     whatsapp: z.string().optional().default(''),
+    email: z.string().optional().default(''),
+    cnpj: z.string().optional().default(''),
     address: z.string().optional().default(''),
     neighborhood: z.string().optional().default(''),
     city: z.string().trim().min(2).max(100),
@@ -1394,7 +1424,7 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
 
   const schema = z.object({
     job_id: z.string().optional(),
-    candidates: z.array(candidateSchema).min(1).max(50),
+    candidates: z.array(candidateSchema).min(1).max(2000),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -1467,7 +1497,7 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
       contact_name: '',
       phone: normPhone,
       whatsapp: normWa,
-      email: '',
+      email: (item.email || '').trim().toLowerCase(),
       address: item.address,
       neighborhood: item.neighborhood,
       city: item.city,
@@ -1493,9 +1523,11 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
       opportunity_score: scored.score,
       score_explanation: scored.explanation,
       estimated_value: 250,
-      notes: item.activity_description
-        ? `Atividade identificada: ${item.activity_description}\nFonte: ${item.source_url}`
-        : `Fonte: ${item.source_url}`,
+      notes: [
+        item.cnpj ? `CNPJ: ${item.cnpj}` : '',
+        item.activity_description ? `Atividade identificada: ${item.activity_description}` : '',
+        `Fonte: ${item.source_url}`,
+      ].filter(Boolean).join('\n'),
       consent_status: 'pendente' as const,
       consent_origin: 'Aguardando autorização (telefone público não autoriza disparo)',
       consent_date: null,

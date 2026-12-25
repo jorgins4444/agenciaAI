@@ -113,6 +113,8 @@ export interface TavilyCandidate {
   phone: string;
   whatsapp: string;
   whatsapp_evidence: string;
+  email?: string;
+  cnpj?: string;
   address: string;
   neighborhood: string;
   city: string;

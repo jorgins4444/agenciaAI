@@ -8,8 +8,10 @@ import {
   Save,
   Search,
   ShieldAlert,
+  Shuffle,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { getCitiesForState, pickRandomCityForState } from '../data/brazilianCities';
 import {
   BRAZIL_STATES,
   FOOD_NICHES,
@@ -59,8 +61,10 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
   const [subcategory, setSubcategory] = useState('');
   const [keywords, setKeywords] = useState('');
   const [stateUf, setStateUf] = useState('MA');
-  const [city, setCity] = useState('Bacabal');
-  const [maxResults, setMaxResults] = useState(10);
+  const [city, setCity] = useState('');
+  const registeredCities = getCitiesForState(stateUf);
+  const [maxResults, setMaxResults] = useState(30);
+  const [unlimitedResults, setUnlimitedResults] = useState(false);
   const [searchDepth, setSearchDepth] = useState<'basic' | 'advanced'>('advanced');
   const [requirePhone, setRequirePhone] = useState(false);
   const [requireWebsite, setRequireWebsite] = useState(false);
@@ -191,7 +195,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
           subcategory,
           keywords,
           segment,
-          max_results: Number(maxResults),
+          max_results: unlimitedResults ? 0 : Math.max(30, Number(maxResults) || 30),
           search_depth: searchDepth,
           require_phone: requirePhone,
           require_website: requireWebsite,
@@ -423,7 +427,14 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                 <label className="text-xs text-slate-300">Estado (UF)</label>
                 <select
                   value={stateUf}
-                  onChange={(e) => setStateUf(e.target.value)}
+                  onChange={(e) => {
+                    const nextUf = e.target.value;
+                    setStateUf(nextUf);
+                    const nextCities = getCitiesForState(nextUf);
+                    if (nextCities.length > 0) {
+                      setCity((prev) => (nextCities.includes(prev) ? prev : ''));
+                    }
+                  }}
                   className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white"
                 >
                   {BRAZIL_STATES.map((uf) => (
@@ -433,15 +444,51 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs text-slate-300">Cidade</label>
-                <input
-                  type="text"
-                  required
-                  value={city}
-                  onChange={(e) => setCity(e.target.value)}
-                  placeholder="Ex.: Bacabal"
-                  className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white"
-                />
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs text-slate-300">
+                    Cidade
+                    {registeredCities.length > 0 && (
+                      <span className="text-[11px] text-slate-500 ml-1">
+                        ({registeredCities.length})
+                      </span>
+                    )}
+                  </label>
+                  {registeredCities.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const picked = pickRandomCityForState(stateUf);
+                        if (picked) setCity(picked);
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] text-[#8EA2FF] hover:text-white cursor-pointer"
+                      title={`Sortear uma cidade de ${stateUf}`}
+                    >
+                      <Shuffle className="w-3 h-3" />
+                      Sortear
+                    </button>
+                  )}
+                </div>
+                {registeredCities.length > 0 ? (
+                  <select
+                    value={city}
+                    onChange={(e) => setCity(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white"
+                  >
+                    <option value="">Aleatória (sortear automaticamente)</option>
+                    {registeredCities.map((cName) => (
+                      <option key={cName} value={cName}>{cName}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    required
+                    value={city}
+                    onChange={(e) => setCity(e.target.value)}
+                    placeholder="Ex.: Fortaleza"
+                    className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white"
+                  />
+                )}
               </div>
 
               <div className="space-y-1.5">
@@ -480,14 +527,30 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs text-slate-300">Máximo de resultados</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs text-slate-300">Limite de empresas</label>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-[#8EA2FF] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={unlimitedResults}
+                      onChange={(e) => setUnlimitedResults(e.target.checked)}
+                    />
+                    Ilimitado
+                  </label>
+                </div>
                 <input
                   type="number"
-                  min={1}
-                  max={20}
-                  value={maxResults}
+                  min={30}
+                  disabled={unlimitedResults}
+                  value={unlimitedResults ? '' : maxResults}
+                  placeholder="Sem limite"
                   onChange={(e) => setMaxResults(Number(e.target.value))}
-                  className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm font-mono tabular-nums text-white"
+                  onBlur={() => {
+                    if (!unlimitedResults && (!Number.isFinite(maxResults) || maxResults < 30)) {
+                      setMaxResults(30);
+                    }
+                  }}
+                  className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm font-mono tabular-nums text-white disabled:opacity-50"
                 />
               </div>
 
@@ -612,8 +675,14 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                         : `GLM Z.AI (${zaiStatus?.model || 'glm-4.5-air'})`}
                 </div>
               </div>
-              <div className="text-[11px] text-slate-500">
-                Consultas geradas: {activeJob.queries_used.join(' · ')}
+              <div className="text-[11px] text-slate-500 space-y-1">
+                <div>
+                  Cidade pesquisada:{' '}
+                  <span className="text-slate-200 font-medium">
+                    {activeJob.params.city}/{activeJob.params.state}
+                  </span>
+                </div>
+                <div>Consultas geradas: {activeJob.queries_used.join(' · ')}</div>
               </div>
             </section>
           )}
@@ -676,8 +745,16 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                               <div className="text-[11px] text-slate-400 line-clamp-2 mt-0.5">
                                 {c.activity_description || `${c.niche} em ${c.city}/${c.state}`}
                               </div>
-                              {c.address && (
-                                <div className="text-[11px] text-slate-500 mt-0.5">{c.address}</div>
+                              {(c.address || c.neighborhood) && (
+                                <div className="text-[11px] text-slate-500 mt-0.5">
+                                  {[c.address, c.neighborhood].filter(Boolean).join(' · ')}
+                                  {c.cep ? ` · CEP ${c.cep}` : ''}
+                                </div>
+                              )}
+                              {c.cnpj && (
+                                <div className="text-[10px] font-mono text-emerald-400/90 mt-0.5">
+                                  CNPJ ativo: {c.cnpj.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5')}
+                                </div>
                               )}
                               {srcHref && (
                                 <a
@@ -696,6 +773,11 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                               {c.whatsapp && (
                                 <div className="text-[11px] text-emerald-400 mt-0.5">
                                   WhatsApp: {c.whatsapp}
+                                </div>
+                              )}
+                              {c.email && (
+                                <div className="text-[11px] font-sans text-slate-400 mt-0.5 truncate max-w-[190px]">
+                                  {c.email}
                                 </div>
                               )}
                             </td>

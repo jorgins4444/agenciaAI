@@ -14,6 +14,7 @@ import { getProviderEnvStatus } from './aiProvider.ts';
 import { getWhatsAppEnvStatus, isPhoneSuppressed, sendWhatsAppMessage } from './whatsappService.ts';
 import { normalizeBrazilianPhone } from './tavilyService.ts';
 import { runZaiJob } from './zaiService.ts';
+import { REGISTERED_CITY_STATES, pickRandomCityForState } from '../src/data/brazilianCities.ts';
 import { ensureRuntimeConfigLoaded } from './runtimeConfig.ts';
 import {
   getBaseOrigin,
@@ -590,7 +591,7 @@ function buildTools(): ToolDefinition[] {
       description: 'Inicia uma pesquisa de prospecção de empresas reais verificadas via Keenable Search, Parallel MCP, GLM Z.AI ou modo combinado.',
       inputSchema: {
         type: 'object',
-        required: ['state', 'city', 'niche'],
+        required: ['state', 'niche'],
         properties: {
           state: { type: 'string' },
           city: { type: 'string' },
@@ -607,19 +608,32 @@ function buildTools(): ToolDefinition[] {
         const input = z
           .object({
             state: z.string().trim().min(2),
-            city: z.string().trim().min(2),
+            city: z.string().trim().max(100).optional().default(''),
             niche: z.string().trim().min(2),
             subcategory: z.string().optional().default(''),
             keywords: z.string().optional().default(''),
             segment: z.enum(['food', 'servicos']).default('servicos'),
-            max_results: z.number().int().min(1).max(20).default(10),
+            max_results: z
+              .number()
+              .int()
+              .refine((v) => v === 0 || v >= 30, 'Use no mínimo 30 ou 0 para ilimitado.')
+              .default(30),
             search_depth: z.enum(['basic', 'advanced']).default('basic'),
             engine: z.enum(['keenable', 'parallel', 'hybrid', 'zai']).optional(),
           })
           .parse(args);
+        const stateUf = input.state.toUpperCase();
+        const city = input.city || pickRandomCityForState(stateUf) || '';
+        if (!city) {
+          throw new Error(
+            `Informe a cidade para ${stateUf} ou use um estado cadastrado (${REGISTERED_CITY_STATES.join(', ')}) para sorteio automático.`,
+          );
+        }
         const job = await runZaiJob(
           {
             ...input,
+            state: stateUf,
+            city,
             require_phone: false,
             require_website: false,
             require_instagram: false,
