@@ -164,6 +164,29 @@ export async function upsertLeadsBatchToSupabase(
   }
 }
 
+export async function deleteAllLeadsFromSupabase(
+  companyId?: string,
+): Promise<{ ok: boolean; error?: string }> {
+  if (!isSupabaseMode()) return { ok: true };
+  const sb = getSupabaseAdmin();
+  if (!sb) return { ok: false, error: 'Cliente Supabase não inicializado.' };
+
+  try {
+    const companyUuid = toUuid(companyId || DEFAULT_COMPANY_ID) || toUuid(DEFAULT_COMPANY_ID)!;
+    const { error } = await sb.from('leads').delete().eq('company_id', companyUuid);
+    if (error) {
+      console.error('Erro ao apagar todos os leads no Supabase:', error.message);
+      return { ok: false, error: error.message };
+    }
+    lastLoadedAt = 0;
+    return { ok: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('Exceção ao apagar todos os leads no Supabase:', msg);
+    return { ok: false, error: msg };
+  }
+}
+
 export async function loadLeadsFromSupabase(force = false): Promise<void> {
   if (!isSupabaseMode()) return;
   if (!force && lastLoadedAt > 0 && Date.now() - lastLoadedAt < LEADS_CACHE_TTL_MS) {
@@ -192,6 +215,9 @@ export async function loadLeadsFromSupabase(force = false): Promise<void> {
       }
 
       if (!Array.isArray(rows) || rows.length === 0) {
+        const db = loadDb();
+        db.leads = db.leads.filter((local) => Date.now() - new Date(local.updated_at).getTime() < 30_000);
+        if (db.leads.length === 0) db.consents = [];
         lastLoadedAt = Date.now();
         return;
       }

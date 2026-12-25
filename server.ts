@@ -15,6 +15,7 @@ import {
 import { getMcpRuntimeStatus, registerMcpRoutes } from './server/mcpRoute.ts';
 import { getMcpOAuthPublicStatus, registerMcpOAuthRoutes } from './server/mcpOAuth.ts';
 import {
+  deleteAllLeadsFromSupabase,
   findLeadById,
   loadLeadsFromSupabase,
   upsertLeadToSupabase,
@@ -749,6 +750,46 @@ app.post('/api/leads/cleanup-examples', requireAuth, requireAdmin, async (req: A
   res.json({
     removed_count: removed.length,
     removed_names: removed.map((l) => l.company_name),
+  });
+});
+
+app.post('/api/leads/delete-all', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    confirm_text: z.string().trim(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success || parsed.data.confirm_text.toUpperCase() !== 'APAGAR') {
+    safeError(res, 400, 'Confirmação inválida. Digite APAGAR para remover todos os leads.');
+    return;
+  }
+
+  await loadLeadsFromSupabase(true);
+  const db = loadDb();
+  const previousCount = db.leads.filter((l) => !l.deleted_at).length;
+  const totalStored = db.leads.length;
+
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const sbDel = await deleteAllLeadsFromSupabase(companyId);
+  if (!sbDel.ok && isSupabaseMode()) {
+    safeError(res, 502, `Falha ao apagar leads no Supabase: ${sbDel.error}`);
+    return;
+  }
+
+  db.leads = [];
+  db.consents = [];
+  persistDb();
+
+  logActivity(
+    'leads',
+    null,
+    'exclusao_total_leads',
+    `Exclusão total executada: ${previousCount} lead(s) ativo(s) (${totalStored} registro(s) no total) removido(s) permanentemente.`,
+    req.user?.full_name || 'Administrador',
+  );
+
+  res.json({
+    deleted_count: previousCount,
+    total_removed: totalStored,
   });
 });
 

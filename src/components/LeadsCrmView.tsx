@@ -38,6 +38,9 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   const [leads, setLeads] = useState<Lead[]>([]);
   const [exampleLeadsCount, setExampleLeadsCount] = useState(0);
   const [cleaningExamples, setCleaningExamples] = useState(false);
+  const [deleteAllOpen, setDeleteAllOpen] = useState(false);
+  const [deleteAllConfirm, setDeleteAllConfirm] = useState('');
+  const [deletingAll, setDeletingAll] = useState(false);
   const [suppression, setSuppression] = useState<SuppressionEntry[]>([]);
   const [viewMode, setViewMode] = useState<'table' | 'kanban' | 'suppression'>('table');
   const [search, setSearch] = useState('');
@@ -126,6 +129,37 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
       setError(err instanceof Error ? err.message : 'Erro ao remover leads de exemplo.');
     } finally {
       setCleaningExamples(false);
+    }
+  };
+
+  const handleDeleteAllLeads = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (deleteAllConfirm.trim().toUpperCase() !== 'APAGAR') return;
+    setError(null);
+    setFeedback(null);
+    setDeletingAll(true);
+    try {
+      const res = await apiRequest<{ deleted_count: number; total_removed: number }>(
+        '/api/leads/delete-all',
+        {
+          method: 'POST',
+          body: JSON.stringify({ confirm_text: deleteAllConfirm.trim() }),
+        },
+      );
+      setDeleteAllOpen(false);
+      setDeleteAllConfirm('');
+      setSelectedLead(null);
+      setFeedback(
+        res.deleted_count > 0 || res.total_removed > 0
+          ? `Todos os leads foram apagados permanentemente (${res.deleted_count} lead(s) ativo(s)).`
+          : 'A base de leads já estava vazia.',
+      );
+      loadLeads();
+      onDataChanged();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao apagar todos os leads.');
+    } finally {
+      setDeletingAll(false);
     }
   };
 
@@ -381,14 +415,28 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
             Visualização em tabela e Kanban, detecção de duplicidade, exclusão lógica, consentimento LGPD e lista de supressão.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setCreateOpen(true)}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
-        >
-          <Plus className="w-4 h-4" />
-          Novo lead
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            disabled={leads.length === 0 || deletingAll}
+            onClick={() => {
+              setDeleteAllConfirm('');
+              setDeleteAllOpen(true);
+            }}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-40 disabled:cursor-not-allowed border border-rose-500/30 text-rose-300 text-xs font-semibold cursor-pointer whitespace-nowrap"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            Apagar todos
+          </button>
+          <button
+            type="button"
+            onClick={() => setCreateOpen(true)}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            Novo lead
+          </button>
+        </div>
       </div>
 
       {exampleLeadsCount > 0 && (
@@ -1018,6 +1066,78 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
             <div className="flex justify-end gap-3">
               <button type="button" onClick={() => setCreateOpen(false)} className="px-4 py-2 rounded-lg text-xs text-slate-300 hover:text-white cursor-pointer">Cancelar</button>
               <button type="submit" className="px-4 py-2 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-semibold cursor-pointer">Salvar lead</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal de confirmação para apagar todos os leads */}
+      {deleteAllOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-black/75"
+            onClick={() => {
+              if (!deletingAll) setDeleteAllOpen(false);
+            }}
+          />
+          <form
+            onSubmit={handleDeleteAllLeads}
+            className="relative w-full max-w-md rounded-xl bg-[#0E1117] border border-rose-500/30 p-6 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-lg bg-rose-500/15 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5 text-rose-400" />
+                </div>
+                <div>
+                  <h2 className="font-display text-base font-semibold text-white">
+                    Apagar todos os leads?
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Esta ação removerá permanentemente <strong className="text-white">{leads.length} lead(s)</strong> e seus registros de consentimento do sistema (incluindo banco de dados). Não é possível desfazer.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={deletingAll}
+                onClick={() => setDeleteAllOpen(false)}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs text-slate-300">
+                Digite <strong className="font-mono text-rose-300">APAGAR</strong> para confirmar
+              </label>
+              <input
+                type="text"
+                autoFocus
+                value={deleteAllConfirm}
+                onChange={(e) => setDeleteAllConfirm(e.target.value)}
+                placeholder="APAGAR"
+                className="w-full h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-600"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={deletingAll}
+                onClick={() => setDeleteAllOpen(false)}
+                className="px-4 py-2 rounded-lg text-xs text-slate-300 hover:text-white cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={deletingAll || deleteAllConfirm.trim().toUpperCase() !== 'APAGAR'}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold cursor-pointer"
+              >
+                {deletingAll ? 'Apagando...' : 'Apagar todos os leads'}
+              </button>
             </div>
           </form>
         </div>
