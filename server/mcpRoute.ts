@@ -29,6 +29,7 @@ import {
   testProspectingEngine,
 } from './prospectingEngines.ts';
 import {
+  cleanCompanyNameForCity,
   isExampleOrFictitiousLead,
   isValidPublicSourceUrl,
 } from './leadVerifier.ts';
@@ -860,6 +861,10 @@ function buildTools(): ToolDefinition[] {
           ) {
             rejectedUnverified += 1;
             continue;
+          }
+          const cleanedName = cleanCompanyNameForCity(item.company_name, item.city, item.state);
+          if (cleanedName.length >= 2) {
+            item.company_name = cleanedName;
           }
           const normPhone = normalizeBrazilianPhone(item.phone || '');
           const normWa = normalizeBrazilianPhone(item.whatsapp || '');

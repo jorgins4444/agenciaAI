@@ -68,6 +68,7 @@ import {
   testZaiConnection,
 } from './server/zaiService.ts';
 import {
+  cleanCompanyNameForCity,
   isExampleOrFictitiousLead,
   isValidPublicSourceUrl,
 } from './server/leadVerifier.ts';
@@ -1505,6 +1506,12 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
     ) {
       rejectedUnverified += 1;
       continue;
+    }
+
+    // Remove cidade/UF anexados ao nome comercial antes de deduplicar e gravar no CRM
+    const cleanedCompanyName = cleanCompanyNameForCity(item.company_name, item.city, item.state);
+    if (cleanedCompanyName.length >= 2) {
+      item.company_name = cleanedCompanyName;
     }
 
     const normPhone = normalizeBrazilianPhone(item.phone);

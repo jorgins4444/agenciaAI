@@ -158,6 +158,143 @@ export function sanitizeInstagramHandleOrUrl(raw: string): string {
   return trimmed;
 }
 
+const STOPWORDS_PT = new Set(['de', 'da', 'do', 'das', 'dos', 'e', 'em', 'na', 'no', 'nas', 'nos', 'a', 'o', 'as', 'os']);
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildAccentInsensitivePattern(phrase: string): string {
+  const charMap: Record<string, string> = {
+    a: '[aàáâãä]',
+    e: '[eèéêë]',
+    i: '[iìíîï]',
+    o: '[oòóôõö]',
+    u: '[uùúûü]',
+    c: '[cç]',
+    n: '[nñ]',
+  };
+  return phrase
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .split('')
+    .map((ch) => {
+      if (/\s/.test(ch)) return '\\s+';
+      const lower = ch.toLowerCase();
+      return charMap[lower] || escapeRegexLiteral(ch);
+    })
+    .join('');
+}
+
+/**
+ * Remove o nome da cidade e/ou UF quando anexados ao título comercial da empresa
+ * (ex.: "Salão Beauty Mais Imperatriz" -> "Salão Beauty Mais",
+ *       "Salão Beauty Mais - Imperatriz/MA" -> "Salão Beauty Mais",
+ *       "Salão Beauty Mais em Imperatriz" -> "Salão Beauty Mais").
+ * Preserva nomes legítimos onde a cidade faz parte direta da marca (ex.: "Pizzaria Imperatriz").
+ */
+export function cleanCompanyNameForCity(
+  rawName: string,
+  city?: string,
+  state?: string,
+  opts?: { skipBareCityStrip?: boolean },
+): string {
+  let name = (rawName || '').replace(/\s+/g, ' ').trim();
+  if (!name) return '';
+
+  const cityClean = (city || '').replace(/\s+/g, ' ').trim();
+  const stateClean = (state || '').trim().toUpperCase().slice(0, 2);
+  const cityPat = cityClean.length >= 3 ? buildAccentInsensitivePattern(cityClean) : '';
+  const statePat = stateClean.length === 2 ? escapeRegexLiteral(stateClean) : '';
+
+  for (let pass = 0; pass < 2; pass += 1) {
+    const before = name;
+
+    // 1. Cidade/UF entre parênteses no final: "Salão X (Imperatriz - MA)" ou "(Imperatriz)"
+    if (cityPat) {
+      const parenCityRe = new RegExp(
+        `\\s*\\(\\s*(?:em\\s+)?${cityPat}(?:\\s*[-/–—,]\\s*${statePat || '[A-Z]{2}'})?\\s*\\)\\s*$`,
+        'i',
+      );
+      const next = name.replace(parenCityRe, '').trim();
+      if (next.length >= 2) name = next;
+    }
+
+    // 2. Separador explícito + cidade (+ UF opcional) no final:
+    //    "Salão X - Imperatriz - MA", "Salão X | Imperatriz/MA", "Salão X, Imperatriz"
+    if (cityPat) {
+      const sepTailRe = new RegExp(
+        `\\s*(?:[-–—|/,•·:]|\\b(?:em|na|no)\\s+(?:cidade\\s+de\\s+)?)(?:\\s*${cityPat})(?:\\s*(?:[-–—/,]|\\s+)\\s*${statePat || '[A-Z]{2}'})?\\s*$`,
+        'i',
+      );
+      const match = name.match(sepTailRe);
+      if (match) {
+        const candidate = name.slice(0, match.index).replace(/[\s\-–—|/,•·:]+$/, '').trim();
+        if (candidate.length >= 2) name = candidate;
+      }
+    }
+
+    // 3. Cidade + UF separados por barra/hífen/espaço no final sem separador antes:
+    //    "Salão Beauty Mais Imperatriz/MA", "Salão Beauty Mais Imperatriz MA"
+    if (cityPat && statePat) {
+      const cityUfTailRe = new RegExp(
+        `\\s+${cityPat}\\s*(?:[-–—/,]|\\s+)\\s*${statePat}\\s*$`,
+        'i',
+      );
+      const match = name.match(cityUfTailRe);
+      if (match) {
+        const candidate = name.slice(0, match.index).replace(/[\s\-–—|/,•·:]+$/, '').trim();
+        if (candidate.length >= 2) name = candidate;
+      }
+    }
+
+    // 4. Prefixo explícito "Imperatriz - Salão Beauty Mais" ou "Imperatriz/MA: ..."
+    if (cityPat) {
+      const headRe = new RegExp(
+        `^\\s*${cityPat}(?:\\s*(?:[-–—/,]|\\s+)\\s*${statePat || '[A-Z]{2}'})?\\s*[-–—|/:]\\s*`,
+        'i',
+      );
+      const match = name.match(headRe);
+      if (match) {
+        const candidate = name.slice(match[0].length).trim();
+        if (candidate.length >= 2) name = candidate;
+      }
+    }
+
+    // 5. Apenas UF solta após separador no final: "Salão Beauty Mais - MA" / "/ MA"
+    if (statePat) {
+      const ufTailRe = new RegExp(`\\s*[-–—/,|]\\s*${statePat}\\s*$`, 'i');
+      const match = name.match(ufTailRe);
+      if (match) {
+        const candidate = name.slice(0, match.index).replace(/[\s\-–—|/,•·:]+$/, '').trim();
+        if (candidate.length >= 2) name = candidate;
+      }
+    }
+
+    // 6. Cidade anexada diretamente por espaço no final:
+    //    "Salão Beauty Mais Imperatriz" -> "Salão Beauty Mais"
+    //    Protege marcas curtas como "Pizzaria Imperatriz" ou "Restaurante São Luís"
+    if (cityPat && !opts?.skipBareCityStrip) {
+      const bareTailRe = new RegExp(`\\s+${cityPat}\\s*$`, 'i');
+      const match = name.match(bareTailRe);
+      if (match) {
+        const candidate = name.slice(0, match.index).trim();
+        const meaningfulWords = candidate
+          .split(/\s+/)
+          .filter((w) => w.length >= 2 && !STOPWORDS_PT.has(w.toLowerCase()));
+        if (candidate.length >= 6 && meaningfulWords.length >= 2) {
+          name = candidate;
+        }
+      }
+    }
+
+    name = name.replace(/[\s\-–—|/,•·:]+$/, '').replace(/\s+/g, ' ').trim();
+    if (name === before) break;
+  }
+
+  return name.slice(0, 140);
+}
+
 export function verifyRealCandidateInput(input: {
   company_name: string;
   source_url: string;
@@ -166,8 +303,10 @@ export function verifyRealCandidateInput(input: {
   current_website: string;
   instagram: string;
   facebook: string;
+  city?: string;
   state?: string;
   source_cnpj?: string;
+  skipBareCityStrip?: boolean;
 }):
   | {
       ok: true;
@@ -180,7 +319,10 @@ export function verifyRealCandidateInput(input: {
       facebook: string;
     }
   | { ok: false; reason: string } {
-  const companyName = (input.company_name || '').trim().slice(0, 140);
+  const cleanedRaw = cleanCompanyNameForCity(input.company_name || '', input.city, input.state, {
+    skipBareCityStrip: input.skipBareCityStrip,
+  });
+  const companyName = (cleanedRaw || (input.company_name || '').trim()).slice(0, 140);
   if (isSuspiciousBusinessName(companyName)) {
     return { ok: false, reason: 'Nome inválido, genérico, lista/diretório ou exemplo fictício.' };
   }

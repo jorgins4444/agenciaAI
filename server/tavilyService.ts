@@ -14,6 +14,7 @@ import {
   TavilyNoKeysAvailableError,
   TavilyValidationError,
 } from './tavilyKeyManager.ts';
+import { cleanCompanyNameForCity } from './leadVerifier.ts';
 
 const STATE_NAMES: Record<string, string> = {
   AC: 'Acre',
@@ -436,7 +437,8 @@ function buildCandidates(
         : null;
     if (!src) continue;
     const sourceUrl = src.url || '';
-    const companyName = (item.company_name || '').trim().slice(0, 140);
+    const rawCompanyName = (item.company_name || '').trim().slice(0, 140);
+    const companyName = cleanCompanyNameForCity(rawCompanyName, params.city, params.state) || rawCompanyName;
     if (!companyName || companyName.length < 2) continue;
 
     const phone = normalizeBrazilianPhone(item.phone || '');

@@ -20,6 +20,7 @@ import {
   normalizeBrazilianPhone,
 } from './tavilyService.ts';
 import {
+  cleanCompanyNameForCity,
   isValidPublicSourceUrl,
   verifyRealCandidateInput,
 } from './leadVerifier.ts';
@@ -433,6 +434,7 @@ async function extractWithGlmZai(
                 '- NUNCA invente telefone, WhatsApp, endereço, CEP ou redes sociais.',
                 '- Se não houver evidência clara no texto, deixe o campo vazio ("").',
                 '- NÃO confunda telefone de diretórios (iFood, GuiaMais, TripAdvisor, Apontador) com o telefone da empresa.',
+                '- Em company_name, informe APENAS o nome comercial da empresa, SEM anexar o nome da cidade ou UF (ex.: "Salão Beauty Mais", nunca "Salão Beauty Mais Imperatriz" ou "Salão Beauty Mais - Imperatriz/MA").',
                 '- Só preencha whatsapp quando o texto mencionar explicitamente WhatsApp ou link wa.me/api.whatsapp.com da empresa.',
                 '- Ignore artigos de lista ("As 10 melhores...") que não representem uma empresa específica.',
               ].join('\n'),
@@ -487,7 +489,11 @@ export function buildCandidatesFromZai(
           const phone = extractPhoneFallback(text, params.state, cnpjInSource);
           return {
             source_index: idx,
-            company_name: (r.title || '').split(/\s[|\-–—]\s/)[0].replace(/\s*\(@[^)]+\)\s*/g, '').trim(),
+            company_name: cleanCompanyNameForCity(
+              (r.title || '').split(/\s[|\-–—]\s/)[0].replace(/\s*\(@[^)]+\)\s*/g, '').trim(),
+              params.city,
+              params.state,
+            ),
             phone,
             whatsapp: hasWaMention ? phone : '',
             whatsapp_evidence: hasWaMention && phone ? 'Menção textual ao WhatsApp no trecho da fonte.' : '',
@@ -532,6 +538,7 @@ export function buildCandidatesFromZai(
       current_website: item.official_website || '',
       instagram: item.instagram || '',
       facebook: item.facebook || '',
+      city: params.city,
       state: params.state,
       source_cnpj: sourceCnpj,
     });
@@ -697,8 +704,10 @@ function buildCandidatesFromDeepExtraction(
       current_website: item.official_website,
       instagram: item.instagram,
       facebook: item.facebook,
+      city: params.city,
       state: params.state,
       source_cnpj: item.cnpj,
+      skipBareCityStrip: item.origin_kind === 'brasilapi_cnpj',
     });
     if (!verified.ok) {
       rejectedCount += 1;
