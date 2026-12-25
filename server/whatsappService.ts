@@ -4,6 +4,13 @@ import { DEFAULT_COMPANY_ID, loadDb, logActivity, persistDb } from './store.ts';
 import { normalizeBrazilianPhone } from './tavilyService.ts';
 import { GeminiService } from './geminiService.ts';
 import { isBaileysSocketConnected, sendBaileysMessage } from './baileysService.ts';
+import { getAblyBridgeEnvConfig } from './ablyService.ts';
+import {
+  getActiveOnlineBridge,
+  listBridges,
+  registerBridgeInboundAiHandler,
+  sendMessageViaBridge,
+} from './whatsappBridgeService.ts';
 
 const OPT_OUT_REGEX = /\b(sair|parar|cancelar|nao quero|não quero|opt[\s-]?out|stop|descadastrar)\b/i;
 
@@ -52,21 +59,35 @@ export function getEvolutionEnvConfig() {
 
 export function getWhatsAppEnvStatus() {
   const cfg = getEvolutionEnvConfig();
+  const bridgeEnv = getAblyBridgeEnvConfig();
   const db = loadDb();
   const connections = db.whatsapp_connections || [];
+  const bridges = listBridges(DEFAULT_COMPANY_ID);
   const baileysConnectedCount = connections.filter(
     (c) => c.connection_mode === 'baileys' && isBaileysSocketConnected(c.id),
   ).length;
+  const bridgeOnlineCount = bridges.filter((b) => b.status === 'online').length;
+  const bridgeConnectedCount = bridges.filter(
+    (b) => b.status === 'online' && b.whatsapp_status === 'conectado',
+  ).length;
   const evolutionConfigured = Boolean(cfg.baseUrl && cfg.apiKey);
+  const bridgeConfigured = bridgeEnv.ablyConfigured && bridgeEnv.webhookSecretConfigured;
   return {
     provider: 'multi' as const,
-    whatsapp_configured: evolutionConfigured || baileysConnectedCount > 0,
+    whatsapp_configured:
+      evolutionConfigured || baileysConnectedCount > 0 || bridgeOnlineCount > 0 || bridgeConfigured,
     evolution_configured: evolutionConfigured,
     evolution_url_configured: Boolean(cfg.baseUrl),
     evolution_api_key_configured: Boolean(cfg.apiKey),
     baileys_available: true,
     baileys_connected_count: baileysConnectedCount,
-    webhook_secret_configured: Boolean(cfg.webhookSecret),
+    bridge_configured: bridgeConfigured,
+    ably_configured: bridgeEnv.ablyConfigured,
+    bridge_webhook_configured: bridgeEnv.webhookSecretConfigured,
+    bridge_online_count: bridgeOnlineCount,
+    bridge_connected_count: bridgeConnectedCount,
+    default_bridge_id: bridgeEnv.defaultBridgeId,
+    webhook_secret_configured: Boolean(cfg.webhookSecret || bridgeEnv.webhookSecretConfigured),
     default_instance_name: cfg.defaultInstance || null,
     keepalive_interval_sec: cfg.keepaliveIntervalSec,
     auto_reconnect_enabled: true,
@@ -624,9 +645,38 @@ export async function sendWhatsAppMessage(
   }
 
   const matchedConn =
-    (db.whatsapp_connections || []).find((c) => c.id === conv.connection_id) ||
+    (conv.connection_id && (db.whatsapp_connections || []).find((c) => c.id === conv.connection_id)) ||
     getPrimaryConnection(params.companyId) ||
     getEnvBackedConnection(params.companyId);
+
+  const onlineBridge = getActiveOnlineBridge(params.companyId, conv.bridge_id || undefined);
+  const preferBridge =
+    (onlineBridge && onlineBridge.status === 'online' && !(matchedConn?.connection_mode === 'baileys' && isBaileysSocketConnected(matchedConn.id))) ||
+    (Boolean(conv.bridge_id) && getAblyBridgeEnvConfig().ablyConfigured);
+
+  if (preferBridge) {
+    const bridgeRes = await sendMessageViaBridge(
+      {
+        companyId: params.companyId,
+        bridgeId: conv.bridge_id || onlineBridge?.bridge_id,
+        conversationId: conv.id,
+        text: params.body,
+        messageType: msgType,
+        mediaUrl: params.mediaUrl,
+        templateName: params.templateName,
+        senderType: params.senderType,
+      },
+      fetchImpl,
+    );
+    return {
+      ok: bridgeRes.ok,
+      message: bridgeRes.message,
+      delivery_status: bridgeRes.delivery_status,
+      external_api_sent: bridgeRes.ok,
+      error: bridgeRes.error,
+      statusCode: bridgeRes.ok ? undefined : bridgeRes.statusCode,
+    };
+  }
 
   const { baseUrl, apiKey, instanceName } = getEffectiveConnConfig(matchedConn);
   const toPhone = normalizeBrazilianPhone(conv.whatsapp);
@@ -1027,3 +1077,63 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
   persistDb();
   return { event, processedMessages, updatedStatuses, duplicatesSkipped, optOutsDetected, aiRepliesTriggered, connectionUpdated };
 }
+
+registerBridgeInboundAiHandler(async ({ companyId, conversation, messageBody, fetchImpl }) => {
+  if (!GeminiService.isConfigured()) return;
+  const db = loadDb();
+  try {
+    const recentMsgs = db.messages
+      .filter((m) => m.conversation_id === conversation.id)
+      .sort((a, b) => a.created_at.localeCompare(b.created_at))
+      .slice(-10)
+      .map((m) => `${m.direction === 'inbound' ? 'Cliente' : 'Agência'}: ${m.body}`)
+      .join('\n');
+
+    const leadInfo = conversation.lead_id
+      ? `ID do lead no CRM: ${conversation.lead_id}`
+      : 'Lead ainda não vinculado no CRM.';
+    const prompt = [
+      `Você recebeu uma mensagem real no WhatsApp (via Bridge Local) da conversa ${conversation.id}.`,
+      `Empresa/Contato: ${conversation.lead_name} | Nicho: ${conversation.niche} | Estágio atual: ${conversation.sales_stage}`,
+      leadInfo,
+      `Histórico recente:\n${recentMsgs}`,
+      `Nova mensagem do cliente: "${messageBody}"`,
+      'Responda de forma natural, educada, consultiva e objetiva em português brasileiro. Se necessário, use as ferramentas internas disponíveis (get_whatsapp_connection_status, find_whatsapp_contacts, get_product_pricing, get_demonstration_url, create_demonstration, update_demonstration, update_sales_stage, request_human_handoff). Retorne apenas o texto final a enviar ao cliente.',
+    ].join('\n\n');
+
+    const aiRes = await GeminiService.run({
+      companyId,
+      workerName: 'sales_whatsapp',
+      taskType: 'resposta_whatsapp_autonoma',
+      prompt,
+      leadId: conversation.lead_id || null,
+      conversationId: conversation.id,
+      enableTools: true,
+      maxToolTurns: 4,
+      sendWhatsApp: async (cId, t, s) => {
+        const r = await sendWhatsAppMessage(
+          { companyId, conversationId: cId, senderType: s, body: t },
+          fetchImpl || fetch,
+        );
+        return { ok: r.ok, error: r.error, delivery_status: r.delivery_status };
+      },
+    });
+
+    const alreadySentViaTool = aiRes.toolsCalled.some(
+      (t) => (t.name === 'send_whatsapp_message' || t.name === 'send_whatsapp_to_target') && t.ok,
+    );
+    if (!alreadySentViaTool && aiRes.text) {
+      await sendWhatsAppMessage(
+        {
+          companyId,
+          conversationId: conversation.id,
+          senderType: 'ai_agent',
+          body: aiRes.text,
+        },
+        fetchImpl || fetch,
+      );
+    }
+  } catch (err) {
+    console.error('Erro na resposta automática Gemini/Bridge:', err);
+  }
+});

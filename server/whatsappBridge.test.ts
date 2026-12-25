@@ -1,0 +1,373 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DEFAULT_COMPANY_ID, loadDb, persistDb } from './store.ts';
+import {
+  deleteRuntimeConfigKey,
+  ensureRuntimeConfigLoaded,
+  getBridgePublicRuntimeConfig,
+  saveRuntimeConfigValues,
+} from './runtimeConfig.ts';
+import { verifyAblyApiKey } from './ablyService.ts';
+import {
+  dispatchBridgeCommand,
+  evaluateBridgeExpiration,
+  listBridges,
+  processBridgeWebhookEvent,
+  registerOrUpdateBridge,
+  sendMessageViaBridge,
+  verifyBridgeWebhookAuth,
+} from './whatsappBridgeService.ts';
+
+const DATA_FILE = path.resolve(process.cwd(), '.data', 'agency_db.json');
+
+function signWebhook(secret: string, timestamp: string, rawBody: string): Record<string, string> {
+  const sig = crypto
+    .createHmac('sha256', secret)
+    .update(`${timestamp}.${rawBody}`)
+    .digest('hex');
+  return {
+    'x-bridge-signature': `sha256=${sig}`,
+    'x-bridge-timestamp': timestamp,
+    'x-bridge-id': 'empresa-principal',
+  };
+}
+
+async function runTests(): Promise<void> {
+  const hadDataFile = fs.existsSync(DATA_FILE);
+  const originalFileContent = hadDataFile ? fs.readFileSync(DATA_FILE, 'utf8') : null;
+  const savedEnv = {
+    ABLY_API_KEY: process.env.ABLY_API_KEY,
+    WHATSAPP_BRIDGE_ID: process.env.WHATSAPP_BRIDGE_ID,
+    WHATSAPP_COMMAND_CHANNEL: process.env.WHATSAPP_COMMAND_CHANNEL,
+    WHATSAPP_EVENT_CHANNEL: process.env.WHATSAPP_EVENT_CHANNEL,
+    WHATSAPP_BRIDGE_WEBHOOK_SECRET: process.env.WHATSAPP_BRIDGE_WEBHOOK_SECRET,
+  };
+
+  try {
+    process.env.ABLY_API_KEY = 'appTest.keyTest:secretTest123456';
+    process.env.WHATSAPP_BRIDGE_ID = 'empresa-principal';
+    process.env.WHATSAPP_COMMAND_CHANNEL = 'erp:whatsapp:empresa-principal:commands';
+    process.env.WHATSAPP_EVENT_CHANNEL = 'erp:whatsapp:empresa-principal:events';
+    process.env.WHATSAPP_BRIDGE_WEBHOOK_SECRET = 'bridge_secret_test_1234567890';
+
+    const db = loadDb();
+    const companyId = DEFAULT_COMPANY_ID;
+    db.whatsapp_bridges = [];
+    db.whatsapp_commands = [];
+    db.whatsapp_contacts = [];
+    db.whatsapp_webhook_events = [];
+    persistDb();
+
+    const ablyPublishedEnvelopes: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    const mockAblyFetchOk: typeof fetch = async (input, init) => {
+      const parsedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      ablyPublishedEnvelopes.push({
+        url: String(input),
+        headers: (init?.headers as Record<string, string>) || {},
+        body: parsedBody,
+      });
+      return new Response(JSON.stringify({ id: parsedBody.id, channel: process.env.WHATSAPP_COMMAND_CHANNEL }), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const bridge = registerOrUpdateBridge({
+      companyId,
+      bridge_id: 'empresa-principal',
+      name: 'Bridge Windows Comercial',
+      command_channel: 'erp:whatsapp:empresa-principal:commands',
+      event_channel: 'erp:whatsapp:empresa-principal:events',
+      heartbeat_ttl_sec: 120,
+    });
+    bridge.status = 'online';
+    bridge.whatsapp_status = 'conectado';
+    bridge.last_seen_at = new Date().toISOString();
+    persistDb();
+
+    // 1. Publicação de comando pelo ERP
+    const pingRes = await dispatchBridgeCommand(
+      {
+        companyId,
+        bridgeId: 'empresa-principal',
+        action: 'ping',
+        payload: { source: 'test-suite' },
+        actor: 'TestRunner',
+      },
+      mockAblyFetchOk,
+    );
+    assert.equal(pingRes.ok, true, 'Teste 1: Comando ping deve publicar no Ably com sucesso');
+    assert.equal(pingRes.command.status, 'publicado');
+    assert.equal(ablyPublishedEnvelopes.length, 1);
+
+    // 2. Recebimento de comando pelo Bridge (contrato exato commandId/bridgeId/action/payload/createdAt)
+    const publishedEnvelope = ablyPublishedEnvelopes[0].body.data as Record<string, unknown>;
+    assert.equal(publishedEnvelope.commandId, pingRes.command.command_id, 'Teste 2: commandId deve corresponder');
+    assert.equal(publishedEnvelope.bridgeId, 'empresa-principal', 'Teste 2: bridgeId deve corresponder');
+    assert.equal(publishedEnvelope.action, 'ping', 'Teste 2: action deve corresponder');
+    assert.ok(typeof publishedEnvelope.createdAt === 'string', 'Teste 2: createdAt ISO obrigatório');
+    assert.ok(
+      ablyPublishedEnvelopes[0].url.includes(encodeURIComponent('erp:whatsapp:empresa-principal:commands')),
+      'Teste 2: Publicado no canal configurado',
+    );
+
+    // 3. Envio de mensagem pelo WhatsApp (número informado + prevenção de duplicidade)
+    const sendDirectRes = await sendMessageViaBridge(
+      {
+        companyId,
+        bridgeId: 'empresa-principal',
+        toPhone: '5599988776655',
+        text: 'Olá! Testando envio pelo Bridge local.',
+        senderType: 'human',
+        actor: 'Operador Teste',
+        authorizeContact: true,
+      },
+      mockAblyFetchOk,
+    );
+    assert.equal(sendDirectRes.ok, true, 'Teste 3: Envio para número informado deve funcionar');
+    assert.ok(sendDirectRes.message?.command_id, 'Teste 3: Mensagem deve vincular command_id');
+    assert.equal(sendDirectRes.delivery_status, 'pendente');
+
+    const dupSendRes = await sendMessageViaBridge(
+      {
+        companyId,
+        bridgeId: 'empresa-principal',
+        conversationId: sendDirectRes.conversation!.id,
+        text: 'Olá! Testando envio pelo Bridge local.',
+        senderType: 'human',
+      },
+      mockAblyFetchOk,
+    );
+    assert.equal(dupSendRes.ok, false, 'Teste 3b: Envio duplicado idêntico em janela curta deve ser bloqueado');
+    assert.equal(dupSendRes.statusCode, 409);
+
+    // 4. Retorno de confirmação ao ERP (message.sent + message.delivered)
+    const sentEvtBody = {
+      eventId: 'evt-sent-001',
+      bridgeId: 'empresa-principal',
+      eventType: 'message.sent',
+      timestamp: Math.floor(Date.now() / 1000),
+      data: {
+        commandId: sendDirectRes.command!.command_id,
+        messageId: 'wamid.test.sent.001',
+        status: 'sent',
+      },
+    };
+    const sentEvtRes = await processBridgeWebhookEvent(
+      sentEvtBody,
+      signWebhook(process.env.WHATSAPP_BRIDGE_WEBHOOK_SECRET, String(sentEvtBody.timestamp), JSON.stringify(sentEvtBody)),
+    );
+    assert.equal(sentEvtRes.ok, true, 'Teste 4: Evento message.sent deve processar');
+    assert.equal(sendDirectRes.command!.status, 'confirmado');
+    assert.equal(sendDirectRes.message!.delivery_status, 'enviada');
+    assert.equal(sendDirectRes.message!.external_message_id, 'wamid.test.sent.001');
+
+    // 5 e 6 e 7. Recebimento de mensagem externa + registro + criação/identificação automática de contato
+    const inboundBody = {
+      eventId: 'evt-in-001',
+      bridgeId: 'empresa-principal',
+      eventType: 'message.received',
+      timestamp: Math.floor(Date.now() / 1000),
+      data: {
+        messageId: 'wamid.inbound.001',
+        from: '5599977665544@s.whatsapp.net',
+        senderName: 'Padaria Central Teste',
+        text: 'Oi, quero saber mais sobre o site demonstrativo!',
+      },
+    };
+    const inboundRes = await processBridgeWebhookEvent(
+      inboundBody,
+      signWebhook(process.env.WHATSAPP_BRIDGE_WEBHOOK_SECRET, String(inboundBody.timestamp), JSON.stringify(inboundBody)),
+    );
+    assert.equal(inboundRes.ok, true, 'Teste 5: Evento message.received deve processar');
+    assert.equal(inboundRes.processedMessages, 1, 'Teste 6: 1 mensagem recebida registrada');
+
+    const createdContact = (db.whatsapp_contacts || []).find((c) => c.phone_e164 === '5599977665544');
+    assert.ok(createdContact, 'Teste 7: Contato criado automaticamente em whatsapp_contacts');
+    assert.equal(createdContact.display_name, 'Padaria Central Teste');
+
+    const inboundMsg = db.messages.find((m) => m.external_message_id === 'wamid.inbound.001');
+    assert.ok(inboundMsg, 'Teste 6: Mensagem inbound gravada');
+    assert.equal(inboundMsg.direction, 'inbound');
+    assert.equal(inboundMsg.body, 'Oi, quero saber mais sobre o site demonstrativo!');
+
+    // 8. Prevenção de eventos duplicados
+    const dupEvtRes = await processBridgeWebhookEvent(inboundBody, {});
+    assert.equal(dupEvtRes.ok, true);
+    assert.equal(dupEvtRes.duplicate, true, 'Teste 8: Evento repetido com mesmo eventId deve ser marcado como duplicate');
+    assert.equal(
+      db.messages.filter((m) => m.external_message_id === 'wamid.inbound.001').length,
+      1,
+      'Teste 8: Mensagem não deve ser duplicada no banco',
+    );
+
+    // 9. Falha de conexão do Bridge por expiração de heartbeat
+    const activeBridge = listBridges(companyId).find((b) => b.bridge_id === 'empresa-principal')!;
+    activeBridge.status = 'online';
+    activeBridge.whatsapp_status = 'conectado';
+    activeBridge.last_seen_at = new Date(Date.now() - 180_000).toISOString(); // 3 min atrás (> 120s TTL)
+    evaluateBridgeExpiration(activeBridge, Date.now());
+    assert.equal(activeBridge.status, 'offline', 'Teste 9: Bridge sem sinal > TTL deve expirar para offline');
+    assert.equal(activeBridge.whatsapp_status, 'desconectado');
+
+    const sendWhileOffline = await sendMessageViaBridge(
+      {
+        companyId,
+        bridgeId: 'empresa-principal',
+        toPhone: '5599966554433',
+        text: 'Tentativa com Bridge offline',
+        senderType: 'human',
+        authorizeContact: true,
+      },
+      mockAblyFetchOk,
+    );
+    assert.equal(sendWhileOffline.ok, false, 'Teste 9b: Envio com Bridge offline deve falhar de forma controlada');
+    assert.equal(sendWhileOffline.delivery_status, 'falha');
+
+    // 10. Recuperação após reconexão
+    const reconnectEvt = {
+      eventId: 'evt-recon-001',
+      bridgeId: 'empresa-principal',
+      eventType: 'connection.update',
+      timestamp: Math.floor(Date.now() / 1000),
+      data: {
+        state: 'open',
+        phoneNumber: '5599911223344',
+      },
+    };
+    const reconRes = await processBridgeWebhookEvent(reconnectEvt, {});
+    assert.equal(reconRes.ok, true, 'Teste 10: Evento de reconexão aceito');
+    const recoveredBridge = listBridges(companyId).find((b) => b.bridge_id === 'empresa-principal')!;
+    assert.equal(recoveredBridge.status, 'online', 'Teste 10: Bridge recuperou para online');
+    assert.equal(recoveredBridge.whatsapp_status, 'conectado');
+    assert.equal(recoveredBridge.phone_number, '5599911223344');
+
+    // 11. Falha no envio de mensagens (Ably 500 + evento message.failed do Bridge)
+    const mockAblyFetchFail: typeof fetch = async () =>
+      new Response('Ably unavailable', { status: 500 });
+    const ablyFailSend = await sendMessageViaBridge(
+      {
+        companyId,
+        bridgeId: 'empresa-principal',
+        toPhone: '5599955443322',
+        text: 'Teste falha Ably 500',
+        senderType: 'human',
+        authorizeContact: true,
+      },
+      mockAblyFetchFail,
+    );
+    assert.equal(ablyFailSend.ok, false, 'Teste 11a: Falha HTTP Ably deve registrar comando e mensagem com erro');
+    assert.equal(ablyFailSend.command?.status, 'falha');
+    assert.equal(ablyFailSend.message?.delivery_status, 'falha');
+
+    // Simula mensagem publicada e depois falha reportada pelo Baileys no Bridge
+    const okPublishForFailEvt = await sendMessageViaBridge(
+      {
+        companyId,
+        bridgeId: 'empresa-principal',
+        toPhone: '5599944332211',
+        text: 'Teste falha posterior no Baileys',
+        senderType: 'human',
+        authorizeContact: true,
+      },
+      mockAblyFetchOk,
+    );
+    const failedEvt = {
+      eventId: 'evt-fail-001',
+      bridgeId: 'empresa-principal',
+      eventType: 'message.failed',
+      timestamp: Math.floor(Date.now() / 1000),
+      data: {
+        commandId: okPublishForFailEvt.command!.command_id,
+        error: 'Número não possui WhatsApp ativo',
+      },
+    };
+    await processBridgeWebhookEvent(failedEvt, {});
+    assert.equal(okPublishForFailEvt.command!.status, 'falha', 'Teste 11b: Comando marcado como falha');
+    assert.equal(okPublishForFailEvt.message!.delivery_status, 'falha');
+    assert.equal(okPublishForFailEvt.message!.error_reason, 'Número não possui WhatsApp ativo');
+
+    // 12. Validação de autenticação do webhook (HMAC inválido, ausente, timestamp expirado)
+    const sampleRaw = JSON.stringify({ eventId: 'evt-auth-1', eventType: 'heartbeat' });
+    const freshTs = String(Math.floor(Date.now() / 1000));
+    const validHeaders = signWebhook(process.env.WHATSAPP_BRIDGE_WEBHOOK_SECRET, freshTs, sampleRaw);
+
+    assert.equal(
+      verifyBridgeWebhookAuth({ rawBody: sampleRaw, headers: validHeaders }).valid,
+      true,
+      'Teste 12a: HMAC válido deve passar',
+    );
+    assert.equal(
+      verifyBridgeWebhookAuth({
+        rawBody: sampleRaw,
+        headers: { ...validHeaders, 'x-bridge-signature': 'sha256=deadbeef' },
+      }).valid,
+      false,
+      'Teste 12b: HMAC inválido deve ser rejeitado',
+    );
+    assert.equal(
+      verifyBridgeWebhookAuth({ rawBody: sampleRaw, headers: { 'x-bridge-timestamp': freshTs } }).valid,
+      false,
+      'Teste 12c: Assinatura ausente deve ser rejeitada',
+    );
+    const expiredTs = String(Math.floor((Date.now() - 10 * 60 * 1000) / 1000));
+    const expiredHeaders = signWebhook(process.env.WHATSAPP_BRIDGE_WEBHOOK_SECRET, expiredTs, sampleRaw);
+    assert.equal(
+      verifyBridgeWebhookAuth({ rawBody: sampleRaw, headers: expiredHeaders }).valid,
+      false,
+      'Teste 12d: Timestamp expirado (>5 min) deve ser rejeitado contra replay',
+    );
+
+    // 13. Persistência criptografada e recarga da ABLY_API_KEY no banco de dados
+    const invalidAblySave = await saveRuntimeConfigValues({ ABLY_API_KEY: 'chave-invalida-sem-formato' }, 'Teste');
+    assert.equal(invalidAblySave.ok, false, 'Teste 13a: Formato inválido de ABLY_API_KEY deve ser rejeitado');
+
+    const validAblySave = await saveRuntimeConfigValues(
+      {
+        ABLY_API_KEY: 'appAbly12.keyId99:secretAblyToken123456',
+        WHATSAPP_BRIDGE_WEBHOOK_SECRET: 'hmac_secret_db_987654321',
+      },
+      'AdminTeste',
+    );
+    assert.equal(validAblySave.ok, true, 'Teste 13b: ABLY_API_KEY válida deve ser salva no banco');
+
+    const dbAfterSave = loadDb();
+    assert.ok(
+      dbAfterSave.runtime_env?.ABLY_API_KEY?.value_encrypted.startsWith('enc:v1:'),
+      'Teste 13c: ABLY_API_KEY deve ser armazenada criptografada (AES-256-GCM)',
+    );
+
+    const publicBridgeCfg = getBridgePublicRuntimeConfig();
+    const ablyItem = publicBridgeCfg.items.find((i) => i.key === 'ABLY_API_KEY');
+    assert.ok(ablyItem && ablyItem.has_value && !ablyItem.masked_value.includes('secretAblyToken123456'), 'Teste 13d: Saída pública nunca expõe segredo');
+
+    delete process.env.ABLY_API_KEY;
+    await ensureRuntimeConfigLoaded(true);
+    assert.equal(process.env.ABLY_API_KEY, 'appAbly12.keyId99:secretAblyToken123456', 'Teste 13e: Recarga do banco deve restaurar ABLY_API_KEY em process.env');
+
+    const ablyCheck = await verifyAblyApiKey(async () => new Response('[]', { status: 200 }));
+    assert.equal(ablyCheck.ok, true, 'Teste 13f: Verificação REST da chave Ably salva deve passar');
+    await deleteRuntimeConfigKey('ABLY_API_KEY');
+    await deleteRuntimeConfigKey('WHATSAPP_BRIDGE_WEBHOOK_SECRET');
+
+    console.log('13/13 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
+  } finally {
+    // Restaura estado original em disco e variáveis de ambiente sem deixar resíduos de teste
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    if (hadDataFile && originalFileContent !== null) {
+      fs.writeFileSync(DATA_FILE, originalFileContent, 'utf8');
+    } else if (!hadDataFile && fs.existsSync(DATA_FILE)) {
+      fs.unlinkSync(DATA_FILE);
+    }
+  }
+}
+
+runTests().catch((err) => {
+  console.error('Falha nos testes do WhatsApp Bridge:', err);
+  process.exit(1);
+});

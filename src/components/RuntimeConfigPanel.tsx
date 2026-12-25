@@ -30,7 +30,7 @@ const CATEGORY_LABELS: Record<RuntimeConfigItem['category'], string> = {
   prospeccao: 'Prospecção real (Keenable · Parallel · NVIDIA · HAL-X · AI Sense)',
   zai: 'Prospecção web (GLM Z.AI)',
   tavily: 'Prospecção web (Tavily — legado)',
-  whatsapp: 'WhatsApp (Evolution API)',
+  whatsapp: 'WhatsApp (Bridge Local Windows + Evolution API)',
   aplicacao: 'Aplicação e segurança',
   pagamentos: 'Pagamentos',
   hospedagem: 'Hospedagem (Hostinger SFTP)',
@@ -148,7 +148,7 @@ export const RuntimeConfigPanel: React.FC = () => {
             Variáveis de ambiente no banco (Vercel)
           </h2>
           <p className="text-xs text-slate-400 max-w-2xl leading-relaxed">
-            Salve chaves de IA, Tavily, Evolution API, pagamentos e hospedagem diretamente no banco de dados — assim na Vercel você precisa configurar apenas <span className="font-mono text-slate-200">SUPABASE_URL</span> e <span className="font-mono text-slate-200">SUPABASE_SERVICE_ROLE_KEY</span>.
+            Salve chaves de IA, Ably Realtime (WhatsApp Bridge), Tavily, Evolution API, pagamentos e hospedagem diretamente no banco de dados — assim na Vercel você precisa configurar apenas <span className="font-mono text-slate-200">SUPABASE_URL</span> e <span className="font-mono text-slate-200">SUPABASE_SERVICE_ROLE_KEY</span>.
           </p>
         </div>
         <div className="text-[11px] font-mono text-slate-400 text-right space-y-0.5">
@@ -167,7 +167,7 @@ export const RuntimeConfigPanel: React.FC = () => {
       <div className="p-3.5 rounded-lg bg-[#08090C] border border-white/[0.06] text-[11px] text-slate-300 flex items-start gap-2">
         <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
         <span>
-          Valores secretos são criptografados antes de gravar no banco e aparecem sempre mascarados aqui. Na Vercel (serverless), prefira <strong>Evolution API</strong> para WhatsApp, pois conexões WebSocket contínuas do Baileys exigem um servidor persistente.
+          Valores secretos são criptografados antes de gravar no banco e aparecem sempre mascarados aqui. Na Vercel (serverless), utilize o <strong>Bridge Local Windows (Baileys + Ably)</strong> ou a <strong>Evolution API</strong> para manter a sessão WhatsApp ativa continuamente sem WebSocket persistente dentro das funções serverless.
         </span>
       </div>
 

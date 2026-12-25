@@ -36,7 +36,10 @@ import type {
   TavilySettings,
   TavilyUsageLog,
   UserProfile,
+  WhatsAppBridge,
+  WhatsAppCommand,
   WhatsAppConnection,
+  WhatsAppContact,
   WhatsAppTemplate,
 } from '../src/types/domain.ts';
 import {
@@ -80,8 +83,19 @@ export interface AgencyDatabase {
   conversations: Conversation[];
   messages: Message[];
   whatsapp_connections?: WhatsAppConnection[];
+  whatsapp_bridges?: WhatsAppBridge[];
+  whatsapp_contacts?: WhatsAppContact[];
+  whatsapp_commands?: WhatsAppCommand[];
   whatsapp_templates?: WhatsAppTemplate[];
-  whatsapp_webhook_events?: Array<{ event_key: string; event_type: string; received_at: string; processed: boolean }>;
+  whatsapp_webhook_events?: Array<{
+    event_key: string;
+    event_type: string;
+    bridge_id?: string;
+    error_message?: string | null;
+    received_at: string;
+    processed_at?: string | null;
+    processed: boolean;
+  }>;
   human_handoffs?: HumanHandoff[];
   sales_follow_ups?: SalesFollowUp[];
   ai_providers: AiProviderConfig[];
@@ -272,6 +286,9 @@ function buildInitialDb(): AgencyDatabase {
     conversations: convSeed.conversations,
     messages: convSeed.messages,
     whatsapp_connections: [],
+    whatsapp_bridges: [],
+    whatsapp_contacts: [],
+    whatsapp_commands: [],
     whatsapp_templates: buildDefaultCommercialPlaybook(DEFAULT_COMPANY_ID),
     whatsapp_webhook_events: [],
     human_handoffs: [],
@@ -350,6 +367,9 @@ export function loadDb(): AgencyDatabase {
       if (!parsed.tavily_rotation_logs) parsed.tavily_rotation_logs = [];
       if (!parsed.tavily_api_errors) parsed.tavily_api_errors = [];
       if (!parsed.whatsapp_connections) parsed.whatsapp_connections = [];
+      if (!parsed.whatsapp_bridges) parsed.whatsapp_bridges = [];
+      if (!parsed.whatsapp_contacts) parsed.whatsapp_contacts = [];
+      if (!parsed.whatsapp_commands) parsed.whatsapp_commands = [];
       if (!parsed.whatsapp_templates) parsed.whatsapp_templates = [];
       if (!parsed.whatsapp_webhook_events) parsed.whatsapp_webhook_events = [];
       if (!parsed.human_handoffs) parsed.human_handoffs = [];

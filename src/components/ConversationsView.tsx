@@ -3,16 +3,23 @@ import {
   Bot,
   CalendarPlus,
   Check,
+  Database,
+  KeyRound,
   Link2,
   Loader2,
   LogOut,
   PauseCircle,
   Pencil,
+  Phone,
   Plus,
   QrCode,
   RefreshCw,
+  Save,
+  Search,
   Send,
+  Server,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2,
   UserRound,
@@ -28,6 +35,8 @@ import type {
   Message,
   Proposal,
   SalesFollowUp,
+  WhatsAppBridge,
+  WhatsAppCommand,
   WhatsAppConnection,
   WhatsAppTemplate,
   WhatsAppTemplateStage,
@@ -130,10 +139,83 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
   });
   const [fuForm, setFuForm] = useState({ follow_up_type: 'lembrete_retorno' as const, hours: 24, hint: '' });
 
+  // Estados do Bridge Local (Baileys Windows + Ably), busca e envio direto para número/contato
+  const [searchTerm, setSearchTerm] = useState('');
+  const [bridges, setBridges] = useState<WhatsAppBridge[]>([]);
+  const [bridgeCommands, setBridgeCommands] = useState<WhatsAppCommand[]>([]);
+  const [bridgeConfigStatus, setBridgeConfigStatus] = useState({
+    ably_configured: false,
+    webhook_secret_configured: false,
+    default_bridge_id: 'empresa-principal',
+    default_command_channel: '',
+    default_event_channel: '',
+    events_webhook_url: '/api/integrations/whatsapp/events',
+  });
+  const [busyBridgeId, setBusyBridgeId] = useState<string | null>(null);
+  const [showBridgeForm, setShowBridgeForm] = useState(false);
+  const [savingBridge, setSavingBridge] = useState(false);
+  const [bridgeForm, setBridgeForm] = useState({
+    bridge_id: '',
+    name: '',
+    command_channel: '',
+    event_channel: '',
+    heartbeat_ttl_sec: 120,
+  });
+  const [showBridgeConfig, setShowBridgeConfig] = useState(false);
+  const [bridgeEnvConfig, setBridgeEnvConfig] = useState<{
+    items: Array<{
+      key: string;
+      label: string;
+      description: string;
+      is_secret: boolean;
+      placeholder: string;
+      has_value: boolean;
+      source: 'database' | 'env' | 'empty';
+      masked_value: string;
+      updated_at: string | null;
+      updated_by: string | null;
+    }>;
+    is_vercel: boolean;
+    supabase_bootstrap_configured: boolean;
+    persistent_encryption_ready: boolean;
+    storage_mode: 'supabase' | 'local';
+  } | null>(null);
+  const [bridgeEnvDrafts, setBridgeEnvDrafts] = useState<Record<string, string>>({});
+  const [bridgeEnvForbidden, setBridgeEnvForbidden] = useState(false);
+  const [savingBridgeEnv, setSavingBridgeEnv] = useState(false);
+  const [testingAbly, setTestingAbly] = useState(false);
+  const [busyEnvKey, setBusyEnvKey] = useState<string | null>(null);
+
+  const [showNewDirectMsg, setShowNewDirectMsg] = useState(false);
+  const [contacts, setContacts] = useState<
+    Array<{
+      contact_id: string | null;
+      lead_id: string | null;
+      name: string;
+      company_name: string;
+      phone: string;
+      consent_status: 'pendente' | 'autorizado' | 'revogado';
+      conversation_id: string | null;
+      suppressed: boolean;
+    }>
+  >([]);
+  const [directForm, setDirectForm] = useState({
+    targetMode: 'phone' as 'phone' | 'contact',
+    to_phone: '',
+    selectedPhoneKey: '',
+    bridge_id: '',
+    text: '',
+    authorize_contact: true,
+  });
+  const [sendingDirect, setSendingDirect] = useState(false);
+
   const activeConv = conversations.find((c) => c.id === activeId) || null;
 
-  const loadList = (nextFilter = filter) => {
-    const qs = nextFilter === 'todas' ? '' : `?filter=${nextFilter}`;
+  const loadList = (nextFilter = filter, nextSearch = searchTerm, silent = false) => {
+    const params = new URLSearchParams();
+    if (nextFilter !== 'todas') params.set('filter', nextFilter);
+    if (nextSearch.trim()) params.set('search', nextSearch.trim());
+    const qs = params.toString() ? `?${params.toString()}` : '';
     apiRequest<{
       conversations: Conversation[];
       whatsapp_configured: boolean;
@@ -145,10 +227,12 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
         if (res.sales_stages) setSalesStages(res.sales_stages);
         if (!activeId && res.conversations.length > 0) setActiveId(res.conversations[0].id);
       })
-      .catch((err: unknown) => setError(err instanceof Error ? err.message : 'Erro ao listar conversas.'));
+      .catch((err: unknown) => {
+        if (!silent) setError(err instanceof Error ? err.message : 'Erro ao listar conversas.');
+      });
   };
 
-  const loadThread = (id: string) => {
+  const loadThread = (id: string, silent = false) => {
     apiRequest<{
       conversation: Conversation;
       lead: Lead | null;
@@ -164,7 +248,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
         setActiveProposal(res.proposal);
         setFollowUps(res.follow_ups || []);
       })
-      .catch((err: unknown) => setError(err instanceof Error ? err.message : 'Erro ao carregar conversa.'));
+      .catch((err: unknown) => {
+        if (!silent) setError(err instanceof Error ? err.message : 'Erro ao carregar conversa.');
+      });
   };
 
   const loadConnections = () => {
@@ -183,6 +269,51 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
       .catch(() => {});
   };
 
+  const loadBridges = () => {
+    apiRequest<{
+      ably_configured: boolean;
+      webhook_secret_configured: boolean;
+      default_bridge_id: string;
+      default_command_channel: string;
+      default_event_channel: string;
+      events_webhook_url: string;
+      bridges: WhatsAppBridge[];
+      recent_commands: WhatsAppCommand[];
+    }>('/api/integrations/whatsapp/bridges')
+      .then((res) => {
+        setBridges(res.bridges || []);
+        setBridgeCommands(res.recent_commands || []);
+        setBridgeConfigStatus({
+          ably_configured: res.ably_configured,
+          webhook_secret_configured: res.webhook_secret_configured,
+          default_bridge_id: res.default_bridge_id,
+          default_command_channel: res.default_command_channel,
+          default_event_channel: res.default_event_channel,
+          events_webhook_url: res.events_webhook_url || '/api/integrations/whatsapp/events',
+        });
+      })
+      .catch(() => {});
+  };
+
+  const loadBridgeConfig = () => {
+    apiRequest<NonNullable<typeof bridgeEnvConfig>>('/api/integrations/whatsapp/bridge-config')
+      .then((res) => {
+        setBridgeEnvConfig(res);
+        setBridgeEnvForbidden(false);
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : '';
+        if (/administrador/i.test(msg)) setBridgeEnvForbidden(true);
+      });
+  };
+
+  const loadContacts = (q = '') => {
+    const qs = q.trim() ? `?search=${encodeURIComponent(q.trim())}` : '';
+    apiRequest<{ contacts: typeof contacts }>(`/api/integrations/whatsapp/contacts${qs}`)
+      .then((res) => setContacts(res.contacts || []))
+      .catch(() => {});
+  };
+
   const loadTemplates = () => {
     apiRequest<{ templates: WhatsAppTemplate[]; stages?: TemplateStageMeta[] }>('/api/whatsapp/templates')
       .then((res) => {
@@ -195,6 +326,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
   useEffect(() => {
     loadList();
     loadConnections();
+    loadBridges();
+    loadBridgeConfig();
+    loadContacts();
     loadTemplates();
   }, []);
 
@@ -202,20 +336,37 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
     if (activeId) loadThread(activeId);
   }, [activeId]);
 
-  // Atualiza estado automaticamente enquanto alguma instância aguarda leitura do QR Code
+  // Atualização em tempo real sem recarregar a página inteira (Inbox e Bridge)
+  useEffect(() => {
+    if (tab !== 'inbox') return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      loadList(filter, searchTerm, true);
+      if (activeId) loadThread(activeId, true);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [tab, filter, searchTerm, activeId]);
+
+  // Atualiza estado automaticamente na aba Conexão & Bridge
   useEffect(() => {
     if (tab !== 'connection') return;
-    const waiting = connections.some((c) => c.status === 'aguardando_qr' || c.status === 'reconectando');
-    if (!waiting) return;
+    const waitingQr = connections.some((c) => c.status === 'aguardando_qr' || c.status === 'reconectando');
     const timer = window.setInterval(() => {
-      loadConnections();
-    }, 5000);
+      if (document.visibilityState !== 'visible') return;
+      if (waitingQr) loadConnections();
+      loadBridges();
+    }, 6000);
     return () => window.clearInterval(timer);
   }, [tab, connections]);
 
   const handleFilterChange = (f: typeof filter) => {
     setFilter(f);
-    loadList(f);
+    loadList(f, searchTerm);
+  };
+
+  const handleSearchChange = (val: string) => {
+    setSearchTerm(val);
+    loadList(filter, val, true);
   };
 
   const handleSend = async (e: React.FormEvent) => {
@@ -243,10 +394,205 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
       if (res.warning) setFeedback(res.warning);
       loadThread(activeId);
       loadList();
+      loadBridges();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Envio bloqueado pelas regras de conformidade.');
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleDirectSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!directForm.text.trim()) return;
+    const chosenContact =
+      directForm.targetMode === 'contact'
+        ? contacts.find((c) => c.phone === directForm.selectedPhoneKey)
+        : undefined;
+    if (directForm.targetMode === 'phone' && !directForm.to_phone.trim()) {
+      setError('Informe o número com DDI + DDD (ex.: 5599999999999).');
+      return;
+    }
+    if (directForm.targetMode === 'contact' && !chosenContact) {
+      setError('Selecione um contato cadastrado no ERP.');
+      return;
+    }
+    setError(null);
+    setFeedback(null);
+    setSendingDirect(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        conversation?: Conversation;
+        error?: string | null;
+      }>('/api/integrations/whatsapp/send', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(directForm.bridge_id ? { bridge_id: directForm.bridge_id } : {}),
+          ...(chosenContact?.conversation_id
+            ? { conversation_id: chosenContact.conversation_id }
+            : chosenContact?.contact_id
+            ? { contact_id: chosenContact.contact_id }
+            : chosenContact?.lead_id
+            ? { lead_id: chosenContact.lead_id }
+            : { to_phone: directForm.to_phone.trim() }),
+          text: directForm.text.trim(),
+          sender_type: 'human',
+          authorize_contact: directForm.authorize_contact,
+        }),
+      });
+      setDirectForm({ ...directForm, text: '', to_phone: '' });
+      setShowNewDirectMsg(false);
+      setFeedback(
+        res.ok
+          ? 'Comando de envio publicado no Bridge com sucesso.'
+          : res.error || 'Mensagem registrada com alerta de entrega.',
+      );
+      loadList();
+      loadBridges();
+      if (res.conversation?.id) {
+        setActiveId(res.conversation.id);
+        loadThread(res.conversation.id);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Falha ao enviar mensagem pelo Bridge.');
+    } finally {
+      setSendingDirect(false);
+    }
+  };
+
+  const handleBridgeCommand = async (
+    bridgeId: string,
+    action: 'ping' | 'get_status' | 'reconnect' | 'request_qr',
+  ) => {
+    setBusyBridgeId(bridgeId);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; error?: string; command?: WhatsAppCommand }>(
+        `/api/integrations/whatsapp/bridges/${encodeURIComponent(bridgeId)}/command`,
+        { method: 'POST', body: JSON.stringify({ action }) },
+      );
+      setFeedback(
+        res.ok
+          ? `Comando "${action}" enviado para o Bridge ${bridgeId} via Ably.`
+          : res.error || `Falha ao enviar comando "${action}".`,
+      );
+      loadBridges();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao enviar comando ao Bridge.');
+    } finally {
+      setBusyBridgeId(null);
+    }
+  };
+
+  const handleSaveBridge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bridgeForm.bridge_id.trim()) return;
+    setSavingBridge(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest('/api/integrations/whatsapp/bridges', {
+        method: 'POST',
+        body: JSON.stringify(bridgeForm),
+      });
+      setFeedback(`Bridge "${bridgeForm.bridge_id.trim()}" salvo no ERP.`);
+      setBridgeForm({ bridge_id: '', name: '', command_channel: '', event_channel: '', heartbeat_ttl_sec: 120 });
+      setShowBridgeForm(false);
+      loadBridges();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao salvar Bridge.');
+    } finally {
+      setSavingBridge(false);
+    }
+  };
+
+  const handleRetryCommand = async (commandId: string) => {
+    setError(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; error?: string }>(
+        `/api/integrations/whatsapp/commands/${encodeURIComponent(commandId)}/retry`,
+        { method: 'POST' },
+      );
+      setFeedback(res.ok ? 'Comando republicado no canal Ably.' : res.error || 'Falha no reenvio.');
+      loadBridges();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao reenviar comando.');
+    }
+  };
+
+  const handleSaveBridgeEnvConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const entries = Object.entries(bridgeEnvDrafts).filter(([, v]) => v.trim() !== '');
+    if (entries.length === 0) {
+      setError('Preencha ao menos a chave Ably ou um campo do Bridge antes de salvar no banco.');
+      return;
+    }
+    setSavingBridgeEnv(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const values: Record<string, string> = {};
+      for (const [k, v] of entries) values[k] = v.trim();
+      const res = await apiRequest<{
+        updated_keys: string[];
+        supabase_saved: boolean;
+        warning: string | null;
+        config: NonNullable<typeof bridgeEnvConfig>;
+        ably_test?: { ok: boolean; message: string } | null;
+      }>('/api/integrations/whatsapp/bridge-config', {
+        method: 'PUT',
+        body: JSON.stringify({ values, test_after_save: Boolean(values.ABLY_API_KEY) }),
+      });
+      setBridgeEnvConfig(res.config);
+      setBridgeEnvDrafts({});
+      loadBridges();
+      const parts = [
+        `${res.updated_keys.length} configuração(ões) Ably/Bridge salva(s) ${res.supabase_saved ? 'no Supabase PostgreSQL' : 'no banco local'}.`,
+      ];
+      if (res.ably_test) parts.push(res.ably_test.message);
+      if (res.warning) parts.push(res.warning);
+      setFeedback(parts.join(' '));
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao salvar configuração Ably no banco.');
+    } finally {
+      setSavingBridgeEnv(false);
+    }
+  };
+
+  const handleRemoveBridgeEnvKey = async (key: string) => {
+    setBusyEnvKey(key);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ warning: string | null; config: NonNullable<typeof bridgeEnvConfig> }>(
+        `/api/integrations/whatsapp/bridge-config/${encodeURIComponent(key)}`,
+        { method: 'DELETE' },
+      );
+      setBridgeEnvConfig(res.config);
+      loadBridges();
+      setFeedback(res.warning || `Credencial ${key} removida do banco de dados.`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao remover credencial do banco.');
+    } finally {
+      setBusyEnvKey(null);
+    }
+  };
+
+  const handleTestAbly = async () => {
+    setTestingAbly(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; message: string }>('/api/integrations/whatsapp/ably-test', {
+        method: 'POST',
+      });
+      setFeedback(res.message);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Falha ao testar a chave Ably.');
+    } finally {
+      setTestingAbly(false);
     }
   };
 
@@ -556,27 +902,42 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
             {mode === 'whatsapp' ? 'Central de WhatsApp' : 'Central de conversas'}
           </h1>
           <p className="text-sm text-slate-400">
-            Conexão persistente por QR Code via Baileys (direto no servidor) ou Evolution API, integrada ao CRM e ao agente Google Gemini.
+            Bridge Local Windows (Baileys + Ably Realtime), Evolution API ou Baileys integrado ao CRM e ao agente Google Gemini.
           </p>
         </div>
 
-        <div className="inline-flex p-1 rounded-lg bg-[#0E1117] border border-white/[0.07]">
-          {[
-            { id: 'inbox', label: 'Atendimento' },
-            { id: 'connection', label: 'Conexão QR Code' },
-            { id: 'templates', label: 'Respostas rápidas' },
-          ].map((t) => (
+        <div className="flex flex-wrap items-center gap-2">
+          {tab === 'inbox' && (
             <button
-              key={t.id}
               type="button"
-              onClick={() => setTab(t.id as typeof tab)}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
-                tab === t.id ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
-              }`}
+              onClick={() => {
+                setShowNewDirectMsg((v) => !v);
+                loadContacts();
+              }}
+              className="px-3 py-1.5 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
-              {t.label}
+              <Plus className="w-3.5 h-3.5" />
+              Nova mensagem
             </button>
-          ))}
+          )}
+          <div className="inline-flex p-1 rounded-lg bg-[#0E1117] border border-white/[0.07]">
+            {[
+              { id: 'inbox', label: 'Atendimento' },
+              { id: 'connection', label: 'Conexão & Bridge' },
+              { id: 'templates', label: 'Respostas rápidas' },
+            ].map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setTab(t.id as typeof tab)}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+                  tab === t.id ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -584,9 +945,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
         <div className="p-4 rounded-xl bg-amber-500/8 border border-amber-500/20 text-xs text-amber-200 flex items-start gap-2.5">
           <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
           <span>
-            Conecte seu WhatsApp na aba <strong>Conexão QR Code</strong> usando <strong>Baileys (direto, sem servidor externo)</strong> ou configure{' '}
-            <span className="font-mono">EVOLUTION_API_URL</span> e <span className="font-mono">EVOLUTION_API_KEY</span> em{' '}
-            <strong>Settings &gt; Secrets</strong> para usar a <strong>Evolution API</strong>.
+            Conecte seu <strong>Bridge Local Windows (Baileys + Ably)</strong> na aba <strong>Conexão &amp; Bridge</strong> ou configure <span className="font-mono">ABLY_API_KEY</span> e <span className="font-mono">WHATSAPP_BRIDGE_WEBHOOK_SECRET</span> (ou Evolution API) em <strong>Configurações &gt; Variáveis de ambiente</strong>.
           </span>
         </div>
       )}
@@ -594,29 +953,137 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
       {error && <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg p-3">{error}</div>}
       {feedback && <div className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg p-3">{feedback}</div>}
 
+      {tab === 'inbox' && showNewDirectMsg && (
+        <form onSubmit={handleDirectSend} className="p-5 rounded-xl bg-[#0E1117] border border-[#4F6BFF]/35 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Phone className="w-4 h-4 text-[#8FA3FF]" />
+              Enviar mensagem para número ou contato cadastrado
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowNewDirectMsg(false)}
+              className="text-slate-400 hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="grid md:grid-cols-3 gap-3">
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-400">Destinatário</label>
+              <select
+                value={directForm.targetMode}
+                onChange={(e) => setDirectForm({ ...directForm, targetMode: e.target.value as 'phone' | 'contact' })}
+                className="w-full h-9 px-2.5 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white"
+              >
+                <option value="phone">Informar número (DDI + DDD)</option>
+                <option value="contact">Contato / Lead do ERP</option>
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-400">
+                {directForm.targetMode === 'phone' ? 'Número WhatsApp *' : 'Selecionar contato *'}
+              </label>
+              {directForm.targetMode === 'phone' ? (
+                <input
+                  value={directForm.to_phone}
+                  onChange={(e) => setDirectForm({ ...directForm, to_phone: e.target.value })}
+                  placeholder="5599999999999"
+                  className="w-full h-9 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono text-xs text-white"
+                />
+              ) : (
+                <select
+                  value={directForm.selectedPhoneKey}
+                  onChange={(e) => setDirectForm({ ...directForm, selectedPhoneKey: e.target.value })}
+                  className="w-full h-9 px-2.5 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white"
+                >
+                  <option value="">Selecione um contato ({contacts.length})...</option>
+                  {contacts.map((c) => (
+                    <option key={c.phone} value={c.phone} disabled={c.suppressed}>
+                      {c.company_name} ({c.phone}) {c.suppressed ? '[Opt-out]' : ''}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-400">Bridge de envio</label>
+              <select
+                value={directForm.bridge_id}
+                onChange={(e) => setDirectForm({ ...directForm, bridge_id: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white"
+              >
+                <option value="">Automático ({bridgeConfigStatus.default_bridge_id})</option>
+                {bridges.map((b) => (
+                  <option key={b.bridge_id} value={b.bridge_id}>
+                    {b.name} ({b.bridge_id} · {b.status})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              required
+              value={directForm.text}
+              onChange={(e) => setDirectForm({ ...directForm, text: e.target.value })}
+              placeholder="Escreva a mensagem a ser enviada pelo WhatsApp..."
+              className="flex-1 h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white"
+            />
+            <button
+              type="submit"
+              disabled={sendingDirect}
+              className="px-4 h-10 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              {sendingDirect ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+              Enviar pelo Bridge
+            </button>
+          </div>
+          <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={directForm.authorize_contact}
+              onChange={(e) => setDirectForm({ ...directForm, authorize_contact: e.target.checked })}
+            />
+            Registrar autorização comercial para este contato manual (respeitando bloqueio de opt-out/supressão).
+          </label>
+        </form>
+      )}
+
       {tab === 'inbox' && (
         <div className="grid lg:grid-cols-12 rounded-xl bg-[#0E1117] border border-white/[0.07] overflow-hidden min-h-[600px]">
-          {/* Coluna Esquerda: Lista + Filtros */}
+          {/* Coluna Esquerda: Busca + Filtros + Lista */}
           <div className="lg:col-span-3 border-b lg:border-b-0 lg:border-r border-white/[0.07] flex flex-col">
-            <div className="p-2.5 border-b border-white/[0.06] flex flex-wrap gap-1">
-              {[
-                { id: 'todas', label: 'Todas' },
-                { id: 'nao_lidas', label: 'Não lidas' },
-                { id: 'em_atendimento', label: 'Atendimento' },
-                { id: 'aguardando_resposta', label: 'Aguardando' },
-                { id: 'finalizadas', label: 'Finalizadas' },
-              ].map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => handleFilterChange(f.id as typeof filter)}
-                  className={`px-2 py-1 rounded text-[11px] cursor-pointer ${
-                    filter === f.id ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  {f.label}
-                </button>
-              ))}
+            <div className="p-2.5 border-b border-white/[0.06] space-y-2">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  value={searchTerm}
+                  onChange={(e) => handleSearchChange(e.target.value)}
+                  placeholder="Buscar nome ou telefone..."
+                  className="w-full h-8 pl-8 pr-2.5 rounded-md bg-[#08090C] border border-white/[0.08] text-[11px] text-white placeholder:text-slate-500"
+                />
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {[
+                  { id: 'todas', label: 'Todas' },
+                  { id: 'nao_lidas', label: 'Não lidas' },
+                  { id: 'em_atendimento', label: 'Atendimento' },
+                  { id: 'aguardando_resposta', label: 'Aguardando' },
+                  { id: 'finalizadas', label: 'Finalizadas' },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => handleFilterChange(f.id as typeof filter)}
+                    className={`px-2 py-1 rounded text-[11px] cursor-pointer ${
+                      filter === f.id ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
             </div>
             <div className="divide-y divide-white/[0.05] max-h-[540px] overflow-y-auto">
               {conversations.length === 0 ? (
@@ -705,8 +1172,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
                         {m.body}
                       </div>
                       <span className="text-[10px] text-slate-500 font-mono tabular-nums mt-1">
-                        {m.sender_type === 'ai_agent' ? 'Gemini' : m.sender_type === 'human' ? 'Equipe' : 'Cliente'} · {formatDateBR(m.created_at, true)} · {m.delivery_status}
+                        {m.sender_type === 'ai_agent' ? 'Gemini' : m.sender_type === 'human' ? 'Equipe' : 'Cliente'} · {formatDateBR(m.created_at, true)} ·{' '}
+                        <span className={m.delivery_status === 'falha' || m.delivery_status === 'bloqueada' ? 'text-rose-400' : ''}>
+                          {m.delivery_status}
+                        </span>
                       </span>
+                      {m.error_reason && (
+                        <span className="text-[10px] text-rose-400 mt-0.5 max-w-full break-words">{m.error_reason}</span>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -891,7 +1364,365 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
       )}
 
       {tab === 'connection' && (
-        <div className="grid lg:grid-cols-12 gap-6">
+        <div className="space-y-6">
+          {/* Painel do Bridge Local Windows (Baileys + Ably Realtime) */}
+          <div className="p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Server className="w-4 h-4 text-[#8FA3FF]" />
+                  <h2 className="font-display text-base font-semibold text-white">
+                    Bridge Local Windows (Baileys + Ably Realtime)
+                  </h2>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-medium ${
+                      bridgeConfigStatus.ably_configured && bridgeConfigStatus.webhook_secret_configured
+                        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                        : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                    }`}
+                  >
+                    {bridgeConfigStatus.ably_configured && bridgeConfigStatus.webhook_secret_configured
+                      ? 'Credenciais de servidor ativas'
+                      : 'Configurar variáveis Ably / Webhook'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400">
+                  Comunicação bidirecional segura para ERP na Vercel: comandos saem via Ably REST e eventos do serviço local chegam autenticados via HMAC em{' '}
+                  <span className="font-mono text-slate-200">{bridgeConfigStatus.events_webhook_url}</span>.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowBridgeConfig((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer border ${
+                    showBridgeConfig
+                      ? 'bg-[#4F6BFF]/20 border-[#4F6BFF]/50 text-[#9EB0FF]'
+                      : 'bg-[#08090C] border-white/[0.12] text-slate-200 hover:border-white/25'
+                  }`}
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  Configurar Ably no banco
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowBridgeForm((v) => !v)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-[#4F6BFF] hover:bg-[#3F59E6] text-xs font-medium text-white cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Cadastrar Bridge
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    loadBridges();
+                    loadBridgeConfig();
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#08090C] border border-white/[0.10] text-xs text-slate-300 hover:text-white cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Atualizar
+                </button>
+              </div>
+            </div>
+
+            {showBridgeConfig && (
+              <div className="p-4 rounded-xl bg-[#08090C] border border-white/[0.08] space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="text-xs font-semibold text-white flex items-center gap-2">
+                      <Database className="w-3.5 h-3.5 text-[#8FA3FF]" />
+                      Credenciais Ably Realtime e Bridge (salvas no banco de dados)
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      Salve sua <span className="font-mono text-slate-200">ABLY_API_KEY</span> e o segredo HMAC diretamente no PostgreSQL (criptografados com AES-256-GCM). Nenhuma chave secreta é enviada ao frontend.
+                    </p>
+                  </div>
+                  {bridgeEnvConfig && (
+                    <span className={`text-[11px] font-mono ${bridgeEnvConfig.supabase_bootstrap_configured ? 'text-emerald-400' : 'text-amber-300'}`}>
+                      {bridgeEnvConfig.supabase_bootstrap_configured ? 'Banco: Supabase PostgreSQL' : 'Banco: Local (.data)'}
+                    </span>
+                  )}
+                </div>
+
+                {bridgeEnvForbidden ? (
+                  <div className="text-xs text-slate-400 p-3 rounded-lg bg-[#0E1117] border border-white/[0.06]">
+                    Apenas administradores podem visualizar ou salvar a chave da API Ably no banco de dados.
+                  </div>
+                ) : !bridgeEnvConfig ? (
+                  <div className="text-xs text-slate-400">Carregando configuração do banco...</div>
+                ) : (
+                  <form onSubmit={handleSaveBridgeEnvConfig} className="space-y-3">
+                    <div className="p-2.5 rounded-lg bg-[#0E1117] border border-white/[0.06] text-[11px] text-slate-300 flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>
+                        Chave Ably no formato <span className="font-mono text-slate-200">appId.keyId:secret</span>. Deixe em branco os campos já salvos que não deseja alterar.
+                      </span>
+                    </div>
+
+                    <div className="grid md:grid-cols-2 gap-3">
+                      {bridgeEnvConfig.items.map((item) => {
+                        const statusLabel =
+                          item.source === 'database'
+                            ? 'Salva no banco'
+                            : item.source === 'env'
+                            ? 'Definida no ambiente'
+                            : 'Não configurada';
+                        const statusColor =
+                          item.source === 'database'
+                            ? 'text-emerald-400'
+                            : item.source === 'env'
+                            ? 'text-sky-300'
+                            : 'text-slate-500';
+                        return (
+                          <div key={item.key} className="p-3 rounded-lg bg-[#0E1117] border border-white/[0.06] space-y-1.5">
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <div className="text-xs font-medium text-white">{item.label}</div>
+                                <div className="text-[10px] font-mono text-slate-500">{item.key}</div>
+                              </div>
+                              <span className={`text-[10px] font-medium shrink-0 ${statusColor}`}>{statusLabel}</span>
+                            </div>
+                            <p className="text-[11px] text-slate-400">{item.description}</p>
+                            <div className="flex items-center gap-2 pt-0.5">
+                              <input
+                                type={item.is_secret ? 'password' : 'text'}
+                                autoComplete="new-password"
+                                value={bridgeEnvDrafts[item.key] || ''}
+                                onChange={(e) => setBridgeEnvDrafts({ ...bridgeEnvDrafts, [item.key]: e.target.value })}
+                                placeholder={
+                                  item.has_value
+                                    ? `Atual: ${item.masked_value} (digite para substituir)`
+                                    : item.placeholder
+                                }
+                                className="flex-1 h-9 px-2.5 rounded-md bg-[#08090C] border border-white/[0.10] font-mono text-[11px] text-white"
+                              />
+                              {item.source === 'database' && (
+                                <button
+                                  type="button"
+                                  disabled={busyEnvKey === item.key}
+                                  onClick={() => handleRemoveBridgeEnvKey(item.key)}
+                                  title="Remover do banco"
+                                  className="h-9 w-9 inline-flex items-center justify-center rounded-md bg-white/[0.05] hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer disabled:opacity-50"
+                                >
+                                  {busyEnvKey === item.key ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={testingAbly || !bridgeConfigStatus.ably_configured}
+                        onClick={handleTestAbly}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-50 text-xs font-medium text-slate-200 cursor-pointer"
+                      >
+                        {testingAbly ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wifi className="w-3.5 h-3.5" />}
+                        Testar chave Ably
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={savingBridgeEnv}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] disabled:opacity-60 text-xs font-semibold text-white cursor-pointer"
+                      >
+                        {savingBridgeEnv ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                        Salvar no banco
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
+
+            {showBridgeForm && (
+              <form onSubmit={handleSaveBridge} className="p-4 rounded-xl bg-[#08090C] border border-white/[0.08] grid md:grid-cols-5 gap-3 items-end">
+                <div className="space-y-1">
+                  <label className="text-[11px] text-slate-400">BRIDGE_ID *</label>
+                  <input
+                    required
+                    placeholder="empresa-principal"
+                    value={bridgeForm.bridge_id}
+                    onChange={(e) => setBridgeForm({ ...bridgeForm, bridge_id: e.target.value })}
+                    className="w-full h-9 px-2.5 rounded-md bg-[#0E1117] border border-white/[0.10] font-mono text-xs text-white"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-slate-400">Nome</label>
+                  <input
+                    placeholder="Computador Comercial"
+                    value={bridgeForm.name}
+                    onChange={(e) => setBridgeForm({ ...bridgeForm, name: e.target.value })}
+                    className="w-full h-9 px-2.5 rounded-md bg-[#0E1117] border border-white/[0.10] text-xs text-white"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-slate-400">Canal comandos (opcional)</label>
+                  <input
+                    placeholder={bridgeConfigStatus.default_command_channel || 'src/config.js'}
+                    value={bridgeForm.command_channel}
+                    onChange={(e) => setBridgeForm({ ...bridgeForm, command_channel: e.target.value })}
+                    className="w-full h-9 px-2.5 rounded-md bg-[#0E1117] border border-white/[0.10] font-mono text-xs text-white"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-slate-400">Canal eventos (opcional)</label>
+                  <input
+                    placeholder={bridgeConfigStatus.default_event_channel || 'src/config.js'}
+                    value={bridgeForm.event_channel}
+                    onChange={(e) => setBridgeForm({ ...bridgeForm, event_channel: e.target.value })}
+                    className="w-full h-9 px-2.5 rounded-md bg-[#0E1117] border border-white/[0.10] font-mono text-xs text-white"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingBridge}
+                  className="h-9 px-3 rounded-md bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {savingBridge ? 'Salvando...' : 'Salvar Bridge'}
+                </button>
+              </form>
+            )}
+
+            <div className="grid md:grid-cols-2 gap-4">
+              {bridges.map((b) => {
+                const isBusy = busyBridgeId === b.bridge_id;
+                const isOnline = b.status === 'online';
+                return (
+                  <div key={b.id} className="p-4 rounded-xl bg-[#08090C] border border-white/[0.07] space-y-3 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-white">{b.name}</span>
+                          <span className="font-mono text-[11px] text-slate-400">({b.bridge_id})</span>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase ${
+                              isOnline
+                                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                            }`}
+                          >
+                            {b.status}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          WhatsApp: <span className={b.whatsapp_status === 'conectado' ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold'}>{b.whatsapp_status}</span>
+                          {' · '}
+                          Número: <span className="font-mono text-slate-200">{b.phone_number || 'Aguardando conexão'}</span>
+                        </div>
+                      </div>
+                      {b.bridge_id !== bridgeConfigStatus.default_bridge_id && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiRequest(`/api/integrations/whatsapp/bridges/${encodeURIComponent(b.bridge_id)}`, { method: 'DELETE' });
+                            loadBridges();
+                          }}
+                          title="Remover Bridge"
+                          className="text-slate-500 hover:text-rose-400 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 text-[11px] font-mono text-slate-400 bg-[#0E1117] p-2.5 rounded-lg">
+                      <div>Última recebida: {b.last_inbound_at ? formatDateBR(b.last_inbound_at, true) : '—'}</div>
+                      <div>Última enviada: {b.last_outbound_at ? formatDateBR(b.last_outbound_at, true) : '—'}</div>
+                      <div>Último sinal: {b.last_seen_at ? formatDateBR(b.last_seen_at, true) : '—'}</div>
+                      <div>Atualizado: {formatDateBR(b.updated_at, true)}</div>
+                      <div className="col-span-2 truncate text-slate-500">
+                        Canais: cmd={b.command_channel || 'não definido'} · evt={b.event_channel || 'não definido'}
+                      </div>
+                    </div>
+
+                    {b.last_error && (
+                      <div className="text-[11px] text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded px-2.5 py-1.5">
+                        Último erro: {b.last_error}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleBridgeCommand(b.bridge_id, 'ping')}
+                        className="px-2.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-slate-200 cursor-pointer disabled:opacity-50"
+                      >
+                        Ping
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleBridgeCommand(b.bridge_id, 'get_status')}
+                        className="px-2.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-slate-200 cursor-pointer disabled:opacity-50"
+                      >
+                        Solicitar status
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleBridgeCommand(b.bridge_id, 'reconnect')}
+                        className="px-2.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-slate-200 cursor-pointer disabled:opacity-50"
+                      >
+                        Reconectar
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {bridgeCommands.length > 0 && (
+              <div className="space-y-2 pt-2 border-t border-white/[0.06]">
+                <div className="text-xs font-semibold text-slate-200">
+                  Histórico recente de comandos Ably ({bridgeCommands.length})
+                </div>
+                <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                  {bridgeCommands.slice(0, 12).map((cmd) => (
+                    <div
+                      key={cmd.id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#08090C] border border-white/[0.05] text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-white">{cmd.action}</span>
+                        <span className="font-mono text-slate-500">{cmd.bridge_id}</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                            cmd.status === 'confirmado' || cmd.status === 'enviado'
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : cmd.status === 'falha'
+                              ? 'bg-rose-500/15 text-rose-300'
+                              : 'bg-white/[0.07] text-slate-300'
+                          }`}
+                        >
+                          {cmd.status}
+                        </span>
+                        {cmd.error_message && <span className="text-rose-400">{cmd.error_message}</span>}
+                      </div>
+                      <div className="flex items-center gap-2 font-mono text-[10px] text-slate-500">
+                        <span>tent.{cmd.attempts} · {formatDateBR(cmd.created_at, true)}</span>
+                        {cmd.status === 'falha' && (
+                          <button
+                            type="button"
+                            onClick={() => handleRetryCommand(cmd.command_id)}
+                            className="px-2 py-0.5 rounded bg-[#4F6BFF]/20 hover:bg-[#4F6BFF]/35 text-[#9EB0FF] cursor-pointer"
+                          >
+                            Reenviar
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="grid lg:grid-cols-12 gap-6">
           <form onSubmit={handleCreateConnection} className="lg:col-span-5 p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4 h-fit">
             <div className="space-y-1">
               <h2 className="font-display text-base font-semibold text-white">Nova conexão WhatsApp</h2>
@@ -1175,6 +2006,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
               )}
             </div>
           </div>
+        </div>
         </div>
       )}
 

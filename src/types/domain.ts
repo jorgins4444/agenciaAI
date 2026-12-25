@@ -339,14 +339,19 @@ export interface Message {
   conversation_id: string;
   company_id?: string;
   external_message_id: string | null;
+  command_id?: string | null;
   direction: 'inbound' | 'outbound';
   sender_type: 'lead' | 'ai_agent' | 'human' | 'system';
+  sender?: string | null;
+  recipient?: string | null;
   message_type?: 'text' | 'image' | 'document' | 'link' | 'template';
   media_url?: string | null;
   body: string;
   template_name?: string;
   delivery_status: 'pendente' | 'enviada' | 'entregue' | 'lida' | 'bloqueada' | 'falha';
   error_reason?: string | null;
+  sent_at?: string | null;
+  received_at?: string | null;
   created_at: string;
 }
 
@@ -354,6 +359,8 @@ export interface Conversation {
   id: string;
   company_id?: string;
   connection_id?: string | null;
+  contact_id?: string | null;
+  bridge_id?: string | null;
   lead_id: string;
   lead_name: string;
   niche: string;
@@ -378,7 +385,7 @@ export interface WhatsAppConnection {
   phone_number: string;
   instance_name: string;
   evolution_api_url: string;
-  connection_mode: 'evolution_api' | 'baileys';
+  connection_mode: 'evolution_api' | 'baileys' | 'bridge_ably';
   status: 'conectado' | 'aguardando_qr' | 'reconectando' | 'desconectado' | 'erro';
   session_state: 'open' | 'connecting' | 'close' | 'desconhecido';
   webhook_status: 'ativo' | 'pendente' | 'erro';
@@ -394,6 +401,57 @@ export interface WhatsAppConnection {
   connected_at: string | null;
   last_webhook_at: string | null;
   created_at: string;
+}
+
+export interface WhatsAppBridge {
+  id: string;
+  company_id: string;
+  bridge_id: string;
+  name: string;
+  status: 'online' | 'offline' | 'erro';
+  whatsapp_status: 'conectado' | 'aguardando_qr' | 'reconectando' | 'desconectado' | 'erro';
+  phone_number: string;
+  command_channel: string;
+  event_channel: string;
+  heartbeat_ttl_sec: number;
+  last_seen_at: string | null;
+  last_inbound_at: string | null;
+  last_outbound_at: string | null;
+  last_error: string | null;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WhatsAppContact {
+  id: string;
+  company_id: string;
+  connection_id?: string | null;
+  lead_id?: string | null;
+  wa_id: string;
+  phone_e164: string;
+  display_name: string;
+  profile_name: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WhatsAppCommand {
+  id: string;
+  company_id: string;
+  command_id: string;
+  bridge_id: string;
+  conversation_id?: string | null;
+  message_id?: string | null;
+  action: 'send_message' | 'ping' | 'get_status' | 'reconnect' | 'request_qr';
+  payload: Record<string, unknown>;
+  status: 'pendente' | 'publicado' | 'enviado' | 'confirmado' | 'falha' | 'duplicado';
+  attempts: number;
+  idempotency_key: string;
+  error_message: string | null;
+  created_at: string;
+  published_at: string | null;
+  processed_at: string | null;
 }
 
 export type WhatsAppTemplateStage =

@@ -13,6 +13,11 @@ import {
 import { getProviderEnvStatus } from './aiProvider.ts';
 import { getWhatsAppEnvStatus, isPhoneSuppressed, sendWhatsAppMessage } from './whatsappService.ts';
 import {
+  getBridgeIntegrationPublicSummary,
+  listUnifiedWhatsAppContacts,
+  sendMessageViaBridge,
+} from './whatsappBridgeService.ts';
+import {
   WHATSAPP_TEMPLATE_STAGES,
   WHATSAPP_TEMPLATE_STAGE_IDS,
   buildDefaultCommercialPlaybook,
@@ -1692,12 +1697,83 @@ function buildTools(): ToolDefinition[] {
     },
     {
       name: 'whatsapp_connections_list',
-      description: 'Lista conexões WhatsApp configuradas (Evolution API e Baileys) e seus status.',
+      description: 'Lista conexões WhatsApp configuradas (Bridge Local, Evolution API e Baileys) e seus status.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       execute: () => ({
         connections: loadDb().whatsapp_connections || [],
+        bridges: getBridgeIntegrationPublicSummary(DEFAULT_COMPANY_ID),
         env: getWhatsAppEnvStatus(),
       }),
+    },
+    {
+      name: 'whatsapp_bridges_status',
+      description:
+        'Consulta o status em tempo real dos Bridges Windows locais (online/offline, número conectado, última comunicação e comandos recentes), sem expor chaves Ably/webhook.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      execute: () => getBridgeIntegrationPublicSummary(DEFAULT_COMPANY_ID),
+    },
+    {
+      name: 'whatsapp_contacts_list',
+      description: 'Lista e pesquisa contatos WhatsApp e leads com telefone cadastrados no ERP.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          search: { type: 'string', description: 'Nome da empresa/contato ou número de telefone.' },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const { search } = z.object({ search: z.string().optional() }).parse(args);
+        return {
+          contacts: listUnifiedWhatsAppContacts(DEFAULT_COMPANY_ID, search || ''),
+        };
+      },
+    },
+    {
+      name: 'whatsapp_bridge_send',
+      description:
+        'Envia mensagem via Bridge Local (Ably + Baileys) para uma conversa existente, contato/lead do ERP ou número informado.',
+      inputSchema: {
+        type: 'object',
+        required: ['text'],
+        properties: {
+          bridge_id: { type: 'string' },
+          conversation_id: { type: 'string' },
+          contact_id: { type: 'string' },
+          lead_id: { type: 'string' },
+          phone: { type: 'string' },
+          text: { type: 'string' },
+          sender_type: { type: 'string', enum: ['human', 'ai_agent'] },
+          authorize_contact: { type: 'boolean' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const input = z
+          .object({
+            bridge_id: z.string().trim().optional(),
+            conversation_id: z.string().trim().optional(),
+            contact_id: z.string().trim().optional(),
+            lead_id: z.string().trim().optional(),
+            phone: z.string().trim().optional(),
+            text: z.string().trim().min(1).max(2000),
+            sender_type: z.enum(['human', 'ai_agent']).default('human'),
+            authorize_contact: z.boolean().optional(),
+          })
+          .parse(args);
+        return sendMessageViaBridge({
+          companyId: DEFAULT_COMPANY_ID,
+          bridgeId: input.bridge_id,
+          conversationId: input.conversation_id,
+          contactId: input.contact_id,
+          leadId: input.lead_id,
+          toPhone: input.phone,
+          text: input.text,
+          senderType: input.sender_type,
+          actor: 'MCP',
+          authorizeContact: input.authorize_contact,
+        });
+      },
     },
     {
       name: 'whatsapp_templates_list',

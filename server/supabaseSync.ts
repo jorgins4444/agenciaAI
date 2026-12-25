@@ -446,6 +446,48 @@ export async function syncSnapshotToSupabase(db: AgencyDatabase): Promise<Supaba
     );
 
     await upsertTable(
+      'whatsapp_bridges',
+      (db.whatsapp_bridges || []).map((b) => ({
+        id: toUuid(b.id),
+        company_id: toUuid(b.company_id) || companyUuid,
+        bridge_id: b.bridge_id,
+        name: b.name,
+        status: b.status,
+        whatsapp_status: b.whatsapp_status,
+        phone_number: b.phone_number || '',
+        command_channel: b.command_channel || '',
+        event_channel: b.event_channel || '',
+        heartbeat_ttl_sec: b.heartbeat_ttl_sec || 120,
+        last_seen_at: b.last_seen_at || null,
+        last_inbound_at: b.last_inbound_at || null,
+        last_outbound_at: b.last_outbound_at || null,
+        last_error: b.last_error || null,
+        metadata: b.metadata || {},
+        created_at: b.created_at,
+        updated_at: b.updated_at,
+      })),
+      'company_id,bridge_id',
+    );
+
+    const waContactIds = new Set((db.whatsapp_contacts || []).map((c) => c.id));
+    await upsertTable(
+      'whatsapp_contacts',
+      (db.whatsapp_contacts || []).map((c) => ({
+        id: toUuid(c.id),
+        company_id: toUuid(c.company_id) || companyUuid,
+        connection_id: c.connection_id && waConnIds.has(c.connection_id) ? toUuid(c.connection_id) : null,
+        lead_id: c.lead_id && leadIdSet.has(c.lead_id) ? toUuid(c.lead_id) : null,
+        wa_id: c.wa_id,
+        phone_e164: c.phone_e164,
+        display_name: c.display_name || '',
+        profile_name: c.profile_name || '',
+        created_at: c.created_at,
+        updated_at: c.updated_at,
+      })),
+      'company_id,wa_id',
+    );
+
+    await upsertTable(
       'whatsapp_templates',
       (db.whatsapp_templates || []).map((t) => ({
         id: toUuid(t.id),
@@ -468,6 +510,8 @@ export async function syncSnapshotToSupabase(db: AgencyDatabase): Promise<Supaba
         id: toUuid(c.id),
         company_id: toUuid(c.company_id) || companyUuid,
         connection_id: c.connection_id && waConnIds.has(c.connection_id) ? toUuid(c.connection_id) : null,
+        contact_id: c.contact_id && waContactIds.has(c.contact_id) ? toUuid(c.contact_id) : null,
+        bridge_id: c.bridge_id || null,
         lead_id: c.lead_id && leadIdSet.has(c.lead_id) ? toUuid(c.lead_id) : null,
         status: c.status,
         sales_stage: c.sales_stage,
@@ -482,26 +526,56 @@ export async function syncSnapshotToSupabase(db: AgencyDatabase): Promise<Supaba
       })),
     );
 
+    const recentMessages = db.messages
+      .filter((m) => waConvIds.has(m.conversation_id))
+      .slice(-200);
+    const syncedMsgIds = new Set(recentMessages.map((m) => m.id));
     await upsertTable(
       'whatsapp_messages',
-      db.messages
-        .filter((m) => waConvIds.has(m.conversation_id))
-        .slice(-200)
-        .map((m) => ({
-          id: toUuid(m.id),
-          company_id: toUuid(m.company_id) || companyUuid,
-          conversation_id: toUuid(m.conversation_id),
-          external_message_id: m.external_message_id || null,
-          direction: m.direction,
-          sender_type: m.sender_type,
-          message_type: m.message_type || 'text',
-          body: m.body,
-          media_url: m.media_url || null,
-          template_name: m.template_name || null,
-          delivery_status: m.delivery_status,
-          error_reason: m.error_reason || null,
-          created_at: m.created_at,
-        })),
+      recentMessages.map((m) => ({
+        id: toUuid(m.id),
+        company_id: toUuid(m.company_id) || companyUuid,
+        conversation_id: toUuid(m.conversation_id),
+        external_message_id: m.external_message_id || null,
+        command_id: m.command_id || null,
+        direction: m.direction,
+        sender_type: m.sender_type,
+        sender: m.sender || null,
+        recipient: m.recipient || null,
+        message_type: m.message_type || 'text',
+        body: m.body,
+        media_url: m.media_url || null,
+        template_name: m.template_name || null,
+        delivery_status: m.delivery_status,
+        error_reason: m.error_reason || null,
+        sent_at: m.sent_at || null,
+        received_at: m.received_at || null,
+        created_at: m.created_at,
+      })),
+    );
+
+    await upsertTable(
+      'whatsapp_commands',
+      (db.whatsapp_commands || []).slice(0, 200).map((cmd) => ({
+        id: toUuid(cmd.id),
+        company_id: toUuid(cmd.company_id) || companyUuid,
+        command_id: cmd.command_id,
+        bridge_id: cmd.bridge_id,
+        conversation_id:
+          cmd.conversation_id && waConvIds.has(cmd.conversation_id) ? toUuid(cmd.conversation_id) : null,
+        message_id:
+          cmd.message_id && syncedMsgIds.has(cmd.message_id) ? toUuid(cmd.message_id) : null,
+        action: cmd.action,
+        payload: cmd.payload || {},
+        status: cmd.status,
+        attempts: cmd.attempts || 0,
+        idempotency_key: cmd.idempotency_key,
+        error_message: cmd.error_message || null,
+        created_at: cmd.created_at,
+        published_at: cmd.published_at || null,
+        processed_at: cmd.processed_at || null,
+      })),
+      'command_id',
     );
 
     await upsertTable(

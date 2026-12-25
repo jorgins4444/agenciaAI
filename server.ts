@@ -5,13 +5,16 @@ import path from 'node:path';
 import { z } from 'zod';
 import { getProviderEnvStatus } from './server/aiProvider.ts';
 import {
+  BRIDGE_RUNTIME_CONFIG_KEYS,
   deleteRuntimeConfigKey,
   ensureAuthUsersLoaded,
   ensureRuntimeConfigLoaded,
+  getBridgePublicRuntimeConfig,
   getPublicRuntimeConfig,
   persistAuthUsersToSupabase,
   saveRuntimeConfigValues,
 } from './server/runtimeConfig.ts';
+import { verifyAblyApiKey } from './server/ablyService.ts';
 import { getMcpRuntimeStatus, registerMcpRoutes } from './server/mcpRoute.ts';
 import { getMcpOAuthPublicStatus, registerMcpOAuthRoutes } from './server/mcpOAuth.ts';
 import {
@@ -59,6 +62,17 @@ import {
   startBaileysSession,
   syncBaileysConnectionState,
 } from './server/baileysService.ts';
+import {
+  deleteBridgeRecord,
+  dispatchBridgeCommand,
+  getBridgeIntegrationPublicSummary,
+  listUnifiedWhatsAppContacts,
+  processBridgeWebhookEvent,
+  registerOrUpdateBridge,
+  retryBridgeCommand,
+  sendMessageViaBridge,
+  verifyBridgeWebhookAuth,
+} from './server/whatsappBridgeService.ts';
 import { normalizeBrazilianPhone } from './server/tavilyService.ts';
 import {
   enqueueZaiJob,
@@ -2525,16 +2539,27 @@ app.get('/api/conversations', requireAuth, (req: AuthRequest, res) => {
   const db = loadDb();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
   const filter = String(req.query.filter || '');
+  const search = String(req.query.search || '').trim().toLowerCase();
+  const searchDigits = search.replace(/\D/g, '');
   let list = db.conversations.filter((c) => (c.company_id || DEFAULT_COMPANY_ID) === companyId);
   if (filter === 'nao_lidas') list = list.filter((c) => c.unread_count > 0);
   else if (filter === 'em_atendimento') list = list.filter((c) => c.status === 'ia_ativa' || c.status === 'humano');
   else if (filter === 'aguardando_resposta') list = list.filter((c) => c.sales_stage === 'Aguardando resposta' || c.status === 'aguardando_autorizacao');
   else if (filter === 'finalizadas') list = list.filter((c) => c.status === 'encerrada' || c.status === 'opt_out');
+  if (search) {
+    list = list.filter(
+      (c) =>
+        c.lead_name.toLowerCase().includes(search) ||
+        c.whatsapp.toLowerCase().includes(search) ||
+        (searchDigits.length >= 3 && c.whatsapp.replace(/\D/g, '').includes(searchDigits)),
+    );
+  }
   res.json({
     conversations: [...list].sort((a, b) => b.updated_at.localeCompare(a.updated_at)),
     whatsapp_configured: getWhatsAppEnvStatus().whatsapp_configured,
     sales_stages: ALLOWED_SALES_STAGES,
     env_status: getWhatsAppEnvStatus(),
+    bridge_summary: getBridgeIntegrationPublicSummary(companyId),
   });
 });
 
@@ -2745,6 +2770,318 @@ app.post('/api/webhooks/evolution', async (req, res) => {
     console.error('Erro ao processar webhook Evolution API:', err);
     res.sendStatus(500);
   }
+});
+
+// ============================================================================
+// INTEGRAÇÃO WHATSAPP BRIDGE LOCAL (BAILEYS WINDOWS + ABLY REALTIME)
+// ============================================================================
+app.get('/api/integrations/whatsapp/bridges', requireAuth, async (req: AuthRequest, res) => {
+  await ensureRuntimeConfigLoaded();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const summary = getBridgeIntegrationPublicSummary(companyId);
+  res.json({
+    ...summary,
+    events_webhook_url: `${process.env.APP_URL ? process.env.APP_URL.replace(/\/+$/, '') : ''}/api/integrations/whatsapp/events`,
+  });
+});
+
+app.get('/api/integrations/whatsapp/bridge-config', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
+  await ensureRuntimeConfigLoaded(true);
+  res.json(getBridgePublicRuntimeConfig());
+});
+
+app.put('/api/integrations/whatsapp/bridge-config', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const allowedSet = new Set<string>(BRIDGE_RUNTIME_CONFIG_KEYS);
+  const schema = z.object({
+    values: z.record(z.string(), z.string()),
+    test_after_save: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Envie um objeto "values" com as credenciais Ably/Bridge em texto.');
+    return;
+  }
+
+  const filteredValues: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed.data.values)) {
+    if (!allowedSet.has(k)) {
+      safeError(res, 400, `Chave não permitida neste endpoint: ${k}.`);
+      return;
+    }
+    filteredValues[k] = v;
+  }
+
+  const actor = req.user?.full_name || 'Administrador';
+  const result = await saveRuntimeConfigValues(filteredValues, actor);
+  if (!result.ok) {
+    safeError(res, 400, result.error);
+    return;
+  }
+
+  // Sincroniza identificador/canais no registro do Bridge caso informados
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const nextBridgeId = (filteredValues.WHATSAPP_BRIDGE_ID || process.env.WHATSAPP_BRIDGE_ID || 'empresa-principal').trim();
+  const nextCmdChannel = filteredValues.WHATSAPP_COMMAND_CHANNEL?.trim();
+  const nextEvtChannel = filteredValues.WHATSAPP_EVENT_CHANNEL?.trim();
+  if (nextBridgeId && (filteredValues.WHATSAPP_BRIDGE_ID || nextCmdChannel || nextEvtChannel)) {
+    registerOrUpdateBridge({
+      companyId,
+      bridge_id: nextBridgeId,
+      ...(nextCmdChannel ? { command_channel: nextCmdChannel } : {}),
+      ...(nextEvtChannel ? { event_channel: nextEvtChannel } : {}),
+    });
+  }
+
+  if (result.updatedKeys.length > 0) {
+    logActivity(
+      'whatsapp_bridge',
+      'ably_runtime_config',
+      'atualizacao_ably_banco',
+      `Configuração Ably/Bridge salva no banco: ${result.updatedKeys.join(', ')}`,
+      actor,
+    );
+  }
+
+  let ablyTest: { ok: boolean; app_id?: string; statusCode?: number; message: string } | null = null;
+  if (parsed.data.test_after_save && (process.env.ABLY_API_KEY || '').trim()) {
+    ablyTest = await verifyAblyApiKey();
+  }
+
+  res.json({
+    ok: true,
+    updated_keys: result.updatedKeys,
+    supabase_saved: result.supabaseSaved,
+    warning: result.warning || null,
+    config: getBridgePublicRuntimeConfig(),
+    summary: getBridgeIntegrationPublicSummary(companyId),
+    ably_test: ablyTest,
+  });
+});
+
+app.delete('/api/integrations/whatsapp/bridge-config/:key', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const key = String(req.params.key || '').trim();
+  if (!new Set<string>(BRIDGE_RUNTIME_CONFIG_KEYS).has(key)) {
+    safeError(res, 400, 'Chave inválida para configuração Ably/Bridge.');
+    return;
+  }
+  const result = await deleteRuntimeConfigKey(key);
+  if (!result.ok) {
+    safeError(res, 400, result.error);
+    return;
+  }
+  logActivity(
+    'whatsapp_bridge',
+    'ably_runtime_config',
+    'remocao_ably_banco',
+    `Credencial Ably/Bridge removida do banco: ${key}`,
+    req.user?.full_name || 'Administrador',
+  );
+  res.json({
+    ok: true,
+    supabase_deleted: result.supabaseDeleted,
+    warning: result.warning || null,
+    config: getBridgePublicRuntimeConfig(),
+  });
+});
+
+app.post('/api/integrations/whatsapp/ably-test', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
+  await ensureRuntimeConfigLoaded(true);
+  const testResult = await verifyAblyApiKey();
+  res.status(testResult.ok ? 200 : 400).json(testResult);
+});
+
+app.post('/api/integrations/whatsapp/bridges', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    bridge_id: z
+      .string()
+      .trim()
+      .min(2)
+      .max(64)
+      .regex(/^[a-zA-Z0-9_-]+$/, 'Use apenas letras, números, hífen ou underline.'),
+    name: z.string().trim().min(2).max(120).optional(),
+    command_channel: z.string().trim().max(160).optional(),
+    event_channel: z.string().trim().max(160).optional(),
+    heartbeat_ttl_sec: z.number().int().min(30).max(600).optional(),
+    phone_number: z.string().trim().max(30).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, parsed.error.issues[0]?.message || 'Dados inválidos para cadastrar Bridge.');
+    return;
+  }
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const bridge = registerOrUpdateBridge({ companyId, ...parsed.data });
+  logActivity(
+    'whatsapp_bridge',
+    bridge.bridge_id,
+    'bridge_salvo',
+    `Bridge "${bridge.bridge_id}" configurado no ERP.`,
+    req.user?.full_name || 'Usuário',
+  );
+  res.status(201).json({ bridge });
+});
+
+app.patch('/api/integrations/whatsapp/bridges/:bridgeId', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    name: z.string().trim().min(2).max(120).optional(),
+    command_channel: z.string().trim().max(160).optional(),
+    event_channel: z.string().trim().max(160).optional(),
+    heartbeat_ttl_sec: z.number().int().min(30).max(600).optional(),
+    phone_number: z.string().trim().max(30).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Parâmetros inválidos para atualização do Bridge.');
+    return;
+  }
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const bridge = registerOrUpdateBridge({
+    companyId,
+    bridge_id: req.params.bridgeId,
+    ...parsed.data,
+  });
+  res.json({ bridge });
+});
+
+app.delete('/api/integrations/whatsapp/bridges/:bridgeId', requireAuth, (req: AuthRequest, res) => {
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const removed = deleteBridgeRecord(companyId, req.params.bridgeId);
+  if (!removed) {
+    safeError(res, 404, 'Bridge não encontrado.');
+    return;
+  }
+  logActivity(
+    'whatsapp_bridge',
+    req.params.bridgeId,
+    'bridge_removido',
+    `Bridge "${req.params.bridgeId}" removido do ERP.`,
+    req.user?.full_name || 'Usuário',
+  );
+  res.json({ ok: true });
+});
+
+app.post('/api/integrations/whatsapp/bridges/:bridgeId/command', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    action: z.enum(['ping', 'get_status', 'reconnect', 'request_qr']).default('ping'),
+    payload: z.record(z.string(), z.unknown()).optional().default({}),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Ação de comando inválida.');
+    return;
+  }
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const result = await dispatchBridgeCommand({
+    companyId,
+    bridgeId: req.params.bridgeId,
+    action: parsed.data.action,
+    payload: parsed.data.payload,
+    allowWhenOffline: true,
+    actor: req.user?.full_name || 'Usuário',
+  });
+  res.status(result.ok ? 200 : 502).json(result);
+});
+
+app.get('/api/integrations/whatsapp/commands', requireAuth, (req: AuthRequest, res) => {
+  const db = loadDb();
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const bridgeId = String(req.query.bridge_id || '').trim();
+  const commands = (db.whatsapp_commands || [])
+    .filter((c) => c.company_id === companyId && (!bridgeId || c.bridge_id === bridgeId))
+    .slice(0, 60);
+  res.json({ commands });
+});
+
+app.post('/api/integrations/whatsapp/commands/:commandId/retry', requireAuth, async (req: AuthRequest, res) => {
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const result = await retryBridgeCommand(
+    companyId,
+    req.params.commandId,
+    req.user?.full_name || 'Usuário',
+  );
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.get('/api/integrations/whatsapp/contacts', requireAuth, (req: AuthRequest, res) => {
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const search = String(req.query.search || '');
+  res.json({ contacts: listUnifiedWhatsAppContacts(companyId, search) });
+});
+
+app.post('/api/integrations/whatsapp/send', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    bridge_id: z.string().trim().max(64).optional(),
+    conversation_id: z.string().trim().max(80).optional(),
+    contact_id: z.string().trim().max(80).optional(),
+    lead_id: z.string().trim().max(80).optional(),
+    to_phone: z.string().trim().max(32).optional(),
+    text: z.string().trim().min(1).max(2000),
+    message_type: z.enum(['text', 'image', 'document', 'link', 'template']).default('text'),
+    media_url: z.string().trim().url().optional(),
+    template_name: z.string().trim().max(80).optional(),
+    sender_type: z.enum(['human', 'ai_agent']).default('human'),
+    idempotency_key: z.string().trim().max(80).optional(),
+    authorize_contact: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Informe o destinatário (conversa, contato, lead ou telefone) e o texto da mensagem.');
+    return;
+  }
+  if (!parsed.data.conversation_id && !parsed.data.contact_id && !parsed.data.lead_id && !parsed.data.to_phone) {
+    safeError(res, 400, 'Informe ao menos um destinatário (conversation_id, contact_id, lead_id ou to_phone).');
+    return;
+  }
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const result = await sendMessageViaBridge({
+    companyId,
+    bridgeId: parsed.data.bridge_id,
+    conversationId: parsed.data.conversation_id,
+    contactId: parsed.data.contact_id,
+    leadId: parsed.data.lead_id,
+    toPhone: parsed.data.to_phone,
+    text: parsed.data.text,
+    messageType: parsed.data.message_type,
+    mediaUrl: parsed.data.media_url,
+    templateName: parsed.data.template_name,
+    senderType: parsed.data.sender_type,
+    actor: req.user?.full_name || 'Usuário',
+    idempotencyKey: parsed.data.idempotency_key,
+    authorizeContact: parsed.data.authorize_contact,
+  });
+
+  if (!result.ok && result.statusCode && result.statusCode < 500) {
+    safeError(res, result.statusCode, result.error || 'Envio não autorizado ou inválido.');
+    return;
+  }
+
+  res.status(result.ok ? 201 : 502).json({
+    ok: result.ok,
+    message: result.message,
+    conversation: result.conversation,
+    command: result.command,
+    delivery_status: result.delivery_status,
+    error: result.error || null,
+  });
+});
+
+// Endpoint HTTPS autenticado para recebimento de eventos do Bridge local (compatível com Vercel Serverless)
+app.post('/api/integrations/whatsapp/events', async (req: Request & { rawBody?: Buffer }, res) => {
+  const rawBody = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(req.body || {});
+  const bodyObj = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const auth = verifyBridgeWebhookAuth({
+    rawBody,
+    headers: req.headers,
+    bodyTimestamp: bodyObj.timestamp ?? bodyObj.createdAt,
+  });
+
+  if (!auth.valid) {
+    safeError(res, auth.statusCode || 401, auth.error || 'Autenticação do Bridge inválida.');
+    return;
+  }
+
+  const result = await processBridgeWebhookEvent(req.body, req.headers);
+  res.status(result.statusCode).json(result);
 });
 
 // ============================================================================

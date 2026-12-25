@@ -267,6 +267,47 @@ export const RUNTIME_CONFIG_SPECS: RuntimeConfigSpec[] = [
     min: 20,
     max: 300,
   },
+  // WhatsApp Bridge Local (Baileys no Windows + Ably Realtime)
+  {
+    key: 'ABLY_API_KEY',
+    label: 'Chave da API Ably Realtime (Bridge)',
+    category: 'whatsapp',
+    description: 'Chave privada usada apenas no backend para publicar comandos ao erp-whatsapp-bridge.',
+    is_secret: true,
+    placeholder: 'appId.keyId:secret',
+  },
+  {
+    key: 'WHATSAPP_BRIDGE_ID',
+    label: 'Identificador padrão do Bridge',
+    category: 'whatsapp',
+    description: 'Valor de BRIDGE_ID configurado no src/config.js do Bridge local (ex.: empresa-principal).',
+    is_secret: false,
+    placeholder: 'empresa-principal',
+  },
+  {
+    key: 'WHATSAPP_COMMAND_CHANNEL',
+    label: 'Canal Ably de comandos (Bridge)',
+    category: 'whatsapp',
+    description: 'Nome exato de commandChannel definido em src/config.js do projeto Bridge.',
+    is_secret: false,
+    placeholder: 'Mesmo commandChannel de src/config.js',
+  },
+  {
+    key: 'WHATSAPP_EVENT_CHANNEL',
+    label: 'Canal Ably de eventos (Bridge)',
+    category: 'whatsapp',
+    description: 'Nome exato de eventChannel definido em src/config.js do projeto Bridge.',
+    is_secret: false,
+    placeholder: 'Mesmo eventChannel de src/config.js',
+  },
+  {
+    key: 'WHATSAPP_BRIDGE_WEBHOOK_SECRET',
+    label: 'Segredo HMAC do Bridge (/api/integrations/whatsapp/events)',
+    category: 'whatsapp',
+    description: 'Segredo compartilhado entre o Bridge local e o ERP para assinar eventos HTTPS.',
+    is_secret: true,
+    placeholder: 'Segredo forte compartilhado com o Bridge',
+  },
   // Aplicação & Segurança
   {
     key: 'APP_URL',
@@ -571,6 +612,22 @@ function validateSpecValue(spec: RuntimeConfigSpec, raw: string): { ok: true; va
     }
     return { ok: true, value: String(Math.round(num)) };
   }
+  if (spec.key === 'ABLY_API_KEY') {
+    if (/\s/.test(value) || !/^[^:\s]+\.[^:\s]+:[^:\s]{8,}$/.test(value)) {
+      return {
+        ok: false,
+        error: 'ABLY_API_KEY inválida. Use o formato oficial da Ably: appId.keyId:secret (sem espaços).',
+      };
+    }
+  }
+  if (spec.key === 'WHATSAPP_BRIDGE_WEBHOOK_SECRET') {
+    if (/\s/.test(value) || value.length < 8) {
+      return {
+        ok: false,
+        error: 'WHATSAPP_BRIDGE_WEBHOOK_SECRET deve ter pelo menos 8 caracteres sem espaços.',
+      };
+    }
+  }
   return { ok: true, value };
 }
 
@@ -695,6 +752,29 @@ export function getPublicRuntimeConfig(): {
     supabase_bootstrap_configured: isSupabaseMode(),
     persistent_encryption_ready: isPersistentConfigEncryptionReady(),
     storage_mode: isSupabaseMode() ? 'supabase' : 'local',
+  };
+}
+
+export const BRIDGE_RUNTIME_CONFIG_KEYS = [
+  'ABLY_API_KEY',
+  'WHATSAPP_BRIDGE_WEBHOOK_SECRET',
+  'WHATSAPP_BRIDGE_ID',
+  'WHATSAPP_COMMAND_CHANNEL',
+  'WHATSAPP_EVENT_CHANNEL',
+] as const;
+
+export function getBridgePublicRuntimeConfig(): {
+  items: PublicRuntimeConfigItem[];
+  is_vercel: boolean;
+  supabase_bootstrap_configured: boolean;
+  persistent_encryption_ready: boolean;
+  storage_mode: 'supabase' | 'local';
+} {
+  const full = getPublicRuntimeConfig();
+  const keySet = new Set<string>(BRIDGE_RUNTIME_CONFIG_KEYS);
+  return {
+    ...full,
+    items: full.items.filter((item) => keySet.has(item.key)),
   };
 }
 

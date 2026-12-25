@@ -1,0 +1,1448 @@
+import crypto from 'node:crypto';
+import { z } from 'zod';
+import {
+  DEFAULT_COMPANY_ID,
+  loadDb,
+  logActivity,
+  persistDb,
+} from './store.ts';
+import {
+  getAblyBridgeEnvConfig,
+  publishToAblyChannel,
+  resolveCommandChannel,
+  resolveEventChannel,
+  type BridgeCommandEnvelope,
+} from './ablyService.ts';
+import {
+  hasSupabaseEventId,
+  persistBridgeRecordToSupabase,
+  persistCommandToSupabase,
+  persistContactToSupabase,
+  persistConversationToSupabase,
+  persistMessageToSupabase,
+  persistWebhookEventToSupabase,
+} from './whatsappBridgeDb.ts';
+import { normalizeBrazilianPhone } from './tavilyService.ts';
+import type {
+  Conversation,
+  Lead,
+  Message,
+  WhatsAppBridge,
+  WhatsAppCommand,
+  WhatsAppContact,
+} from '../src/types/domain.ts';
+
+const OPT_OUT_REGEX = /\b(sair|parar|cancelar|nao quero|não quero|opt[\s-]?out|stop|descadastrar)\b/i;
+const DEFAULT_HEARTBEAT_TTL_SEC = 120;
+const WEBHOOK_MAX_AGE_MS = 5 * 60 * 1000;
+const MAX_COMMANDS_PER_MIN_PER_BRIDGE = 60;
+const COMMAND_DEDUP_WINDOW_MS = 30 * 1000;
+
+const bridgeBurstBuckets = new Map<string, { count: number; resetAt: number }>();
+const bridgeConversationLocks = new Set<string>();
+
+export type BridgeInboundAiCallback = (params: {
+  companyId: string;
+  bridgeId: string;
+  conversation: Conversation;
+  messageBody: string;
+  fetchImpl?: typeof fetch;
+}) => Promise<void>;
+
+let inboundAiCallback: BridgeInboundAiCallback | null = null;
+
+export function registerBridgeInboundAiHandler(handler: BridgeInboundAiCallback): void {
+  inboundAiCallback = handler;
+}
+
+export function normalizePhoneDigits(raw: string): string {
+  const cleaned = String(raw || '')
+    .replace(/@s\.whatsapp\.net$/i, '')
+    .replace(/@c\.us$/i, '')
+    .replace(/@lid$/i, '')
+    .trim();
+  const normalizedBr = normalizeBrazilianPhone(cleaned);
+  if (normalizedBr) return normalizedBr;
+  const digits = cleaned.replace(/\D/g, '');
+  if (digits.length >= 10 && digits.length <= 15) return digits;
+  return '';
+}
+
+export function isValidWhatsAppPhone(raw: string): boolean {
+  const digits = normalizePhoneDigits(raw);
+  return digits.length >= 10 && digits.length <= 15;
+}
+
+export function isBridgePhoneSuppressed(phone: string): boolean {
+  const db = loadDb();
+  const normalized = normalizePhoneDigits(phone);
+  if (!normalized) return false;
+  return db.suppression_list.some((s) => normalizePhoneDigits(s.identifier) === normalized);
+}
+
+export function evaluateBridgeExpiration(
+  bridge: WhatsAppBridge,
+  nowMs = Date.now(),
+): WhatsAppBridge {
+  const ttlSec = Math.max(30, Math.min(600, Number(bridge.heartbeat_ttl_sec) || DEFAULT_HEARTBEAT_TTL_SEC));
+  if (bridge.status === 'online') {
+    const lastSeenMs = bridge.last_seen_at ? Date.parse(bridge.last_seen_at) : NaN;
+    if (!Number.isFinite(lastSeenMs) || nowMs - lastSeenMs > ttlSec * 1000) {
+      bridge.status = 'offline';
+      if (bridge.whatsapp_status === 'conectado') {
+        bridge.whatsapp_status = 'desconectado';
+      }
+      bridge.updated_at = new Date(nowMs).toISOString();
+    }
+  }
+  return bridge;
+}
+
+export function ensureDefaultBridge(companyId: string): WhatsAppBridge {
+  const db = loadDb();
+  if (!db.whatsapp_bridges) db.whatsapp_bridges = [];
+  const env = getAblyBridgeEnvConfig();
+  const bridgeId = env.defaultBridgeId || 'empresa-principal';
+
+  let existing = db.whatsapp_bridges.find(
+    (b) => b.company_id === companyId && b.bridge_id === bridgeId,
+  );
+  if (!existing) {
+    const now = new Date().toISOString();
+    existing = {
+      id: `wabridge-${crypto.randomUUID().slice(0, 8)}`,
+      company_id: companyId,
+      bridge_id: bridgeId,
+      name: 'Bridge Principal (Windows Baileys)',
+      status: 'offline',
+      whatsapp_status: 'desconectado',
+      phone_number: '',
+      command_channel: env.defaultCommandChannel,
+      event_channel: env.defaultEventChannel,
+      heartbeat_ttl_sec: DEFAULT_HEARTBEAT_TTL_SEC,
+      last_seen_at: null,
+      last_inbound_at: null,
+      last_outbound_at: null,
+      last_error: null,
+      metadata: {},
+      created_at: now,
+      updated_at: now,
+    };
+    db.whatsapp_bridges.unshift(existing);
+    persistDb();
+  }
+  return evaluateBridgeExpiration(existing);
+}
+
+export function listBridges(companyId: string, nowMs = Date.now()): WhatsAppBridge[] {
+  const db = loadDb();
+  if (!db.whatsapp_bridges) db.whatsapp_bridges = [];
+  const scoped = db.whatsapp_bridges.filter((b) => b.company_id === companyId);
+  if (scoped.length === 0) {
+    ensureDefaultBridge(companyId);
+  }
+  let changed = false;
+  const list = db.whatsapp_bridges
+    .filter((b) => b.company_id === companyId)
+    .map((b) => {
+      const before = b.status;
+      evaluateBridgeExpiration(b, nowMs);
+      if (b.status !== before) changed = true;
+      return b;
+    });
+  if (changed) {
+    persistDb();
+  }
+  return list;
+}
+
+export function getActiveOnlineBridge(companyId: string, preferredBridgeId?: string, nowMs = Date.now()): WhatsAppBridge | null {
+  const list = listBridges(companyId, nowMs);
+  if (preferredBridgeId) {
+    const exact = list.find((b) => b.bridge_id === preferredBridgeId);
+    if (exact) return exact;
+  }
+  return (
+    list.find((b) => b.status === 'online' && b.whatsapp_status === 'conectado') ||
+    list.find((b) => b.status === 'online') ||
+    null
+  );
+}
+
+export function registerOrUpdateBridge(params: {
+  companyId: string;
+  bridge_id: string;
+  name?: string;
+  command_channel?: string;
+  event_channel?: string;
+  heartbeat_ttl_sec?: number;
+  phone_number?: string;
+}): WhatsAppBridge {
+  const db = loadDb();
+  if (!db.whatsapp_bridges) db.whatsapp_bridges = [];
+  const now = new Date().toISOString();
+  const env = getAblyBridgeEnvConfig();
+  const cleanId = params.bridge_id.trim();
+
+  const existing = db.whatsapp_bridges.find(
+    (b) => b.company_id === params.companyId && b.bridge_id === cleanId,
+  );
+  if (existing) {
+    if (params.name !== undefined) existing.name = params.name.trim() || existing.name;
+    if (params.command_channel !== undefined) existing.command_channel = params.command_channel.trim();
+    if (params.event_channel !== undefined) existing.event_channel = params.event_channel.trim();
+    if (params.heartbeat_ttl_sec !== undefined) {
+      existing.heartbeat_ttl_sec = Math.max(30, Math.min(600, Math.round(params.heartbeat_ttl_sec)));
+    }
+    if (params.phone_number !== undefined) existing.phone_number = normalizePhoneDigits(params.phone_number) || params.phone_number.trim();
+    existing.updated_at = now;
+    persistDb();
+    void persistBridgeRecordToSupabase(existing);
+    return evaluateBridgeExpiration(existing);
+  }
+
+  const created: WhatsAppBridge = {
+    id: `wabridge-${crypto.randomUUID().slice(0, 8)}`,
+    company_id: params.companyId,
+    bridge_id: cleanId,
+    name: params.name?.trim() || `Bridge ${cleanId}`,
+    status: 'offline',
+    whatsapp_status: 'desconectado',
+    phone_number: params.phone_number ? normalizePhoneDigits(params.phone_number) || params.phone_number.trim() : '',
+    command_channel: params.command_channel?.trim() ?? env.defaultCommandChannel,
+    event_channel: params.event_channel?.trim() ?? env.defaultEventChannel,
+    heartbeat_ttl_sec: params.heartbeat_ttl_sec
+      ? Math.max(30, Math.min(600, Math.round(params.heartbeat_ttl_sec)))
+      : DEFAULT_HEARTBEAT_TTL_SEC,
+    last_seen_at: null,
+    last_inbound_at: null,
+    last_outbound_at: null,
+    last_error: null,
+    metadata: {},
+    created_at: now,
+    updated_at: now,
+  };
+  db.whatsapp_bridges.unshift(created);
+  persistDb();
+  void persistBridgeRecordToSupabase(created);
+  return created;
+}
+
+export function deleteBridgeRecord(companyId: string, bridgeId: string): boolean {
+  const db = loadDb();
+  if (!db.whatsapp_bridges) return false;
+  const before = db.whatsapp_bridges.length;
+  db.whatsapp_bridges = db.whatsapp_bridges.filter(
+    (b) => !(b.company_id === companyId && b.bridge_id === bridgeId),
+  );
+  if (db.whatsapp_bridges.length === before) return false;
+  persistDb();
+  return true;
+}
+
+export function findOrCreateWhatsAppContact(params: {
+  companyId: string;
+  phone: string;
+  displayName?: string;
+  profileName?: string;
+  leadId?: string | null;
+  connectionId?: string | null;
+}): { contact: WhatsAppContact; lead: Lead | null; created: boolean } {
+  const db = loadDb();
+  if (!db.whatsapp_contacts) db.whatsapp_contacts = [];
+  const phoneE164 = normalizePhoneDigits(params.phone);
+  const waId = `${phoneE164}@s.whatsapp.net`;
+  const now = new Date().toISOString();
+
+  const matchedLead =
+    (params.leadId
+      ? db.leads.find(
+          (l) => !l.deleted_at && (l.company_id || DEFAULT_COMPANY_ID) === params.companyId && l.id === params.leadId,
+        )
+      : null) ||
+    db.leads.find(
+      (l) =>
+        !l.deleted_at &&
+        (l.company_id || DEFAULT_COMPANY_ID) === params.companyId &&
+        (normalizePhoneDigits(l.whatsapp) === phoneE164 || normalizePhoneDigits(l.phone) === phoneE164),
+    ) ||
+    null;
+
+  let contact = db.whatsapp_contacts.find(
+    (c) =>
+      c.company_id === params.companyId &&
+      (normalizePhoneDigits(c.phone_e164) === phoneE164 || c.wa_id === waId),
+  );
+
+  if (contact) {
+    let changed = false;
+    if (!contact.lead_id && matchedLead) {
+      contact.lead_id = matchedLead.id;
+      changed = true;
+    }
+    if (params.displayName && !contact.display_name) {
+      contact.display_name = params.displayName.trim();
+      changed = true;
+    }
+    if (params.profileName && contact.profile_name !== params.profileName.trim()) {
+      contact.profile_name = params.profileName.trim();
+      changed = true;
+    }
+    if (changed) {
+      contact.updated_at = now;
+      persistDb();
+      void persistContactToSupabase(contact);
+    }
+    return { contact, lead: matchedLead, created: false };
+  }
+
+  contact = {
+    id: `wacontact-${crypto.randomUUID().slice(0, 8)}`,
+    company_id: params.companyId,
+    connection_id: params.connectionId || null,
+    lead_id: matchedLead?.id || null,
+    wa_id: waId,
+    phone_e164: phoneE164,
+    display_name:
+      params.displayName?.trim() ||
+      matchedLead?.contact_name ||
+      matchedLead?.company_name ||
+      `+${phoneE164}`,
+    profile_name: params.profileName?.trim() || '',
+    created_at: now,
+    updated_at: now,
+  };
+  db.whatsapp_contacts.unshift(contact);
+  persistDb();
+  void persistContactToSupabase(contact);
+  return { contact, lead: matchedLead, created: true };
+}
+
+export function listUnifiedWhatsAppContacts(companyId: string, searchQuery = '') {
+  const db = loadDb();
+  const q = searchQuery.trim().toLowerCase();
+  const contacts = (db.whatsapp_contacts || []).filter((c) => c.company_id === companyId);
+  const leads = db.leads.filter(
+    (l) => !l.deleted_at && (l.company_id || DEFAULT_COMPANY_ID) === companyId && (l.whatsapp || l.phone),
+  );
+
+  const byPhone = new Map<
+    string,
+    {
+      contact_id: string | null;
+      lead_id: string | null;
+      name: string;
+      company_name: string;
+      phone: string;
+      consent_status: 'pendente' | 'autorizado' | 'revogado';
+      conversation_id: string | null;
+      suppressed: boolean;
+    }
+  >();
+
+  for (const c of contacts) {
+    const phone = normalizePhoneDigits(c.phone_e164);
+    if (!phone) continue;
+    const conv = db.conversations.find(
+      (x) => (x.company_id || DEFAULT_COMPANY_ID) === companyId && normalizePhoneDigits(x.whatsapp) === phone,
+    );
+    const lead = c.lead_id ? leads.find((l) => l.id === c.lead_id) : undefined;
+    byPhone.set(phone, {
+      contact_id: c.id,
+      lead_id: lead?.id || c.lead_id || null,
+      name: c.display_name || c.profile_name || lead?.company_name || `+${phone}`,
+      company_name: lead?.company_name || c.display_name || `+${phone}`,
+      phone,
+      consent_status: conv?.consent_status || lead?.consent_status || 'pendente',
+      conversation_id: conv?.id || null,
+      suppressed: isBridgePhoneSuppressed(phone),
+    });
+  }
+
+  for (const l of leads) {
+    const phone = normalizePhoneDigits(l.whatsapp || l.phone);
+    if (!phone) continue;
+    const existing = byPhone.get(phone);
+    const conv = db.conversations.find(
+      (x) => (x.company_id || DEFAULT_COMPANY_ID) === companyId && normalizePhoneDigits(x.whatsapp) === phone,
+    );
+    if (!existing) {
+      byPhone.set(phone, {
+        contact_id: null,
+        lead_id: l.id,
+        name: l.contact_name || l.company_name,
+        company_name: l.company_name,
+        phone,
+        consent_status: conv?.consent_status || l.consent_status,
+        conversation_id: conv?.id || null,
+        suppressed: isBridgePhoneSuppressed(phone),
+      });
+    } else if (!existing.lead_id) {
+      existing.lead_id = l.id;
+      existing.company_name = l.company_name;
+    }
+  }
+
+  const all = Array.from(byPhone.values());
+  if (!q) return all.slice(0, 100);
+  const qDigits = q.replace(/\D/g, '');
+  return all
+    .filter(
+      (item) =>
+        item.name.toLowerCase().includes(q) ||
+        item.company_name.toLowerCase().includes(q) ||
+        (qDigits ? item.phone.includes(qDigits) : item.phone.includes(q)),
+    )
+    .slice(0, 100);
+}
+
+export async function dispatchBridgeCommand(
+  params: {
+    companyId: string;
+    bridgeId?: string;
+    action: WhatsAppCommand['action'];
+    payload: Record<string, unknown>;
+    conversationId?: string | null;
+    messageId?: string | null;
+    idempotencyKey?: string;
+    actor?: string;
+    allowWhenOffline?: boolean;
+  },
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
+  ok: boolean;
+  duplicate?: boolean;
+  command: WhatsAppCommand;
+  bridge: WhatsAppBridge;
+  error?: string;
+}> {
+  const db = loadDb();
+  if (!db.whatsapp_commands) db.whatsapp_commands = [];
+
+  const env = getAblyBridgeEnvConfig();
+  const targetBridgeId = (params.bridgeId || env.defaultBridgeId || 'empresa-principal').trim();
+  const bridge =
+    listBridges(params.companyId).find((b) => b.bridge_id === targetBridgeId) ||
+    registerOrUpdateBridge({ companyId: params.companyId, bridge_id: targetBridgeId });
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Proteção contra duplicidade de comando via chave de idempotência
+  const computedIdemKey =
+    params.idempotencyKey ||
+    crypto
+      .createHash('sha256')
+      .update(
+        `${params.companyId}:${bridge.bridge_id}:${params.action}:${JSON.stringify(params.payload)}:${Math.floor(nowMs / COMMAND_DEDUP_WINDOW_MS)}`,
+      )
+      .digest('hex')
+      .slice(0, 32);
+
+  const duplicateCmd = db.whatsapp_commands.find(
+    (c) =>
+      c.company_id === params.companyId &&
+      c.idempotency_key === computedIdemKey &&
+      c.status !== 'falha' &&
+      c.status !== 'duplicado',
+  );
+  if (duplicateCmd) {
+    return {
+      ok: false,
+      duplicate: true,
+      command: duplicateCmd,
+      bridge,
+      error: 'Comando duplicado bloqueado por idempotência.',
+    };
+  }
+
+  // Controle de limite de envio para evitar abuso (por bridge/minuto)
+  const bucket = bridgeBurstBuckets.get(bridge.bridge_id);
+  if (!bucket || nowMs >= bucket.resetAt) {
+    bridgeBurstBuckets.set(bridge.bridge_id, { count: 1, resetAt: nowMs + 60_000 });
+  } else if (bucket.count >= MAX_COMMANDS_PER_MIN_PER_BRIDGE) {
+    const failedCmd: WhatsAppCommand = {
+      id: `wacmd-${crypto.randomUUID().slice(0, 8)}`,
+      company_id: params.companyId,
+      command_id: crypto.randomUUID(),
+      bridge_id: bridge.bridge_id,
+      conversation_id: params.conversationId || null,
+      message_id: params.messageId || null,
+      action: params.action,
+      payload: params.payload,
+      status: 'falha',
+      attempts: 0,
+      idempotency_key: computedIdemKey,
+      error_message: 'Limite de segurança por minuto do Bridge atingido.',
+      created_at: nowIso,
+      published_at: null,
+      processed_at: nowIso,
+    };
+    db.whatsapp_commands.unshift(failedCmd);
+    persistDb();
+    void persistCommandToSupabase(failedCmd);
+    return {
+      ok: false,
+      command: failedCmd,
+      bridge,
+      error: failedCmd.error_message || undefined,
+    };
+  } else {
+    bucket.count += 1;
+  }
+
+  const commandId = crypto.randomUUID();
+  const command: WhatsAppCommand = {
+    id: `wacmd-${crypto.randomUUID().slice(0, 8)}`,
+    company_id: params.companyId,
+    command_id: commandId,
+    bridge_id: bridge.bridge_id,
+    conversation_id: params.conversationId || null,
+    message_id: params.messageId || null,
+    action: params.action,
+    payload: params.payload,
+    status: 'pendente',
+    attempts: 1,
+    idempotency_key: computedIdemKey,
+    error_message: null,
+    created_at: nowIso,
+    published_at: null,
+    processed_at: null,
+  };
+
+  if (bridge.status !== 'online' && !params.allowWhenOffline && params.action === 'send_message') {
+    command.status = 'falha';
+    command.error_message = `Bridge "${bridge.bridge_id}" está offline no momento.`;
+    command.processed_at = nowIso;
+    db.whatsapp_commands.unshift(command);
+    if (db.whatsapp_commands.length > 300) db.whatsapp_commands = db.whatsapp_commands.slice(0, 300);
+    persistDb();
+    void persistCommandToSupabase(command);
+    return {
+      ok: false,
+      command,
+      bridge,
+      error: command.error_message,
+    };
+  }
+
+  const channel = resolveCommandChannel(bridge.command_channel);
+  const envelope: BridgeCommandEnvelope = {
+    commandId,
+    bridgeId: bridge.bridge_id,
+    action: params.action,
+    payload: params.payload,
+    createdAt: nowIso,
+  };
+
+  db.whatsapp_commands.unshift(command);
+  if (db.whatsapp_commands.length > 300) {
+    db.whatsapp_commands = db.whatsapp_commands.slice(0, 300);
+  }
+
+  const pubRes = await publishToAblyChannel(channel, envelope, fetchImpl);
+  if (pubRes.ok) {
+    command.status = 'publicado';
+    command.published_at = new Date().toISOString();
+    bridge.last_outbound_at = command.published_at;
+    bridge.updated_at = command.published_at;
+  } else {
+    command.status = 'falha';
+    command.error_message = pubRes.error || 'Erro ao publicar comando no Ably.';
+    command.processed_at = new Date().toISOString();
+    bridge.last_error = command.error_message;
+    bridge.updated_at = command.processed_at;
+  }
+
+  persistDb();
+  await Promise.all([persistCommandToSupabase(command), persistBridgeRecordToSupabase(bridge)]);
+
+  logActivity(
+    'whatsapp_bridge',
+    bridge.bridge_id,
+    `cmd_${params.action}`,
+    pubRes.ok
+      ? `Comando ${params.action} publicado no canal Ably (${bridge.bridge_id}).`
+      : `Falha ao publicar comando ${params.action}: ${command.error_message}`,
+    params.actor || 'Sistema',
+  );
+
+  return {
+    ok: pubRes.ok,
+    command,
+    bridge,
+    error: pubRes.ok ? undefined : command.error_message || undefined,
+  };
+}
+
+export async function retryBridgeCommand(
+  companyId: string,
+  commandId: string,
+  actor = 'Usuário',
+  fetchImpl: typeof fetch = fetch,
+) {
+  const db = loadDb();
+  const cmd = (db.whatsapp_commands || []).find(
+    (c) => c.company_id === companyId && c.command_id === commandId,
+  );
+  if (!cmd) return { ok: false, error: 'Comando não encontrado.' };
+
+  const bridge =
+    listBridges(companyId).find((b) => b.bridge_id === cmd.bridge_id) ||
+    registerOrUpdateBridge({ companyId, bridge_id: cmd.bridge_id });
+  const channel = resolveCommandChannel(bridge.command_channel);
+
+  cmd.attempts += 1;
+  const now = new Date().toISOString();
+  const pubRes = await publishToAblyChannel(
+    channel,
+    {
+      commandId: cmd.command_id,
+      bridgeId: cmd.bridge_id,
+      action: cmd.action,
+      payload: cmd.payload,
+      createdAt: cmd.created_at,
+    },
+    fetchImpl,
+  );
+
+  if (pubRes.ok) {
+    cmd.status = 'publicado';
+    cmd.published_at = now;
+    cmd.error_message = null;
+    bridge.last_outbound_at = now;
+    if (cmd.message_id) {
+      const msg = db.messages.find((m) => m.id === cmd.message_id);
+      if (msg && msg.delivery_status === 'falha') {
+        msg.delivery_status = 'pendente';
+        msg.error_reason = null;
+        void persistMessageToSupabase(msg);
+      }
+    }
+  } else {
+    cmd.status = 'falha';
+    cmd.error_message = pubRes.error || 'Falha na nova tentativa via Ably.';
+  }
+
+  persistDb();
+  await Promise.all([persistCommandToSupabase(cmd), persistBridgeRecordToSupabase(bridge)]);
+  logActivity('whatsapp_bridge', bridge.bridge_id, 'retry_command', `Reenvio #${cmd.attempts} do comando ${cmd.action}`, actor);
+  return { ok: pubRes.ok, command: cmd, error: pubRes.error };
+}
+
+export async function sendMessageViaBridge(
+  params: {
+    companyId: string;
+    bridgeId?: string;
+    conversationId?: string;
+    contactId?: string;
+    leadId?: string;
+    toPhone?: string;
+    text: string;
+    messageType?: 'text' | 'image' | 'document' | 'link' | 'template';
+    mediaUrl?: string;
+    templateName?: string;
+    senderType: 'human' | 'ai_agent';
+    actor?: string;
+    idempotencyKey?: string;
+    authorizeContact?: boolean;
+  },
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
+  ok: boolean;
+  statusCode?: number;
+  message?: Message;
+  conversation?: Conversation;
+  command?: WhatsAppCommand;
+  delivery_status: Message['delivery_status'];
+  error?: string;
+}> {
+  const db = loadDb();
+  const cleanText = params.text.trim();
+  if (!cleanText) {
+    return { ok: false, statusCode: 400, delivery_status: 'falha', error: 'Texto da mensagem é obrigatório.' };
+  }
+
+  let conv: Conversation | undefined;
+  if (params.conversationId) {
+    conv = db.conversations.find(
+      (c) => c.id === params.conversationId && (c.company_id || DEFAULT_COMPANY_ID) === params.companyId,
+    );
+    if (!conv) {
+      return { ok: false, statusCode: 404, delivery_status: 'bloqueada', error: 'Conversa não encontrada.' };
+    }
+  }
+
+  let contactRecord: WhatsAppContact | undefined;
+  if (!conv && params.contactId) {
+    contactRecord = (db.whatsapp_contacts || []).find(
+      (c) => c.id === params.contactId && c.company_id === params.companyId,
+    );
+    if (!contactRecord) {
+      return { ok: false, statusCode: 404, delivery_status: 'bloqueada', error: 'Contato não encontrado.' };
+    }
+  }
+
+  let leadRecord: Lead | undefined;
+  const targetLeadId = params.leadId || contactRecord?.lead_id || conv?.lead_id || '';
+  if (targetLeadId) {
+    leadRecord = db.leads.find(
+      (l) => l.id === targetLeadId && !l.deleted_at && (l.company_id || DEFAULT_COMPANY_ID) === params.companyId,
+    );
+  }
+
+  const rawPhone =
+    conv?.whatsapp ||
+    contactRecord?.phone_e164 ||
+    params.toPhone ||
+    leadRecord?.whatsapp ||
+    leadRecord?.phone ||
+    '';
+
+  const normalizedPhone = normalizePhoneDigits(rawPhone);
+  if (!normalizedPhone || !isValidWhatsAppPhone(normalizedPhone)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      delivery_status: 'falha',
+      error: 'Número de telefone WhatsApp inválido. Informe DDI + DDD + número (ex.: 5599981234567).',
+    };
+  }
+
+  if (isBridgePhoneSuppressed(normalizedPhone)) {
+    return {
+      ok: false,
+      statusCode: 403,
+      delivery_status: 'bloqueada',
+      error: 'Envio bloqueado: número presente na lista de supressão (opt-out).',
+    };
+  }
+
+  if (!conv) {
+    conv = db.conversations.find(
+      (c) =>
+        (c.company_id || DEFAULT_COMPANY_ID) === params.companyId &&
+        normalizePhoneDigits(c.whatsapp) === normalizedPhone,
+    );
+  }
+
+  const now = new Date().toISOString();
+  const resolvedContact = findOrCreateWhatsAppContact({
+    companyId: params.companyId,
+    phone: normalizedPhone,
+    displayName: contactRecord?.display_name || leadRecord?.company_name,
+    leadId: leadRecord?.id || null,
+  });
+
+  if (!conv) {
+    const initialConsent =
+      leadRecord?.consent_status === 'revogado'
+        ? 'revogado'
+        : params.authorizeContact && params.senderType === 'human'
+        ? 'autorizado'
+        : leadRecord?.consent_status || (params.senderType === 'human' && !leadRecord ? 'autorizado' : 'pendente');
+
+    if (params.authorizeContact && params.senderType === 'human' && leadRecord && leadRecord.consent_status !== 'autorizado') {
+      leadRecord.consent_status = 'autorizado';
+      leadRecord.consent_origin = 'Autorização confirmada no envio direto WhatsApp';
+      leadRecord.consent_date = now;
+      leadRecord.updated_at = now;
+      db.consents.unshift({
+        id: `cns-${crypto.randomUUID().slice(0, 8)}`,
+        lead_id: leadRecord.id,
+        channel: 'whatsapp',
+        status: 'autorizado',
+        origin: 'Painel WhatsApp (Bridge)',
+        evidence_note: `Autorizado por ${params.actor || 'Operador'} antes do disparo via Bridge`,
+        recorded_at: now,
+        recorded_by: params.actor || 'Operador',
+      });
+    }
+
+    conv = {
+      id: `conv-${crypto.randomUUID().slice(0, 8)}`,
+      company_id: params.companyId,
+      connection_id: null,
+      contact_id: resolvedContact.contact.id,
+      bridge_id: params.bridgeId || getAblyBridgeEnvConfig().defaultBridgeId,
+      lead_id: leadRecord?.id || '',
+      lead_name: leadRecord?.company_name || resolvedContact.contact.display_name || `+${normalizedPhone}`,
+      niche: leadRecord?.niche || 'Atendimento direto',
+      city: leadRecord?.city || '',
+      whatsapp: normalizedPhone,
+      status: initialConsent === 'revogado' ? 'opt_out' : params.senderType === 'human' ? 'humano' : 'ia_ativa',
+      consent_status: initialConsent,
+      agent_enabled: params.senderType === 'ai_agent',
+      auto_messages_paused: false,
+      sales_stage: 'Primeiro atendimento',
+      window_expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      last_message_preview: '',
+      last_message_at: null,
+      unread_count: 0,
+      updated_at: now,
+    };
+    db.conversations.unshift(conv);
+  }
+
+  if (conv.status === 'opt_out' || conv.consent_status === 'revogado') {
+    return {
+      ok: false,
+      statusCode: 403,
+      delivery_status: 'bloqueada',
+      error: 'Envio bloqueado: contato em opt-out ou consentimento revogado.',
+    };
+  }
+
+  if (params.senderType === 'ai_agent' && conv.auto_messages_paused) {
+    return {
+      ok: false,
+      statusCode: 403,
+      delivery_status: 'bloqueada',
+      error: 'Mensagens automáticas estão pausadas para esta conversa.',
+    };
+  }
+
+  if (conv.consent_status !== 'autorizado') {
+    if (params.authorizeContact && params.senderType === 'human') {
+      conv.consent_status = 'autorizado';
+      if (leadRecord) {
+        leadRecord.consent_status = 'autorizado';
+        leadRecord.consent_origin = 'Autorização confirmada no envio direto WhatsApp';
+        leadRecord.consent_date = now;
+        leadRecord.updated_at = now;
+        db.consents.unshift({
+          id: `cns-${crypto.randomUUID().slice(0, 8)}`,
+          lead_id: leadRecord.id,
+          channel: 'whatsapp',
+          status: 'autorizado',
+          origin: 'Painel WhatsApp (Bridge)',
+          evidence_note: `Autorizado por ${params.actor || 'Operador'} no envio manual`,
+          recorded_at: now,
+          recorded_by: params.actor || 'Operador',
+        });
+      }
+    } else {
+      return {
+        ok: false,
+        statusCode: 403,
+        delivery_status: 'bloqueada',
+        error: 'Telefone público não equivale a autorização comercial. Registre consentimento antes de iniciar envio.',
+      };
+    }
+  }
+
+  // Limite diário de segurança (25 mensagens/conversa)
+  const today = now.slice(0, 10);
+  const sentToday = db.messages.filter(
+    (m) =>
+      m.conversation_id === conv!.id &&
+      m.direction === 'outbound' &&
+      m.created_at.slice(0, 10) === today &&
+      m.delivery_status !== 'bloqueada',
+  ).length;
+  if (sentToday >= 25) {
+    return {
+      ok: false,
+      statusCode: 429,
+      delivery_status: 'bloqueada',
+      error: 'Limite diário de segurança (25 mensagens/conversa) atingido.',
+    };
+  }
+
+  const targetBridgeId =
+    params.bridgeId ||
+    conv.bridge_id ||
+    getActiveOnlineBridge(params.companyId)?.bridge_id ||
+    getAblyBridgeEnvConfig().defaultBridgeId;
+
+  const msgId = `msg-${crypto.randomUUID().slice(0, 8)}`;
+  const msgType = params.messageType || 'text';
+  const defaultSendIdemKey = crypto
+    .createHash('sha256')
+    .update(
+      `${params.companyId}:${targetBridgeId}:${normalizedPhone}:${msgType}:${cleanText}:${Math.floor(Date.now() / COMMAND_DEDUP_WINDOW_MS)}`,
+    )
+    .digest('hex')
+    .slice(0, 32);
+
+  const cmdRes = await dispatchBridgeCommand(
+    {
+      companyId: params.companyId,
+      bridgeId: targetBridgeId,
+      action: 'send_message',
+      conversationId: conv.id,
+      messageId: msgId,
+      idempotencyKey: params.idempotencyKey || defaultSendIdemKey,
+      actor: params.actor || (params.senderType === 'ai_agent' ? 'Agente IA' : 'Operador'),
+      payload: {
+        to: normalizedPhone,
+        text: cleanText,
+        messageType: msgType,
+        ...(params.mediaUrl ? { mediaUrl: params.mediaUrl } : {}),
+        ...(params.templateName ? { templateName: params.templateName } : {}),
+        conversationId: conv.id,
+        localMessageId: msgId,
+      },
+    },
+    fetchImpl,
+  );
+
+  if (cmdRes.duplicate) {
+    return {
+      ok: false,
+      statusCode: 409,
+      command: cmdRes.command,
+      conversation: conv,
+      delivery_status: 'bloqueada',
+      error: cmdRes.error || 'Envio duplicado evitado.',
+    };
+  }
+
+  const deliveryStatus: Message['delivery_status'] = cmdRes.ok ? 'pendente' : 'falha';
+  const msg: Message = {
+    id: msgId,
+    conversation_id: conv.id,
+    company_id: params.companyId,
+    external_message_id: null,
+    command_id: cmdRes.command.command_id,
+    direction: 'outbound',
+    sender_type: params.senderType,
+    sender: targetBridgeId,
+    recipient: normalizedPhone,
+    message_type: msgType === 'template' ? 'text' : msgType,
+    media_url: params.mediaUrl || null,
+    body: cleanText,
+    template_name: params.templateName,
+    delivery_status: deliveryStatus,
+    error_reason: cmdRes.ok ? null : cmdRes.error || 'Falha ao despachar para o Bridge.',
+    sent_at: null,
+    created_at: now,
+  };
+
+  db.messages.push(msg);
+  conv.bridge_id = targetBridgeId;
+  conv.contact_id = conv.contact_id || resolvedContact.contact.id;
+  conv.last_message_preview = cleanText;
+  conv.last_message_at = now;
+  conv.updated_at = now;
+  persistDb();
+
+  await Promise.all([persistConversationToSupabase(conv), persistMessageToSupabase(msg)]);
+
+  return {
+    ok: cmdRes.ok,
+    statusCode: cmdRes.ok ? 201 : 502,
+    message: msg,
+    conversation: conv,
+    command: cmdRes.command,
+    delivery_status: deliveryStatus,
+    error: cmdRes.ok ? undefined : cmdRes.error,
+  };
+}
+
+export interface BridgeWebhookAuthResult {
+  valid: boolean;
+  statusCode?: number;
+  error?: string;
+}
+
+export function verifyBridgeWebhookAuth(params: {
+  rawBody: string;
+  headers: Record<string, string | string[] | undefined>;
+  bodyTimestamp?: unknown;
+  nowMs?: number;
+}): BridgeWebhookAuthResult {
+  const secret = (process.env.WHATSAPP_BRIDGE_WEBHOOK_SECRET || '').trim();
+  if (!secret) {
+    return {
+      valid: false,
+      statusCode: 503,
+      error: 'WHATSAPP_BRIDGE_WEBHOOK_SECRET não configurado no servidor.',
+    };
+  }
+
+  const pickHeader = (names: string[]): string => {
+    for (const key of names) {
+      const val = params.headers[key] ?? params.headers[key.toLowerCase()];
+      if (typeof val === 'string' && val.trim()) return val.trim();
+      if (Array.isArray(val) && val[0]?.trim()) return val[0].trim();
+    }
+    return '';
+  };
+
+  const rawSig = pickHeader(['x-bridge-signature', 'x-webhook-signature', 'x-hub-signature-256', 'x-signature']);
+  if (!rawSig) {
+    return { valid: false, statusCode: 401, error: 'Assinatura HMAC ausente.' };
+  }
+  const cleanSig = rawSig.replace(/^sha256=/i, '').trim().toLowerCase();
+
+  const rawTs = pickHeader(['x-bridge-timestamp', 'x-timestamp']) || (params.bodyTimestamp ? String(params.bodyTimestamp).trim() : '');
+  if (!rawTs) {
+    return { valid: false, statusCode: 401, error: 'Timestamp da requisição ausente (proteção contra replay).' };
+  }
+
+  let tsMs = NaN;
+  if (/^\d{10}$/.test(rawTs)) {
+    tsMs = Number(rawTs) * 1000;
+  } else if (/^\d{13}$/.test(rawTs)) {
+    tsMs = Number(rawTs);
+  } else {
+    tsMs = Date.parse(rawTs);
+  }
+
+  const now = params.nowMs ?? Date.now();
+  if (!Number.isFinite(tsMs) || Math.abs(now - tsMs) > WEBHOOK_MAX_AGE_MS) {
+    return { valid: false, statusCode: 401, error: 'Timestamp expirado ou inválido (proteção contra replay).' };
+  }
+
+  // Aceita HMAC sobre `${timestamp}.${rawBody}` (recomendado) ou `rawBody`
+  const candidates = [
+    crypto.createHmac('sha256', secret).update(`${rawTs}.${params.rawBody}`).digest('hex'),
+    crypto.createHmac('sha256', secret).update(params.rawBody).digest('hex'),
+  ];
+
+  const sigBuf = Buffer.from(cleanSig, 'utf8');
+  const matched = candidates.some((expectedHex) => {
+    const expBuf = Buffer.from(expectedHex.toLowerCase(), 'utf8');
+    return sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
+  });
+
+  if (!matched) {
+    return { valid: false, statusCode: 401, error: 'Assinatura HMAC inválida.' };
+  }
+
+  return { valid: true };
+}
+
+const BridgeEventEnvelopeSchema = z.object({
+  eventId: z.string().trim().min(2).max(160).optional(),
+  id: z.string().trim().min(2).max(160).optional(),
+  event_id: z.string().trim().min(2).max(160).optional(),
+  bridgeId: z.string().trim().min(2).max(80).optional(),
+  bridge_id: z.string().trim().min(2).max(80).optional(),
+  eventType: z.string().trim().min(2).max(80).optional(),
+  event: z.string().trim().min(2).max(80).optional(),
+  type: z.string().trim().min(2).max(80).optional(),
+  timestamp: z.union([z.string(), z.number()]).optional(),
+  createdAt: z.string().optional(),
+  data: z.record(z.string(), z.unknown()).optional(),
+  payload: z.record(z.string(), z.unknown()).optional(),
+});
+
+export interface BridgeWebhookProcessResult {
+  ok: boolean;
+  statusCode: number;
+  duplicate?: boolean;
+  eventId?: string;
+  eventType?: string;
+  bridgeId?: string;
+  processedMessages?: number;
+  updatedCommands?: number;
+  error?: string;
+}
+
+function mapWhatsappStatus(raw: string): WhatsAppBridge['whatsapp_status'] {
+  const s = raw.trim().toLowerCase();
+  if (s === 'open' || s === 'conectado' || s === 'connected') return 'conectado';
+  if (s === 'qr' || s === 'aguardando_qr') return 'aguardando_qr';
+  if (s === 'connecting' || s === 'reconectando' || s === 'reconnecting') return 'reconectando';
+  if (s === 'error' || s === 'erro' || s === 'failed') return 'erro';
+  return 'desconectado';
+}
+
+export async function processBridgeWebhookEvent(
+  rawPayload: unknown,
+  headers: Record<string, string | string[] | undefined> = {},
+  fetchImpl: typeof fetch = fetch,
+): Promise<BridgeWebhookProcessResult> {
+  const parsed = BridgeEventEnvelopeSchema.safeParse(rawPayload);
+  if (!parsed.success) {
+    return { ok: false, statusCode: 400, error: 'Estrutura do evento do Bridge inválida.' };
+  }
+
+  const envelope = parsed.data;
+  const rawBodyObj = (rawPayload && typeof rawPayload === 'object' ? rawPayload : {}) as Record<string, unknown>;
+  const data = (envelope.data || envelope.payload || rawBodyObj) as Record<string, unknown>;
+
+  const eventType = String(envelope.eventType || envelope.event || envelope.type || '')
+    .trim()
+    .toLowerCase();
+  if (!eventType) {
+    return { ok: false, statusCode: 400, error: 'Campo eventType ausente no evento do Bridge.' };
+  }
+
+  const headerBridgeId =
+    typeof headers['x-bridge-id'] === 'string' ? headers['x-bridge-id'].trim() : '';
+  const bridgeId =
+    envelope.bridgeId ||
+    envelope.bridge_id ||
+    headerBridgeId ||
+    getAblyBridgeEnvConfig().defaultBridgeId;
+
+  const rawEventId =
+    envelope.eventId ||
+    envelope.event_id ||
+    envelope.id ||
+    (typeof data.eventId === 'string' ? data.eventId : '');
+  if (!rawEventId) {
+    return { ok: false, statusCode: 400, error: 'Campo eventId obrigatório para garantia de idempotência.' };
+  }
+
+  const companyId = DEFAULT_COMPANY_ID;
+  const eventKey = `bridge:${bridgeId}:${rawEventId}`;
+  const db = loadDb();
+  if (!db.whatsapp_webhook_events) db.whatsapp_webhook_events = [];
+
+  if (
+    db.whatsapp_webhook_events.some((e) => e.event_key === eventKey) ||
+    (await hasSupabaseEventId(eventKey))
+  ) {
+    return {
+      ok: true,
+      statusCode: 200,
+      duplicate: true,
+      eventId: rawEventId,
+      eventType,
+      bridgeId,
+    };
+  }
+
+  const now = new Date().toISOString();
+  const bridge = registerOrUpdateBridge({ companyId, bridge_id: bridgeId });
+
+  const eventRecord = {
+    event_key: eventKey,
+    event_type: eventType,
+    bridge_id: bridgeId,
+    error_message: null as string | null,
+    received_at: now,
+    processed_at: null as string | null,
+    processed: false,
+  };
+  db.whatsapp_webhook_events.unshift(eventRecord);
+  if (db.whatsapp_webhook_events.length > 500) {
+    db.whatsapp_webhook_events = db.whatsapp_webhook_events.slice(0, 500);
+  }
+
+  let processedMessages = 0;
+  let updatedCommands = 0;
+
+  try {
+    // Qualquer evento autenticado renova last_seen_at e coloca bridge online (exceto offline explícito)
+    bridge.last_seen_at = now;
+    bridge.updated_at = now;
+    if (eventType === 'bridge.offline' || String(data.bridgeStatus || '').toLowerCase() === 'offline') {
+      bridge.status = 'offline';
+      bridge.whatsapp_status = 'desconectado';
+    } else {
+      bridge.status = 'online';
+    }
+
+    const phoneCandidate =
+      (typeof data.phoneNumber === 'string' && data.phoneNumber) ||
+      (typeof data.phone_number === 'string' && data.phone_number) ||
+      (typeof data.connectedNumber === 'string' && data.connectedNumber) ||
+      '';
+    if (phoneCandidate) {
+      bridge.phone_number = normalizePhoneDigits(phoneCandidate) || phoneCandidate;
+    }
+
+    if (
+      eventType === 'heartbeat' ||
+      eventType === 'bridge.heartbeat' ||
+      eventType === 'bridge.status' ||
+      eventType === 'bridge.online' ||
+      eventType === 'bridge.offline' ||
+      eventType === 'connection.update' ||
+      eventType === 'qrcode.updated'
+    ) {
+      const waRaw = String(data.whatsappStatus || data.connectionStatus || data.state || '');
+      if (waRaw) {
+        bridge.whatsapp_status = mapWhatsappStatus(waRaw);
+      } else if (eventType === 'bridge.online') {
+        bridge.whatsapp_status = 'conectado';
+      }
+      if (typeof data.error === 'string' && data.error.trim()) {
+        bridge.last_error = data.error.trim().slice(0, 300);
+      } else if (bridge.whatsapp_status === 'conectado') {
+        bridge.last_error = null;
+      }
+      if (data.commandChannel && typeof data.commandChannel === 'string') {
+        bridge.command_channel = data.commandChannel.trim();
+      }
+      if (data.eventChannel && typeof data.eventChannel === 'string') {
+        bridge.event_channel = data.eventChannel.trim();
+      }
+    } else if (
+      eventType === 'command.ack' ||
+      eventType === 'message.sent' ||
+      eventType === 'message.delivered' ||
+      eventType === 'message.read' ||
+      eventType === 'message.status' ||
+      eventType === 'command.failed' ||
+      eventType === 'message.failed'
+    ) {
+      const cmdId = String(data.commandId || data.command_id || rawBodyObj.commandId || '').trim();
+      const extMsgId = String(data.messageId || data.externalMessageId || data.id || '').trim();
+      const errMsg = typeof data.error === 'string' ? data.error.trim() : typeof data.errorMessage === 'string' ? data.errorMessage.trim() : '';
+      const isFailure = eventType === 'command.failed' || eventType === 'message.failed' || Boolean(errMsg && data.ok === false);
+
+      if (cmdId) {
+        const cmd = (db.whatsapp_commands || []).find((c) => c.command_id === cmdId);
+        if (cmd) {
+          cmd.status = isFailure ? 'falha' : eventType === 'message.sent' || eventType === 'command.ack' ? 'confirmado' : 'enviado';
+          cmd.processed_at = now;
+          if (errMsg) cmd.error_message = errMsg.slice(0, 300);
+          updatedCommands += 1;
+          void persistCommandToSupabase(cmd);
+        }
+      }
+
+      const targetMsg =
+        (cmdId && db.messages.find((m) => m.command_id === cmdId)) ||
+        (extMsgId && db.messages.find((m) => m.external_message_id === extMsgId)) ||
+        undefined;
+
+      if (targetMsg) {
+        if (extMsgId) targetMsg.external_message_id = extMsgId;
+        if (isFailure) {
+          targetMsg.delivery_status = 'falha';
+          targetMsg.error_reason = errMsg || 'Falha reportada pelo Bridge ao enviar mensagem.';
+          bridge.last_error = targetMsg.error_reason;
+        } else {
+          const stRaw = String(data.status || '').toLowerCase();
+          if (eventType === 'message.read' || stRaw === 'read' || stRaw === 'lida') {
+            targetMsg.delivery_status = 'lida';
+          } else if (eventType === 'message.delivered' || stRaw === 'delivered' || stRaw === 'entregue') {
+            targetMsg.delivery_status = 'entregue';
+          } else {
+            targetMsg.delivery_status = 'enviada';
+          }
+          targetMsg.sent_at = targetMsg.sent_at || String(data.sentAt || now);
+          targetMsg.error_reason = null;
+          bridge.last_outbound_at = now;
+        }
+        void persistMessageToSupabase(targetMsg);
+      } else if (!isFailure) {
+        bridge.last_outbound_at = now;
+      }
+    } else if (eventType === 'message.received' || eventType === 'messages.upsert') {
+      const fromMe = Boolean(data.fromMe);
+      const rawSender = String(data.from || data.sender || data.remoteJid || data.phone || '');
+      if (!fromMe && rawSender && !rawSender.includes('@g.us') && !rawSender.includes('status@broadcast')) {
+        const fromPhone = normalizePhoneDigits(rawSender);
+        if (!fromPhone) {
+          throw new Error('Número do remetente inválido no evento message.received.');
+        }
+        const messageId = String(data.messageId || data.externalMessageId || data.id || rawEventId).trim();
+        const textBody = String(data.text || data.body || data.message || '').trim() || '[mídia recebida]';
+        const senderName = String(data.senderName || data.pushName || data.contactName || '').trim();
+        const receivedAt = String(data.receivedAt || data.timestamp || now);
+
+        const resolved = findOrCreateWhatsAppContact({
+          companyId,
+          phone: fromPhone,
+          displayName: senderName || undefined,
+          profileName: senderName || undefined,
+        });
+
+        let conv = db.conversations.find(
+          (c) =>
+            (c.company_id || DEFAULT_COMPANY_ID) === companyId &&
+            normalizePhoneDigits(c.whatsapp) === fromPhone,
+        );
+
+        if (!conv) {
+          conv = {
+            id: `conv-${crypto.randomUUID().slice(0, 8)}`,
+            company_id: companyId,
+            connection_id: null,
+            contact_id: resolved.contact.id,
+            bridge_id: bridgeId,
+            lead_id: resolved.lead?.id || '',
+            lead_name: resolved.lead?.company_name || resolved.contact.display_name || `+${fromPhone}`,
+            niche: resolved.lead?.niche || 'Atendimento receptivo',
+            city: resolved.lead?.city || '',
+            whatsapp: fromPhone,
+            status: 'ia_ativa',
+            consent_status: 'autorizado',
+            agent_enabled: db.ai_agent.is_active,
+            auto_messages_paused: false,
+            sales_stage: 'Primeiro atendimento',
+            window_expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+            last_message_preview: textBody,
+            last_message_at: now,
+            unread_count: 1,
+            updated_at: now,
+          };
+          db.conversations.unshift(conv);
+        } else {
+          conv.bridge_id = bridgeId;
+          conv.contact_id = conv.contact_id || resolved.contact.id;
+          conv.last_message_preview = textBody;
+          conv.last_message_at = now;
+          conv.unread_count += 1;
+          conv.window_expires_at = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+          conv.updated_at = now;
+        }
+
+        const alreadyStored = messageId && db.messages.some((m) => m.external_message_id === messageId);
+        if (!alreadyStored) {
+          const msg: Message = {
+            id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+            conversation_id: conv.id,
+            company_id: companyId,
+            external_message_id: messageId || null,
+            direction: 'inbound',
+            sender_type: 'lead',
+            sender: fromPhone,
+            recipient: bridge.phone_number || bridgeId,
+            message_type:
+              data.messageType === 'image' || data.messageType === 'document'
+                ? data.messageType
+                : 'text',
+            media_url: typeof data.mediaUrl === 'string' ? data.mediaUrl : null,
+            body: textBody,
+            delivery_status: 'lida',
+            received_at: receivedAt,
+            created_at: now,
+          };
+          db.messages.push(msg);
+          processedMessages += 1;
+          void persistMessageToSupabase(msg);
+        }
+
+        bridge.last_inbound_at = now;
+        bridge.whatsapp_status = 'conectado';
+
+        if (OPT_OUT_REGEX.test(textBody)) {
+          conv.status = 'opt_out';
+          conv.consent_status = 'revogado';
+          conv.agent_enabled = false;
+          conv.auto_messages_paused = true;
+          if (!isBridgePhoneSuppressed(conv.whatsapp)) {
+            db.suppression_list.unshift({
+              id: `sup-${crypto.randomUUID().slice(0, 8)}`,
+              identifier: conv.whatsapp,
+              channel: 'whatsapp',
+              reason: `Opt-out automático detectado (Bridge): "${textBody.slice(0, 80)}"`,
+              created_at: now,
+            });
+          }
+          logActivity('whatsapp_bridge', conv.id, 'opt_out', `Opt-out registrado para ${conv.lead_name}`, 'Bridge Local');
+        } else {
+          void persistConversationToSupabase(conv);
+          if (
+            inboundAiCallback &&
+            db.ai_agent.is_active &&
+            conv.status === 'ia_ativa' &&
+            conv.agent_enabled !== false &&
+            !conv.auto_messages_paused &&
+            textBody !== '[mídia recebida]' &&
+            !bridgeConversationLocks.has(conv.id)
+          ) {
+            bridgeConversationLocks.add(conv.id);
+            try {
+              await inboundAiCallback({
+                companyId,
+                bridgeId,
+                conversation: conv,
+                messageBody: textBody,
+                fetchImpl,
+              });
+            } finally {
+              bridgeConversationLocks.delete(conv.id);
+            }
+          }
+        }
+        void persistConversationToSupabase(conv);
+      }
+    }
+
+    eventRecord.processed = true;
+    eventRecord.processed_at = new Date().toISOString();
+    persistDb();
+
+    await Promise.all([
+      persistBridgeRecordToSupabase(bridge),
+      persistWebhookEventToSupabase({
+        company_id: companyId,
+        bridge_id: bridgeId,
+        event_key: eventKey,
+        event_type: eventType,
+        payload: data,
+        processed: true,
+        received_at: eventRecord.received_at,
+        processed_at: eventRecord.processed_at,
+      }),
+    ]);
+
+    return {
+      ok: true,
+      statusCode: 200,
+      eventId: rawEventId,
+      eventType,
+      bridgeId,
+      processedMessages,
+      updatedCommands,
+    };
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : 'Erro ao processar evento do Bridge.';
+    eventRecord.processed = false;
+    eventRecord.error_message = errMsg.slice(0, 300);
+    eventRecord.processed_at = new Date().toISOString();
+    bridge.last_error = eventRecord.error_message;
+    persistDb();
+
+    await Promise.all([
+      persistBridgeRecordToSupabase(bridge),
+      persistWebhookEventToSupabase({
+        company_id: companyId,
+        bridge_id: bridgeId,
+        event_key: eventKey,
+        event_type: eventType,
+        payload: data,
+        processed: false,
+        error_message: eventRecord.error_message,
+        received_at: eventRecord.received_at,
+        processed_at: eventRecord.processed_at,
+      }),
+    ]);
+
+    return {
+      ok: false,
+      statusCode: 500,
+      eventId: rawEventId,
+      eventType,
+      bridgeId,
+      error: eventRecord.error_message,
+    };
+  }
+}
+
+export function getBridgeIntegrationPublicSummary(companyId: string) {
+  const env = getAblyBridgeEnvConfig();
+  const bridges = listBridges(companyId).map((b) => ({
+    ...b,
+    command_channel: resolveCommandChannel(b.command_channel),
+    event_channel: resolveEventChannel(b.event_channel),
+  }));
+  const db = loadDb();
+  const commands = (db.whatsapp_commands || [])
+    .filter((c) => c.company_id === companyId)
+    .slice(0, 40);
+
+  return {
+    ably_configured: env.ablyConfigured,
+    webhook_secret_configured: env.webhookSecretConfigured,
+    default_bridge_id: env.defaultBridgeId,
+    default_command_channel: env.defaultCommandChannel,
+    default_event_channel: env.defaultEventChannel,
+    bridges,
+    recent_commands: commands,
+    online_count: bridges.filter((b) => b.status === 'online').length,
+    connected_whatsapp_count: bridges.filter(
+      (b) => b.status === 'online' && b.whatsapp_status === 'conectado',
+    ).length,
+  };
+}

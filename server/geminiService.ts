@@ -17,6 +17,11 @@ import {
 import { enqueueTavilyJob, normalizeBrazilianPhone } from './tavilyService.ts';
 import { buildDemoPublicUrl } from './demoUrl.ts';
 import { formatTemplatesForAgentPrompt } from './whatsappTemplates.ts';
+import {
+  listBridges,
+  listUnifiedWhatsAppContacts,
+  sendMessageViaBridge,
+} from './whatsappBridgeService.ts';
 
 const DEPRECATED_MODELS = new Set([
   'gemini-1.5-flash',
@@ -282,6 +287,42 @@ export const GEMINI_AGENT_TOOLS = [
   },
   {
     type: 'function' as const,
+    name: 'get_whatsapp_connection_status',
+    description:
+      'Consulta o status atual do Bridge WhatsApp e conexões (online/offline, número conectado e última atividade), sem expor credenciais.',
+    parameters: {
+      type: 'object',
+      properties: {
+        bridge_id: { type: 'string', description: 'Opcional: identificador do Bridge (ex.: empresa-principal).' },
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'list_whatsapp_conversations',
+    description: 'Lista conversas recentes do WhatsApp com filtro por nome, telefone ou status.',
+    parameters: {
+      type: 'object',
+      properties: {
+        search: { type: 'string', description: 'Filtro opcional por nome da empresa ou telefone.' },
+        limit: { type: 'integer', description: 'Quantidade máxima (1 a 30; padrão 10).' },
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'find_whatsapp_contacts',
+    description: 'Localiza contatos cadastrados no WhatsApp ou leads com telefone no ERP.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Nome ou telefone para pesquisa.' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    type: 'function' as const,
     name: 'get_whatsapp_conversation',
     description: 'Lê as mensagens recentes de uma conversa vinculada à empresa atual.',
     parameters: {
@@ -295,7 +336,7 @@ export const GEMINI_AGENT_TOOLS = [
   {
     type: 'function' as const,
     name: 'send_whatsapp_message',
-    description: 'Registra e envia mensagem pelo WhatsApp Cloud API somente quando houver autorização/janela válida.',
+    description: 'Registra e envia mensagem pelo WhatsApp (Bridge/API) somente quando houver autorização/janela válida.',
     parameters: {
       type: 'object',
       properties: {
@@ -303,6 +344,23 @@ export const GEMINI_AGENT_TOOLS = [
         text: { type: 'string', description: 'Texto comercial educado e objetivo.' },
       },
       required: ['conversation_id', 'text'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'send_whatsapp_to_target',
+    description:
+      'Envia mensagem WhatsApp via serviço seguro do backend para uma conversa existente, contact_id, lead_id ou telefone autorizado, registrando atividade no CRM.',
+    parameters: {
+      type: 'object',
+      properties: {
+        conversation_id: { type: 'string', description: 'ID da conversa existente.' },
+        contact_id: { type: 'string', description: 'ID do contato WhatsApp.' },
+        lead_id: { type: 'string', description: 'ID do lead no CRM.' },
+        phone: { type: 'string', description: 'Telefone com DDI e DDD.' },
+        text: { type: 'string', description: 'Mensagem comercial a enviar.' },
+      },
+      required: ['text'],
     },
   },
   {
@@ -773,6 +831,69 @@ export async function executeAgentTool(
         };
       }
 
+      case 'get_whatsapp_connection_status': {
+        const bridges = listBridges(ctx.companyId);
+        const targetId = String(args.bridge_id || '').trim();
+        const filtered = targetId ? bridges.filter((b) => b.bridge_id === targetId) : bridges;
+        return {
+          ok: true,
+          result: {
+            bridges: filtered.map((b) => ({
+              bridge_id: b.bridge_id,
+              name: b.name,
+              status: b.status,
+              whatsapp_status: b.whatsapp_status,
+              phone_number: b.phone_number,
+              last_seen_at: b.last_seen_at,
+              last_inbound_at: b.last_inbound_at,
+              last_outbound_at: b.last_outbound_at,
+            })),
+          },
+          summary: `${filtered.filter((b) => b.status === 'online').length}/${filtered.length} Bridge(s) online`,
+        };
+      }
+
+      case 'list_whatsapp_conversations': {
+        const search = String(args.search || '').trim().toLowerCase();
+        const limit = Math.min(30, Math.max(1, Number(args.limit) || 10));
+        const list = db.conversations
+          .filter((c) => (c.company_id || DEFAULT_COMPANY_ID) === ctx.companyId)
+          .filter((c) =>
+            !search
+              ? true
+              : c.lead_name.toLowerCase().includes(search) || c.whatsapp.includes(search),
+          )
+          .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+          .slice(0, limit)
+          .map((c) => ({
+            id: c.id,
+            lead_id: c.lead_id,
+            lead_name: c.lead_name,
+            whatsapp: c.whatsapp,
+            status: c.status,
+            consent_status: c.consent_status,
+            sales_stage: c.sales_stage,
+            unread_count: c.unread_count,
+            last_message_preview: c.last_message_preview,
+            last_message_at: c.last_message_at,
+          }));
+        return {
+          ok: true,
+          result: { count: list.length, conversations: list },
+          summary: `${list.length} conversa(s) localizada(s)`,
+        };
+      }
+
+      case 'find_whatsapp_contacts': {
+        const q = String(args.query || '').trim();
+        const contacts = listUnifiedWhatsAppContacts(ctx.companyId, q).slice(0, 15);
+        return {
+          ok: true,
+          result: { count: contacts.length, contacts },
+          summary: `${contacts.length} contato(s) encontrado(s)`,
+        };
+      }
+
       case 'get_whatsapp_conversation': {
         const conv = getScopedConversation(String(args.conversation_id || ''), ctx.companyId);
         if (!conv) return { ok: false, result: { error: 'Conversa não encontrada.' }, summary: 'Conversa inexistente' };
@@ -780,7 +901,14 @@ export async function executeAgentTool(
           .filter((m) => m.conversation_id === conv.id)
           .sort((a, b) => a.created_at.localeCompare(b.created_at))
           .slice(-15)
-          .map((m) => ({ direction: m.direction, sender: m.sender_type, body: m.body, at: m.created_at }));
+          .map((m) => ({
+            id: m.id,
+            direction: m.direction,
+            sender: m.sender_type,
+            delivery_status: m.delivery_status,
+            body: m.body,
+            at: m.created_at,
+          }));
         return {
           ok: true,
           result: { conversation_id: conv.id, status: conv.status, sales_stage: conv.sales_stage, consent_status: conv.consent_status, messages: msgs },
@@ -801,10 +929,45 @@ export async function executeAgentTool(
           return { ok: false, result: { error: 'Envio direto indisponível neste contexto.' }, summary: 'Envio indisponível' };
         }
         const sendRes = await ctx.sendWhatsApp(conv.id, text, 'ai_agent');
+        if (sendRes.ok) {
+          logActivity('conversations', conv.id, 'ai_whatsapp_send', `Mensagem enviada pela IA para ${conv.lead_name}`, ctx.actor);
+        }
         return {
           ok: sendRes.ok,
           result: { sent: sendRes.ok, delivery_status: sendRes.delivery_status, error: sendRes.error || null },
-          summary: sendRes.ok ? 'Mensagem enviada via Cloud API' : `Falha/bloqueio: ${sendRes.error}`,
+          summary: sendRes.ok ? 'Mensagem enviada via WhatsApp/Bridge' : `Falha/bloqueio: ${sendRes.error}`,
+        };
+      }
+
+      case 'send_whatsapp_to_target': {
+        const text = String(args.text || '').trim().slice(0, 1500);
+        if (!text) {
+          return { ok: false, result: { error: 'Texto obrigatório.' }, summary: 'Texto vazio' };
+        }
+        const res = await sendMessageViaBridge({
+          companyId: ctx.companyId,
+          conversationId: typeof args.conversation_id === 'string' ? args.conversation_id : undefined,
+          contactId: typeof args.contact_id === 'string' ? args.contact_id : undefined,
+          leadId: typeof args.lead_id === 'string' ? args.lead_id : undefined,
+          toPhone: typeof args.phone === 'string' ? args.phone : undefined,
+          text,
+          senderType: 'ai_agent',
+          actor: ctx.actor,
+        });
+        if (res.ok && res.conversation) {
+          logActivity('conversations', res.conversation.id, 'ai_whatsapp_send', `Atendimento IA enviado para ${res.conversation.lead_name}`, ctx.actor);
+        }
+        return {
+          ok: res.ok,
+          result: {
+            sent: res.ok,
+            conversation_id: res.conversation?.id || null,
+            message_id: res.message?.id || null,
+            command_id: res.command?.command_id || null,
+            delivery_status: res.delivery_status,
+            error: res.error || null,
+          },
+          summary: res.ok ? 'Mensagem enviada pelo Bridge' : `Bloqueio/falha: ${res.error}`,
         };
       }
 
