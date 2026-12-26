@@ -3,7 +3,14 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { z } from 'zod';
-import { getProviderEnvStatus } from './server/aiProvider.ts';
+import {
+  AI_PROVIDER_PRESET_MODELS,
+  executeAiRequest,
+  getProviderEnvStatus,
+  getResolvedProviderModel,
+  isProviderConfigured,
+  type AiProviderSelection,
+} from './server/aiProvider.ts';
 import {
   BRIDGE_RUNTIME_CONFIG_KEYS,
   deleteRuntimeConfigKey,
@@ -1916,12 +1923,12 @@ app.get('/api/ai/config', requireAuth, (req: AuthRequest, res) => {
   const envStatus = getProviderEnvStatus();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
   const providers = db.ai_providers
-    .filter((p) => p.provider === 'gemini')
+    .filter((p) => p.provider === 'gemini' || p.provider === 'nvidia' || p.provider === 'zai')
     .map((p) => ({
       ...p,
-      model: GeminiService.resolveModel(p.model),
-      is_active: true,
-      configured_on_server: envStatus.gemini_configured,
+      model: getResolvedProviderModel(p.provider, p.model),
+      configured_on_server: isProviderConfigured(p.provider),
+      model_presets: AI_PROVIDER_PRESET_MODELS[p.provider],
     }));
   res.json({
     providers,
@@ -1931,6 +1938,11 @@ app.get('/api/ai/config', requireAuth, (req: AuthRequest, res) => {
     schedules: (db.ai_agent_schedules || []).filter((s) => s.company_id === companyId),
     agent_logs: (db.ai_agent_logs || []).filter((l) => l.company_id === companyId).slice(0, 60),
     handoffs: (db.human_handoffs || []).filter((h) => h.company_id === companyId).slice(0, 30),
+    env_status: {
+      gemini_configured: envStatus.gemini_configured,
+      nvidia_configured: envStatus.nvidia_configured,
+      zai_configured: envStatus.zai_configured,
+    },
   });
 });
 
@@ -1939,6 +1951,16 @@ app.get('/api/ai/dashboard', requireAuth, (req: AuthRequest, res) => {
   const envStatus = getProviderEnvStatus();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
   const geminiCfg = db.ai_providers.find((p) => p.provider === 'gemini');
+  const providersStatus = db.ai_providers
+    .filter((p) => p.provider === 'gemini' || p.provider === 'nvidia' || p.provider === 'zai')
+    .map((p) => ({
+      id: p.id,
+      provider: p.provider,
+      label: p.label,
+      model: getResolvedProviderModel(p.provider, p.model),
+      is_active: p.is_active,
+      configured: isProviderConfigured(p.provider),
+    }));
   const executions = (db.ai_agent_executions || []).filter((e) => e.company_id === companyId);
   const schedules = (db.ai_agent_schedules || []).filter((s) => s.company_id === companyId);
   const enabledSchedules = schedules.filter((s) => s.enabled && s.run_hour);
@@ -1953,6 +1975,9 @@ app.get('/api/ai/dashboard', requireAuth, (req: AuthRequest, res) => {
     scheduler_enabled: db.scheduler.enabled,
     model: GeminiService.resolveModel(geminiCfg?.model),
     gemini_configured: envStatus.gemini_configured,
+    nvidia_configured: envStatus.nvidia_configured,
+    zai_configured: envStatus.zai_configured,
+    providers_status: providersStatus,
     worker_auth_configured: envStatus.worker_auth_configured,
     last_execution_at: lastExec,
     next_execution_label: nextSchedule,
@@ -1984,13 +2009,18 @@ app.get('/api/ai/dashboard', requireAuth, (req: AuthRequest, res) => {
 
 app.patch('/api/ai/providers/:id', requireAuth, (req: AuthRequest, res) => {
   const db = loadDb();
-  const provider = db.ai_providers.find((p) => p.id === req.params.id && p.provider === 'gemini');
+  const provider = db.ai_providers.find(
+    (p) =>
+      p.id === req.params.id &&
+      (p.provider === 'gemini' || p.provider === 'nvidia' || p.provider === 'zai'),
+  );
   if (!provider) {
-    safeError(res, 404, 'Configuração Gemini não encontrada.');
+    safeError(res, 404, 'Provedor de IA não encontrado.');
     return;
   }
   const schema = z.object({
-    model: z.string().trim().min(3).max(80).optional(),
+    model: z.string().trim().min(2).max(120).optional(),
+    is_active: z.boolean().optional(),
     daily_token_limit: z.number().min(1000).max(10000000).optional(),
     monthly_budget_brl: z.number().min(10).max(100000).optional(),
     max_tokens: z.number().min(128).max(8192).optional(),
@@ -1998,20 +2028,29 @@ app.patch('/api/ai/providers/:id', requireAuth, (req: AuthRequest, res) => {
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    safeError(res, 400, 'Configurações do Gemini inválidas.');
+    safeError(res, 400, 'Configurações do provedor de IA inválidas.');
     return;
   }
   if (parsed.data.model) {
-    provider.model = GeminiService.resolveModel(parsed.data.model);
+    provider.model =
+      provider.provider === 'gemini'
+        ? GeminiService.resolveModel(parsed.data.model)
+        : parsed.data.model.trim();
   }
+  if (parsed.data.is_active !== undefined) provider.is_active = parsed.data.is_active;
   if (parsed.data.daily_token_limit !== undefined) provider.daily_token_limit = parsed.data.daily_token_limit;
   if (parsed.data.monthly_budget_brl !== undefined) provider.monthly_budget_brl = parsed.data.monthly_budget_brl;
   if (parsed.data.max_tokens !== undefined) provider.max_tokens = parsed.data.max_tokens;
   if (parsed.data.thinking_level !== undefined) provider.thinking_level = parsed.data.thinking_level;
-  provider.is_active = true;
   persistDb();
-  logActivity('ai', provider.id, 'configuracao', `Configuração Gemini atualizada: ${provider.model}`, req.user?.full_name || 'Usuário');
-  res.json({ provider });
+  logActivity('ai', provider.id, 'configuracao', `Configuração ${provider.label} atualizada: ${provider.model}`, req.user?.full_name || 'Usuário');
+  res.json({
+    provider: {
+      ...provider,
+      configured_on_server: isProviderConfigured(provider.provider),
+      model_presets: AI_PROVIDER_PRESET_MODELS[provider.provider],
+    },
+  });
 });
 
 app.patch('/api/ai/agent', requireAuth, (req: AuthRequest, res) => {
@@ -2093,6 +2132,8 @@ app.post('/api/ai/execute', requireAuth, async (req: AuthRequest, res) => {
     prompt: z.string().trim().min(5).max(6000),
     lead_id: z.string().optional(),
     enable_tools: z.boolean().optional(),
+    provider: z.enum(['auto', 'gemini', 'nvidia', 'zai']).optional(),
+    model: z.string().trim().min(2).max(120).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -2102,6 +2143,7 @@ app.post('/api/ai/execute', requireAuth, async (req: AuthRequest, res) => {
 
   const db = loadDb();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const selectedProvider: AiProviderSelection = parsed.data.provider || 'auto';
   const geminiCfg = db.ai_providers.find((p) => p.provider === 'gemini');
   const lead = parsed.data.lead_id
     ? db.leads.find((l) => l.id === parsed.data.lead_id && !l.deleted_at)
@@ -2112,27 +2154,38 @@ app.post('/api/ai/execute', requireAuth, async (req: AuthRequest, res) => {
     : '';
 
   try {
-    const result = await GeminiService.run({
+    const result = await executeAiRequest({
       companyId,
+      provider: selectedProvider,
+      model: parsed.data.model,
       workerName: 'api_principal',
       taskType: parsed.data.task_type,
       prompt: `${parsed.data.prompt}${leadContext}`,
       leadId: lead?.id || null,
-      model: geminiCfg?.model,
       thinkingLevel: geminiCfg?.thinking_level,
       enableTools: parsed.data.enable_tools ?? (parsed.data.task_type === 'teste_ferramentas' || parsed.data.task_type === 'elaborar_proposta'),
+      enableFallback: selectedProvider === 'auto',
       actor: req.user?.full_name || 'Usuário',
     });
 
-    logActivity('ai', result.execution.id, parsed.data.task_type, `Execução Gemini concluída (${result.model} · ${result.toolsCalled.length} ferramentas)`, req.user?.full_name || 'Usuário');
+    logActivity(
+      'ai',
+      result.execution.id,
+      parsed.data.task_type,
+      `Execução IA concluída (${result.provider} · ${result.model} · ${result.toolsCalled.length} ferramentas)`,
+      req.user?.full_name || 'Usuário',
+    );
     res.json({
       text: result.text,
+      provider: result.provider,
+      model: result.model,
+      fallback_used: Boolean(result.fallbackUsed),
       tools_called: result.toolsCalled,
       usage: db.ai_usage_logs[0],
       execution: result.execution,
     });
   } catch (err: unknown) {
-    safeError(res, 502, err instanceof Error ? err.message : 'Erro ao executar Gemini.');
+    safeError(res, 502, err instanceof Error ? err.message : 'Erro ao executar IA.');
   }
 });
 
@@ -2152,15 +2205,19 @@ app.post('/api/workers/:worker/run', requireWorkerOrAuth, async (req: AuthReques
     safeError(res, 400, 'Worker inválido.');
     return;
   }
+  const providerRaw = String(req.body?.provider || 'auto');
+  const provider: AiProviderSelection =
+    providerRaw === 'gemini' || providerRaw === 'nvidia' || providerRaw === 'zai' ? providerRaw : 'auto';
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
   const actor = req.user?.full_name || 'Cloud Scheduler';
-  const result = await runWorkerCycle(worker, companyId, actor);
+  const result = await runWorkerCycle(worker, companyId, actor, provider);
   res.json(result);
 });
 
 app.post('/api/ai/run-now', requireAuth, async (req: AuthRequest, res) => {
   const schema = z.object({
     worker: z.enum(['prospecting', 'qualification', 'demos', 'sales_whatsapp', 'follow_ups', 'reports']),
+    provider: z.enum(['auto', 'gemini', 'nvidia', 'zai']).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -2168,12 +2225,18 @@ app.post('/api/ai/run-now', requireAuth, async (req: AuthRequest, res) => {
     return;
   }
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
-  const result = await runWorkerCycle(parsed.data.worker, companyId, req.user?.full_name || 'Administrador');
+  const selectedProvider: AiProviderSelection = parsed.data.provider || 'auto';
+  const result = await runWorkerCycle(
+    parsed.data.worker,
+    companyId,
+    req.user?.full_name || 'Administrador',
+    selectedProvider,
+  );
   enqueuePersistentTask({
     companyId,
     worker: parsed.data.worker,
     taskType: parsed.data.worker,
-    label: `Execução manual: ${parsed.data.worker}`,
+    label: `Execução manual: ${parsed.data.worker} (${selectedProvider})`,
     idempotencyKey: `manual:${parsed.data.worker}:${Date.now()}`,
   });
   res.json(result);
@@ -2650,6 +2713,7 @@ app.post('/api/conversations/:id/messages', requireAuth, async (req: AuthRequest
   }
   res.status(result.ok ? 201 : 502).json({
     message: result.message,
+    conversation: result.conversation,
     delivery_status: result.delivery_status,
     external_api_sent: result.external_api_sent,
     warning: result.error || null,

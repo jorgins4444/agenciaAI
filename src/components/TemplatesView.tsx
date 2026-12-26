@@ -58,7 +58,7 @@ export const TemplatesView: React.FC = () => {
             Biblioteca de sites
           </h1>
           <p className="text-sm text-slate-400">
-            Modelos responsivos preparados para os 16 nichos Food e Serviços, com SEO local, galeria e botão direto de WhatsApp.
+            Modelos responsivos preparados para os 17 nichos Food, Serviços e Moda, com SEO local, galeria e botão direto de WhatsApp.
           </p>
         </div>
         <button

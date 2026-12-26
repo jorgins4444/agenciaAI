@@ -20,6 +20,7 @@ export const SERVICE_NICHES = [
   'Academia',
   'Lavanderia',
   'Assistência técnica',
+  'Roupas e acessórios',
 ] as const;
 
 export const ALL_NICHES = [...FOOD_NICHES, ...SERVICE_NICHES];

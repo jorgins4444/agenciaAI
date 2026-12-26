@@ -7,6 +7,7 @@ import { isBaileysSocketConnected, sendBaileysMessage } from './baileysService.t
 import { getAblyBridgeEnvConfig } from './ablyService.ts';
 import {
   findConversationById,
+  invalidateWhatsAppInboxCache,
   isSameConversationId,
   loadWhatsAppInboxFromSupabase,
   persistConversationToSupabase,
@@ -566,6 +567,7 @@ export interface SendMessageParams {
 export interface SendMessageResult {
   ok: boolean;
   message?: Message;
+  conversation?: Conversation;
   delivery_status: Message['delivery_status'];
   external_api_sent: boolean;
   error?: string;
@@ -776,10 +778,12 @@ export async function sendWhatsAppMessage(
   persistDb();
   await persistConversationToSupabase(conv);
   await persistMessageToSupabase(msg);
+  invalidateWhatsAppInboxCache(params.companyId);
 
   return {
     ok: deliveryStatus !== 'falha',
     message: msg,
+    conversation: conv,
     delivery_status: deliveryStatus,
     external_api_sent: deliveryStatus === 'enviada',
     error: errorReason || undefined,

@@ -21,7 +21,10 @@ import {
   deleteBridgeFromSupabase,
   findConversationById,
   hasSupabaseEventId,
+  invalidateWhatsAppInboxCache,
+  isSameCompanyId,
   isSameConversationId,
+  isSameWhatsAppPhone,
   loadBridgesFromSupabase,
   loadCommandsFromSupabase,
   loadWhatsAppInboxFromSupabase,
@@ -289,21 +292,25 @@ export function findOrCreateWhatsAppContact(params: {
   const matchedLead =
     (params.leadId
       ? db.leads.find(
-          (l) => !l.deleted_at && (l.company_id || DEFAULT_COMPANY_ID) === params.companyId && l.id === params.leadId,
+          (l) => !l.deleted_at && isSameCompanyId(l.company_id, params.companyId) && isSameConversationId(l.id, params.leadId),
         )
       : null) ||
     db.leads.find(
       (l) =>
         !l.deleted_at &&
-        (l.company_id || DEFAULT_COMPANY_ID) === params.companyId &&
-        (normalizePhoneDigits(l.whatsapp) === phoneE164 || normalizePhoneDigits(l.phone) === phoneE164),
+        isSameCompanyId(l.company_id, params.companyId) &&
+        (isSameWhatsAppPhone(l.whatsapp, phoneE164) || isSameWhatsAppPhone(l.phone, phoneE164)),
     ) ||
     null;
 
   let contact = db.whatsapp_contacts.find(
     (c) =>
-      c.company_id === params.companyId &&
+      isSameCompanyId(c.company_id, params.companyId) &&
       (normalizePhoneDigits(c.phone_e164) === phoneE164 || c.wa_id === waId),
+  ) || db.whatsapp_contacts.find(
+    (c) =>
+      isSameCompanyId(c.company_id, params.companyId) &&
+      isSameWhatsAppPhone(c.phone_e164, phoneE164),
   );
 
   if (contact) {
@@ -353,9 +360,9 @@ export function findOrCreateWhatsAppContact(params: {
 export function listUnifiedWhatsAppContacts(companyId: string, searchQuery = '') {
   const db = loadDb();
   const q = searchQuery.trim().toLowerCase();
-  const contacts = (db.whatsapp_contacts || []).filter((c) => c.company_id === companyId);
+  const contacts = (db.whatsapp_contacts || []).filter((c) => isSameCompanyId(c.company_id, companyId));
   const leads = db.leads.filter(
-    (l) => !l.deleted_at && (l.company_id || DEFAULT_COMPANY_ID) === companyId && (l.whatsapp || l.phone),
+    (l) => !l.deleted_at && isSameCompanyId(l.company_id, companyId) && (l.whatsapp || l.phone),
   );
 
   const byPhone = new Map<
@@ -376,9 +383,9 @@ export function listUnifiedWhatsAppContacts(companyId: string, searchQuery = '')
     const phone = normalizePhoneDigits(c.phone_e164);
     if (!phone) continue;
     const conv = db.conversations.find(
-      (x) => (x.company_id || DEFAULT_COMPANY_ID) === companyId && normalizePhoneDigits(x.whatsapp) === phone,
+      (x) => isSameCompanyId(x.company_id, companyId) && isSameWhatsAppPhone(x.whatsapp, phone),
     );
-    const lead = c.lead_id ? leads.find((l) => l.id === c.lead_id) : undefined;
+    const lead = c.lead_id ? leads.find((l) => isSameConversationId(l.id, c.lead_id)) : undefined;
     byPhone.set(phone, {
       contact_id: c.id,
       lead_id: lead?.id || c.lead_id || null,
@@ -396,7 +403,7 @@ export function listUnifiedWhatsAppContacts(companyId: string, searchQuery = '')
     if (!phone) continue;
     const existing = byPhone.get(phone);
     const conv = db.conversations.find(
-      (x) => (x.company_id || DEFAULT_COMPANY_ID) === companyId && normalizePhoneDigits(x.whatsapp) === phone,
+      (x) => isSameCompanyId(x.company_id, companyId) && isSameWhatsAppPhone(x.whatsapp, phone),
     );
     if (!existing) {
       byPhone.set(phone, {
@@ -716,14 +723,14 @@ export async function sendMessageViaBridge(
   if (!conv && params.contactId) {
     contactRecord = (db.whatsapp_contacts || []).find(
       (c) =>
-        (c.company_id || DEFAULT_COMPANY_ID) === params.companyId &&
+        isSameCompanyId(c.company_id, params.companyId) &&
         isSameConversationId(c.id, params.contactId),
     );
     if (!contactRecord) {
       await loadWhatsAppInboxFromSupabase(params.companyId, true);
       contactRecord = (db.whatsapp_contacts || []).find(
         (c) =>
-          (c.company_id || DEFAULT_COMPANY_ID) === params.companyId &&
+          isSameCompanyId(c.company_id, params.companyId) &&
           isSameConversationId(c.id, params.contactId),
       );
     }
@@ -739,7 +746,7 @@ export async function sendMessageViaBridge(
       (l) =>
         isSameConversationId(l.id, targetLeadId) &&
         !l.deleted_at &&
-        (l.company_id || DEFAULT_COMPANY_ID) === params.companyId,
+        isSameCompanyId(l.company_id, params.companyId),
     );
   }
 
@@ -771,11 +778,31 @@ export async function sendMessageViaBridge(
   }
 
   if (!conv) {
-    conv = db.conversations.find(
-      (c) =>
-        (c.company_id || DEFAULT_COMPANY_ID) === params.companyId &&
-        normalizePhoneDigits(c.whatsapp) === normalizedPhone,
-    );
+    conv =
+      db.conversations.find(
+        (c) =>
+          isSameCompanyId(c.company_id, params.companyId) &&
+          normalizePhoneDigits(c.whatsapp) === normalizedPhone,
+      ) ||
+      db.conversations.find(
+        (c) =>
+          isSameCompanyId(c.company_id, params.companyId) &&
+          isSameWhatsAppPhone(c.whatsapp, normalizedPhone),
+      );
+    if (!conv) {
+      await loadWhatsAppInboxFromSupabase(params.companyId, true);
+      conv =
+        db.conversations.find(
+          (c) =>
+            isSameCompanyId(c.company_id, params.companyId) &&
+            normalizePhoneDigits(c.whatsapp) === normalizedPhone,
+        ) ||
+        db.conversations.find(
+          (c) =>
+            isSameCompanyId(c.company_id, params.companyId) &&
+            isSameWhatsAppPhone(c.whatsapp, normalizedPhone),
+        );
+    }
   }
 
   const now = new Date().toISOString();
@@ -991,6 +1018,8 @@ export async function sendMessageViaBridge(
   await persistContactToSupabase(resolvedContact.contact);
   await persistConversationToSupabase(conv);
   await persistMessageToSupabase(msg);
+  await persistCommandToSupabase(cmdRes.command);
+  invalidateWhatsAppInboxCache(params.companyId);
 
   return {
     ok: cmdRes.ok,
@@ -1526,11 +1555,17 @@ export async function processBridgeWebhookEvent(
           profileName: senderName || undefined,
         });
 
-        let conv = db.conversations.find(
-          (c) =>
-            (c.company_id || DEFAULT_COMPANY_ID) === companyId &&
-            normalizePhoneDigits(c.whatsapp) === fromPhone,
-        );
+        let conv =
+          db.conversations.find(
+            (c) =>
+              isSameCompanyId(c.company_id, companyId) &&
+              normalizePhoneDigits(c.whatsapp) === fromPhone,
+          ) ||
+          db.conversations.find(
+            (c) =>
+              isSameCompanyId(c.company_id, companyId) &&
+              isSameWhatsAppPhone(c.whatsapp, fromPhone),
+          );
 
         if (!conv) {
           conv = {

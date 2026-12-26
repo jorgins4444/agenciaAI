@@ -17,16 +17,52 @@ import type {
  */
 
 const ensuredCompanyUuids = new Set<string>();
+const cleanedSeedCompanies = new Set<string>();
 const lastInboxLoadedAt = new Map<string, number>();
 const inboxLoadPromises = new Map<string, Promise<void>>();
 const INBOX_CACHE_TTL_MS = 2_000;
 
+export const SEED_TEST_CONVERSATION_IDS = ['conv-301', 'conv-302', 'conv-303'] as const;
+export const SEED_TEST_MESSAGE_IDS = ['msg-1', 'msg-2', 'msg-3'] as const;
+
+const SEED_CONV_UUIDS = new Set(
+  SEED_TEST_CONVERSATION_IDS.flatMap((id) => [id, toUuid(id)].filter((x): x is string => Boolean(x))),
+);
+const SEED_MSG_UUIDS = new Set(
+  SEED_TEST_MESSAGE_IDS.flatMap((id) => [id, toUuid(id)].filter((x): x is string => Boolean(x))),
+);
+
+export function isSeedTestConversationId(id?: string | null): boolean {
+  if (!id) return false;
+  if (SEED_CONV_UUIDS.has(id)) return true;
+  const u = toUuid(id);
+  return Boolean(u && SEED_CONV_UUIDS.has(u));
+}
+
+export function isSeedTestMessageId(id?: string | null): boolean {
+  if (!id) return false;
+  if (SEED_MSG_UUIDS.has(id)) return true;
+  const u = toUuid(id);
+  return Boolean(u && SEED_MSG_UUIDS.has(u));
+}
+
 export function invalidateWhatsAppInboxCache(companyId?: string): void {
   if (companyId) {
     lastInboxLoadedAt.delete(companyId);
+    const u = toUuid(companyId);
+    if (u) lastInboxLoadedAt.delete(u);
   } else {
     lastInboxLoadedAt.clear();
   }
+}
+
+export function isSameCompanyId(a?: string | null, b?: string | null): boolean {
+  const na = a || DEFAULT_COMPANY_ID;
+  const nb = b || DEFAULT_COMPANY_ID;
+  if (na === nb) return true;
+  const ua = toUuid(na);
+  const ub = toUuid(nb);
+  return Boolean(ua && ub && ua === ub);
 }
 
 export function isSameConversationId(a?: string | null, b?: string | null): boolean {
@@ -37,22 +73,45 @@ export function isSameConversationId(a?: string | null, b?: string | null): bool
   return Boolean(ua && ub && ua === ub);
 }
 
+function digitsOnly(raw?: string | null): string {
+  return String(raw || '').replace(/\D/g, '');
+}
+
+/**
+ * Compara telefones WhatsApp tolerando apenas o 9º dígito móvel brasileiro
+ * (ex.: 5586988744768 vs 558688744768) para manter todo o histórico na mesma conversa.
+ */
+export function isSameWhatsAppPhone(a?: string | null, b?: string | null): boolean {
+  const da = digitsOnly(a);
+  const db = digitsOnly(b);
+  if (!da || !db) return false;
+  if (da === db) return true;
+  const canonicalBr = (d: string): string | null => {
+    if (d.startsWith('55') && d.length === 13 && d[4] === '9' && /[6-9]/.test(d[5])) {
+      return d.slice(0, 4) + d.slice(5);
+    }
+    if (d.startsWith('55') && d.length === 12 && /[6-9]/.test(d[4])) {
+      return d;
+    }
+    return null;
+  };
+  const ca = canonicalBr(da);
+  const cb = canonicalBr(db);
+  return Boolean(ca && cb && ca === cb);
+}
+
 export function findConversationById(
   conversations: Conversation[],
   companyId: string,
   convId: string,
 ): Conversation | undefined {
   return conversations.find(
-    (c) => (c.company_id || DEFAULT_COMPANY_ID) === companyId && isSameConversationId(c.id, convId),
+    (c) => isSameCompanyId(c.company_id, companyId) && isSameConversationId(c.id, convId),
   );
 }
 
 export function filterMessagesByConversation(messages: Message[], convId: string): Message[] {
   return messages.filter((m) => isSameConversationId(m.conversation_id, convId));
-}
-
-function digitsOnly(raw?: string | null): string {
-  return String(raw || '').replace(/\D/g, '');
 }
 
 export async function persistBridgeRecordToSupabase(bridge: WhatsAppBridge): Promise<void> {
@@ -135,15 +194,16 @@ export async function persistCommandToSupabase(cmd: WhatsAppCommand): Promise<vo
   }
 }
 
-export async function persistContactToSupabase(contact: WhatsAppContact): Promise<void> {
-  if (!isSupabaseMode()) return;
+export async function persistContactToSupabase(contact: WhatsAppContact): Promise<string | null> {
+  if (!isSupabaseMode()) return toUuid(contact.id);
   const sb = getSupabaseAdmin();
-  if (!sb) return;
+  if (!sb) return toUuid(contact.id);
   try {
     const companyUuid = toUuid(contact.company_id || DEFAULT_COMPANY_ID)!;
     await ensureCompanyRow(companyUuid);
+    const localUuid = toUuid(contact.id);
     const row = {
-      id: toUuid(contact.id),
+      id: localUuid,
       company_id: companyUuid,
       connection_id: contact.connection_id ? toUuid(contact.connection_id) : null,
       lead_id: contact.lead_id ? toUuid(contact.lead_id) : null,
@@ -154,22 +214,43 @@ export async function persistContactToSupabase(contact: WhatsAppContact): Promis
       created_at: contact.created_at,
       updated_at: contact.updated_at,
     };
-    const { error } = await sb
+
+    const resolveExistingId = async (): Promise<string | null> => {
+      const { data: existing } = await sb
+        .from('whatsapp_contacts')
+        .select('id')
+        .eq('company_id', companyUuid)
+        .eq('wa_id', contact.wa_id)
+        .maybeSingle();
+      return existing?.id ? String(existing.id) : localUuid;
+    };
+
+    const { data, error } = await sb
       .from('whatsapp_contacts')
-      .upsert([row], { onConflict: 'company_id,wa_id' });
+      .upsert([row], { onConflict: 'company_id,wa_id' })
+      .select('id')
+      .maybeSingle();
+
     if (error && error.code === '23503') {
       // Fallback caso lead_id ou connection_id ainda não esteja presente no Supabase
-      const { error: retryErr } = await sb
+      const { data: retryData, error: retryErr } = await sb
         .from('whatsapp_contacts')
-        .upsert([{ ...row, lead_id: null, connection_id: null }], { onConflict: 'company_id,wa_id' });
+        .upsert([{ ...row, lead_id: null, connection_id: null }], { onConflict: 'company_id,wa_id' })
+        .select('id')
+        .maybeSingle();
       if (retryErr) {
         console.error('Erro ao gravar whatsapp_contacts no Supabase (retry):', retryErr.message);
+        return await resolveExistingId();
       }
+      return retryData?.id ? String(retryData.id) : await resolveExistingId();
     } else if (error) {
       console.error('Erro ao gravar whatsapp_contacts no Supabase:', error.message);
+      return await resolveExistingId();
     }
+    return data?.id ? String(data.id) : await resolveExistingId();
   } catch (err) {
     console.error('Erro ao gravar whatsapp_contacts no Supabase:', err instanceof Error ? err.message : err);
+    return toUuid(contact.id);
   }
 }
 
@@ -177,17 +258,20 @@ export async function persistConversationToSupabase(conv: Conversation): Promise
   if (!isSupabaseMode()) return;
   const sb = getSupabaseAdmin();
   if (!sb) return;
+  if (isSeedTestConversationId(conv.id)) return;
   try {
     const companyUuid = toUuid(conv.company_id || DEFAULT_COMPANY_ID)!;
     await ensureCompanyRow(companyUuid);
 
+    let resolvedContactUuid: string | null = conv.contact_id ? toUuid(conv.contact_id) : null;
     if (conv.contact_id) {
       const db = loadDb();
       const contact = (db.whatsapp_contacts || []).find(
         (c) => c.id === conv.contact_id || isSameConversationId(c.id, conv.contact_id),
       );
       if (contact) {
-        await persistContactToSupabase(contact);
+        const remoteId = await persistContactToSupabase(contact);
+        if (remoteId) resolvedContactUuid = remoteId;
       }
     }
 
@@ -195,7 +279,7 @@ export async function persistConversationToSupabase(conv: Conversation): Promise
       id: toUuid(conv.id),
       company_id: companyUuid,
       connection_id: conv.connection_id ? toUuid(conv.connection_id) : null,
-      contact_id: conv.contact_id ? toUuid(conv.contact_id) : null,
+      contact_id: resolvedContactUuid,
       bridge_id: conv.bridge_id || null,
       lead_id: conv.lead_id ? toUuid(conv.lead_id) : null,
       status: conv.status,
@@ -238,6 +322,7 @@ export async function persistMessageToSupabase(msg: Message): Promise<void> {
   if (!isSupabaseMode()) return;
   const sb = getSupabaseAdmin();
   if (!sb) return;
+  if (isSeedTestMessageId(msg.id) || isSeedTestConversationId(msg.conversation_id)) return;
   try {
     const companyUuid = toUuid(msg.company_id || DEFAULT_COMPANY_ID)!;
     await ensureCompanyRow(companyUuid);
@@ -279,11 +364,69 @@ export async function persistMessageToSupabase(msg: Message): Promise<void> {
           console.error('Erro ao gravar whatsapp_messages no Supabase (retry):', retryErr.message);
         }
       }
+    } else if (error && error.code === '23505') {
+      // Conflito em command_id ou external_message_id já existente com outro UUID: atualiza o registro existente
+      const updateFields = {
+        external_message_id: row.external_message_id,
+        delivery_status: row.delivery_status,
+        error_reason: row.error_reason,
+        sent_at: row.sent_at,
+        received_at: row.received_at,
+      };
+      if (row.command_id) {
+        await sb.from('whatsapp_messages').update(updateFields).eq('command_id', row.command_id);
+      } else if (row.external_message_id) {
+        await sb.from('whatsapp_messages').update(updateFields).eq('external_message_id', row.external_message_id);
+      }
+    } else if (error && error.code === 'PGRST204') {
+      // Caso alguma coluna opcional da migration 007 ainda não exista, grava o núcleo obrigatório
+      const coreRow = {
+        id: row.id,
+        company_id: row.company_id,
+        conversation_id: row.conversation_id,
+        external_message_id: row.external_message_id,
+        direction: row.direction,
+        sender_type: row.sender_type,
+        message_type: row.message_type,
+        body: row.body,
+        media_url: row.media_url,
+        template_name: row.template_name,
+        delivery_status: row.delivery_status,
+        error_reason: row.error_reason,
+        created_at: row.created_at,
+      };
+      const { error: coreErr } = await sb.from('whatsapp_messages').upsert([coreRow], { onConflict: 'id' });
+      if (coreErr) {
+        console.error('Erro ao gravar whatsapp_messages no Supabase (core):', coreErr.message);
+      }
     } else if (error) {
       console.error('Erro ao gravar whatsapp_messages no Supabase:', error.message);
     }
   } catch (err) {
     console.error('Erro ao gravar whatsapp_messages no Supabase:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function removeSeedTestConversationsFromSupabase(companyId: string): Promise<void> {
+  if (!isSupabaseMode()) return;
+  const companyUuid = toUuid(companyId || DEFAULT_COMPANY_ID);
+  if (!companyUuid || cleanedSeedCompanies.has(companyUuid)) return;
+  const sb = getSupabaseAdmin();
+  if (!sb) return;
+  cleanedSeedCompanies.add(companyUuid);
+  try {
+    const convUuids = SEED_TEST_CONVERSATION_IDS.map((id) => toUuid(id)).filter((x): x is string => Boolean(x));
+    const msgUuids = SEED_TEST_MESSAGE_IDS.map((id) => toUuid(id)).filter((x): x is string => Boolean(x));
+    if (msgUuids.length > 0) {
+      await sb.from('whatsapp_messages').delete().eq('company_id', companyUuid).in('id', msgUuids);
+    }
+    if (convUuids.length > 0) {
+      await sb.from('whatsapp_messages').delete().eq('company_id', companyUuid).in('conversation_id', convUuids);
+      await sb.from('whatsapp_conversations').delete().eq('company_id', companyUuid).in('id', convUuids);
+    }
+  } catch (err) {
+    console.error('Erro ao remover conversas de teste legadas no Supabase:', err instanceof Error ? err.message : err);
+    cleanedSeedCompanies.delete(companyUuid);
   }
 }
 
@@ -399,10 +542,10 @@ export function mergeWhatsAppInboxRows(
 
     const existingIdx = db.whatsapp_contacts.findIndex(
       (c) =>
-        (c.company_id || DEFAULT_COMPANY_ID) === companyId &&
+        isSameCompanyId(c.company_id, companyId) &&
         ((rowId && isSameConversationId(c.id, rowId)) ||
           (waId && c.wa_id === waId) ||
-          (phone && digitsOnly(c.phone_e164) === phone)),
+          (phone && isSameWhatsAppPhone(c.phone_e164, phone))),
     );
     const remoteUpdated = String(row.updated_at || row.created_at || new Date().toISOString());
     const remoteCreated = String(row.created_at || remoteUpdated);
@@ -441,7 +584,7 @@ export function mergeWhatsAppInboxRows(
   // Índices auxiliares para reconstruir whatsapp/lead_name/niche/city nas conversas
   const contactByAnyId = new Map<string, WhatsAppContact>();
   for (const c of db.whatsapp_contacts) {
-    if ((c.company_id || DEFAULT_COMPANY_ID) !== companyId) continue;
+    if (!isSameCompanyId(c.company_id, companyId)) continue;
     contactByAnyId.set(c.id, c);
     const u = toUuid(c.id);
     if (u) contactByAnyId.set(u, c);
@@ -457,7 +600,7 @@ export function mergeWhatsAppInboxRows(
   const cmdConvIdByUuid = new Map<string, string>();
   const cmdPhoneByConvUuid = new Map<string, string>();
   for (const cmd of db.whatsapp_commands || []) {
-    if ((cmd.company_id || DEFAULT_COMPANY_ID) !== companyId) continue;
+    if (!isSameCompanyId(cmd.company_id, companyId)) continue;
     const payloadObj =
       cmd.payload && typeof cmd.payload === 'object' ? (cmd.payload as Record<string, unknown>) : null;
     const origConvId = typeof payloadObj?.conversationId === 'string' ? payloadObj.conversationId.trim() : '';
@@ -488,7 +631,7 @@ export function mergeWhatsAppInboxRows(
   // 2. Mescla conversas
   for (const row of payload.conversationRows) {
     const rowId = String(row.id || '').trim();
-    if (!rowId) continue;
+    if (!rowId || isSeedTestConversationId(rowId)) continue;
     const rowUuid = toUuid(rowId) || rowId;
 
     const contact = row.contact_id ? contactByAnyId.get(String(row.contact_id)) : undefined;
@@ -518,14 +661,14 @@ export function mergeWhatsAppInboxRows(
 
     let existingIdx = db.conversations.findIndex(
       (c) =>
-        (c.company_id || DEFAULT_COMPANY_ID) === companyId && isSameConversationId(c.id, rowId),
+        isSameCompanyId(c.company_id, companyId) && isSameConversationId(c.id, rowId),
     );
     if (existingIdx === -1 && resolvedPhone.length >= 8) {
-      // Se outra instância serverless criou conversa para o mesmo telefone no mesmo segundo, unifica pelo telefone
+      // Se outra instância serverless criou conversa para o mesmo telefone (ou variação do 9º dígito BR), unifica pelo telefone
       existingIdx = db.conversations.findIndex(
         (c) =>
-          (c.company_id || DEFAULT_COMPANY_ID) === companyId &&
-          digitsOnly(c.whatsapp) === resolvedPhone,
+          isSameCompanyId(c.company_id, companyId) &&
+          isSameWhatsAppPhone(c.whatsapp, resolvedPhone),
       );
     }
 
@@ -596,7 +739,7 @@ export function mergeWhatsAppInboxRows(
   // Mapa para vincular mensagens remotas ao ID ativo da conversa no array local
   const convIdByUuid = new Map<string, string>();
   for (const conv of db.conversations) {
-    if ((conv.company_id || DEFAULT_COMPANY_ID) !== companyId) continue;
+    if (!isSameCompanyId(conv.company_id, companyId)) continue;
     const u = toUuid(conv.id);
     if (u) convIdByUuid.set(u, conv.id);
     convIdByUuid.set(conv.id, conv.id);
@@ -606,7 +749,7 @@ export function mergeWhatsAppInboxRows(
   for (const row of payload.messageRows) {
     const rowId = String(row.id || '').trim();
     const rawConvId = String(row.conversation_id || '').trim();
-    if (!rowId || !rawConvId) continue;
+    if (!rowId || !rawConvId || isSeedTestMessageId(rowId) || isSeedTestConversationId(rawConvId)) continue;
 
     const convUuid = toUuid(rawConvId) || rawConvId;
     const targetConvId = convIdByUuid.get(convUuid) || convIdByUuid.get(rawConvId) || rawConvId;
@@ -685,8 +828,9 @@ export async function loadWhatsAppInboxFromSupabase(companyId: string, force = f
       if (!sb) return;
       const companyUuid = toUuid(companyId || DEFAULT_COMPANY_ID)!;
 
-      const [, contactsRes, convsRes, msgsRes] = await Promise.all([
+      const [, , contactsRes, convsRes, msgsRes] = await Promise.all([
         loadLeadsFromSupabase(force),
+        removeSeedTestConversationsFromSupabase(companyId),
         sb
           .from('whatsapp_contacts')
           .select('id, company_id, connection_id, lead_id, wa_id, phone_e164, display_name, profile_name, created_at, updated_at')

@@ -340,15 +340,15 @@ export async function syncSnapshotToSupabase(db: AgencyDatabase): Promise<Supaba
       })),
     );
 
-    // 13. IA (Gemini exclusivo)
+    // 13. IA (Gemini, NVIDIA NIM e GLM Z.AI)
     await upsertTable(
       'ai_provider_settings',
       db.ai_providers
-        .filter((p) => p.provider === 'gemini')
+        .filter((p) => p.provider === 'gemini' || p.provider === 'nvidia' || p.provider === 'zai')
         .map((p) => ({
           id: toUuid(p.id),
           company_id: companyUuid,
-          provider: 'gemini',
+          provider: p.provider,
           model: p.model,
           label: p.label,
           thinking_level: p.thinking_level,

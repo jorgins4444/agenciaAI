@@ -17,15 +17,30 @@ import type {
   AiAgentLog,
   AiAgentSchedule,
   AiProviderConfig,
+  AiProviderId,
   Lead,
   ToolCallRecord,
 } from '../types/domain';
+
+type ProviderSelection = 'auto' | AiProviderId;
+
+interface ProviderStatusSummary {
+  id: string;
+  provider: AiProviderId;
+  label: string;
+  model: string;
+  is_active: boolean;
+  configured: boolean;
+}
 
 interface AiDashboardData {
   agent_active: boolean;
   scheduler_enabled: boolean;
   model: string;
   gemini_configured: boolean;
+  nvidia_configured?: boolean;
+  zai_configured?: boolean;
+  providers_status?: ProviderStatusSummary[];
   worker_auth_configured: boolean;
   last_execution_at: string | null;
   next_execution_label: string | null;
@@ -50,24 +65,51 @@ interface AiDashboardData {
   agent_logs: AiAgentLog[];
 }
 
+const PROVIDER_LABELS: Record<ProviderSelection, string> = {
+  auto: 'Automático (com fallback)',
+  gemini: 'Google Gemini',
+  nvidia: 'NVIDIA NIM (Llama / DeepSeek / Qwen)',
+  zai: 'GLM Z.AI',
+};
+
+const PROVIDER_SHORT_LABELS: Record<AiProviderId, string> = {
+  gemini: 'Gemini',
+  nvidia: 'NVIDIA NIM',
+  zai: 'GLM Z.AI',
+};
+
+const PROVIDER_ENV_HINTS: Record<AiProviderId, string> = {
+  gemini: 'GEMINI_API_KEY',
+  nvidia: 'NVIDIA_API_KEY',
+  zai: 'ZAI_API_KEY',
+};
+
 export const AiCenterView: React.FC = () => {
   const [tab, setTab] = useState<'overview' | 'schedules' | 'logs'>('overview');
   const [dash, setDash] = useState<AiDashboardData | null>(null);
-  const [geminiCfg, setGeminiCfg] = useState<AiProviderConfig | null>(null);
+  const [providers, setProviders] = useState<AiProviderConfig[]>([]);
+  const [editingProviderId, setEditingProviderId] = useState<string>('prov-gemini');
   const [agent, setAgent] = useState<AiAgentConfig | null>(null);
   const [leads, setLeads] = useState<Lead[]>([]);
 
   const [taskType, setTaskType] = useState('teste_ferramentas');
+  const [execProvider, setExecProvider] = useState<ProviderSelection>('auto');
+  const [execModel, setExecModel] = useState('');
+  const [workerProvider, setWorkerProvider] = useState<ProviderSelection>('auto');
   const [selectedLeadId, setSelectedLeadId] = useState('');
   const [enableTools, setEnableTools] = useState(true);
   const [prompt, setPrompt] = useState(
     'Consulte os preços oficiais do sistema e gere um resumo comercial curto para apresentar ao lead selecionado.',
   );
   const [resultText, setResultText] = useState<string | null>(null);
+  const [resultMeta, setResultMeta] = useState<{ provider: string; model: string; fallback_used?: boolean } | null>(null);
   const [toolsUsed, setToolsUsed] = useState<ToolCallRecord[]>([]);
   const [executing, setExecuting] = useState(false);
   const [runningWorker, setRunningWorker] = useState(false);
-  const [selectedWorker, setSelectedWorker] = useState<'qualification' | 'prospecting' | 'demos' | 'sales_whatsapp' | 'follow_ups' | 'reports'>('qualification');
+  const [selectedWorker, setSelectedWorker] = useState<
+    'qualification' | 'prospecting' | 'demos' | 'sales_whatsapp' | 'follow_ups' | 'reports'
+  >('qualification');
+  const [savingProvider, setSavingProvider] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -79,17 +121,32 @@ export const AiCenterView: React.FC = () => {
     ])
       .then(([d, cfg, l]) => {
         setDash(d);
-        setGeminiCfg(cfg.providers[0] || null);
+        const list = cfg.providers || [];
+        setProviders(list);
+        if (list.length > 0 && !list.some((p) => p.id === editingProviderId)) {
+          setEditingProviderId(list[0].id);
+        }
         setAgent(cfg.agent);
         setLeads(l.leads);
         if (!selectedLeadId && l.leads.length > 0) setSelectedLeadId(l.leads[0].id);
       })
-      .catch((err: unknown) => setError(err instanceof Error ? err.message : 'Erro ao carregar Central Gemini.'));
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : 'Erro ao carregar Central de IA.'));
   };
 
   useEffect(() => {
     loadData();
   }, []);
+
+  const editingProvider = providers.find((p) => p.id === editingProviderId) || providers[0] || null;
+  const selectedExecProviderCfg =
+    execProvider !== 'auto' ? providers.find((p) => p.provider === execProvider) || null : null;
+
+  const updateEditingProviderField = <K extends keyof AiProviderConfig>(key: K, value: AiProviderConfig[K]) => {
+    if (!editingProvider) return;
+    setProviders((prev) =>
+      prev.map((p) => (p.id === editingProvider.id ? { ...p, [key]: value } : p)),
+    );
+  };
 
   const handleToggleAgent = async () => {
     if (!agent) return;
@@ -101,7 +158,7 @@ export const AiCenterView: React.FC = () => {
         method: 'PATCH',
         body: JSON.stringify({ is_active: next }),
       });
-      setFeedback(next ? 'Agente Gemini ativado.' : 'Agente Gemini pausado.');
+      setFeedback(next ? 'Agente de IA ativado.' : 'Agente de IA pausado.');
       loadData();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Erro ao alternar agente.');
@@ -115,9 +172,9 @@ export const AiCenterView: React.FC = () => {
     try {
       const res = await apiRequest<{ status: string; summary: string }>('/api/ai/run-now', {
         method: 'POST',
-        body: JSON.stringify({ worker: selectedWorker }),
+        body: JSON.stringify({ worker: selectedWorker, provider: workerProvider }),
       });
-      setFeedback(`Worker "${selectedWorker}" (${res.status}): ${res.summary}`);
+      setFeedback(`Worker "${selectedWorker}" [${PROVIDER_LABELS[workerProvider]}] (${res.status}): ${res.summary}`);
       loadData();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Erro ao executar worker.');
@@ -126,25 +183,30 @@ export const AiCenterView: React.FC = () => {
     }
   };
 
-  const handleSaveGeminiConfig = async (e: React.FormEvent) => {
+  const handleSaveProviderConfig = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!geminiCfg) return;
+    if (!editingProvider) return;
     setError(null);
     setFeedback(null);
+    setSavingProvider(true);
     try {
-      await apiRequest(`/api/ai/providers/${geminiCfg.id}`, {
+      await apiRequest(`/api/ai/providers/${editingProvider.id}`, {
         method: 'PATCH',
         body: JSON.stringify({
-          model: geminiCfg.model,
-          daily_token_limit: Number(geminiCfg.daily_token_limit),
-          monthly_budget_brl: Number(geminiCfg.monthly_budget_brl),
-          thinking_level: geminiCfg.thinking_level,
+          model: editingProvider.model,
+          is_active: editingProvider.is_active,
+          max_tokens: Number(editingProvider.max_tokens),
+          daily_token_limit: Number(editingProvider.daily_token_limit),
+          monthly_budget_brl: Number(editingProvider.monthly_budget_brl),
+          thinking_level: editingProvider.thinking_level,
         }),
       });
-      setFeedback('Modelo e limites do Google Gemini salvos.');
+      setFeedback(`Modelo e limites de ${PROVIDER_SHORT_LABELS[editingProvider.provider]} salvos.`);
       loadData();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Erro ao salvar limites.');
+      setError(err instanceof Error ? err.message : 'Erro ao salvar configuração do provedor.');
+    } finally {
+      setSavingProvider(false);
     }
   };
 
@@ -177,23 +239,39 @@ export const AiCenterView: React.FC = () => {
   const handleExecute = async () => {
     setError(null);
     setResultText(null);
+    setResultMeta(null);
     setToolsUsed([]);
     setExecuting(true);
     try {
-      const res = await apiRequest<{ text: string; tools_called?: ToolCallRecord[] }>('/api/ai/execute', {
+      const res = await apiRequest<{
+        text: string;
+        provider?: string;
+        model?: string;
+        fallback_used?: boolean;
+        tools_called?: ToolCallRecord[];
+      }>('/api/ai/execute', {
         method: 'POST',
         body: JSON.stringify({
           task_type: taskType,
           prompt,
-          enable_tools: enableTools,
+          provider: execProvider,
+          ...(execProvider !== 'auto' && execModel.trim() ? { model: execModel.trim() } : {}),
+          enable_tools: execProvider === 'gemini' || execProvider === 'auto' ? enableTools : false,
           ...(selectedLeadId ? { lead_id: selectedLeadId } : {}),
         }),
       });
       setResultText(res.text);
+      if (res.provider && res.model) {
+        setResultMeta({
+          provider: res.provider,
+          model: res.model,
+          fallback_used: res.fallback_used,
+        });
+      }
       setToolsUsed(res.tools_called || []);
       loadData();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Falha na execução do Gemini.');
+      setError(err instanceof Error ? err.message : 'Falha na execução do modelo de IA.');
       loadData();
     } finally {
       setExecuting(false);
@@ -216,15 +294,17 @@ export const AiCenterView: React.FC = () => {
     loadData();
   };
 
+  const configuredProvidersCount = (dash?.providers_status || []).filter((p) => p.configured).length;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div className="space-y-1">
           <h1 className="font-display text-2xl font-semibold tracking-tight text-white">
-            Central de IA — Google Gemini
+            Central de IA — Múltiplos Provedores
           </h1>
           <p className="text-sm text-slate-400">
-            Cérebro único da plataforma (Anthropic removida), com 16 ferramentas Function Calling, workers Cloud Run e agendamentos em America/Sao_Paulo.
+            Execute workers e prompts com Google Gemini, NVIDIA NIM (Llama, DeepSeek, Qwen) ou GLM Z.AI, com fallback automático e agendamentos em America/Sao_Paulo.
           </p>
         </div>
 
@@ -248,11 +328,23 @@ export const AiCenterView: React.FC = () => {
             className="h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.10] text-xs text-slate-200"
           >
             <option value="qualification">Worker: Qualificação</option>
-            <option value="prospecting">Worker: Prospecção Tavily</option>
+            <option value="prospecting">Worker: Prospecção</option>
             <option value="demos">Worker: Demonstrações</option>
             <option value="sales_whatsapp">Worker: WhatsApp</option>
             <option value="follow_ups">Worker: Follow-ups</option>
             <option value="reports">Worker: Relatórios</option>
+          </select>
+
+          <select
+            value={workerProvider}
+            onChange={(e) => setWorkerProvider(e.target.value as ProviderSelection)}
+            className="h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.10] text-xs text-slate-200"
+            aria-label="Provedor de IA para o worker"
+          >
+            <option value="auto">IA: Automático</option>
+            <option value="gemini">IA: Gemini</option>
+            <option value="nvidia">IA: NVIDIA NIM</option>
+            <option value="zai">IA: GLM Z.AI</option>
           </select>
 
           <button
@@ -279,13 +371,43 @@ export const AiCenterView: React.FC = () => {
       {error && <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg p-3">{error}</div>}
       {feedback && <div className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg p-3">{feedback}</div>}
 
+      {/* Status dos provedores integrados */}
+      {dash?.providers_status && dash.providers_status.length > 0 && (
+        <section className="grid sm:grid-cols-3 gap-3">
+          {dash.providers_status.map((ps) => (
+            <button
+              key={ps.id}
+              type="button"
+              onClick={() => {
+                setEditingProviderId(ps.id);
+                setTab('overview');
+              }}
+              className={`text-left p-4 rounded-xl bg-[#0E1117] border transition-colors cursor-pointer space-y-1.5 ${
+                editingProvider?.id === ps.id ? 'border-[#4F6BFF]/70' : 'border-white/[0.07] hover:border-white/[0.14]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-white">{ps.label}</span>
+                <span
+                  className={`text-[11px] font-medium ${
+                    !ps.is_active ? 'text-slate-400' : ps.configured ? 'text-emerald-400' : 'text-amber-300'
+                  }`}
+                >
+                  {!ps.is_active ? 'Inativo' : ps.configured ? 'Conectado' : 'Chave pendente'}
+                </span>
+              </div>
+              <div className="text-[11px] font-mono text-slate-400 truncate">{ps.model}</div>
+            </button>
+          ))}
+        </section>
+      )}
+
       {/* Painel de métricas reais */}
       {dash && (
         <section className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-3">
           {[
             { label: 'Estado do agente', value: dash.agent_active ? 'Ativo' : 'Pausado', accent: dash.agent_active ? 'text-emerald-400' : 'text-amber-300' },
-            { label: 'Modelo Gemini', value: dash.model, accent: 'text-white font-mono text-xs' },
-            { label: 'Status da API', value: dash.gemini_configured ? 'Conectada' : 'Chave pendente', accent: dash.gemini_configured ? 'text-emerald-400' : 'text-rose-300' },
+            { label: 'Provedores conectados', value: `${configuredProvidersCount} / ${(dash.providers_status || []).length || 3}`, accent: configuredProvidersCount > 0 ? 'text-emerald-400' : 'text-rose-300' },
             { label: 'Última execução', value: dash.last_execution_at ? formatDateBR(dash.last_execution_at, true) : 'Nenhuma', accent: 'text-slate-200 font-mono text-xs' },
             { label: 'Próxima rotina', value: dash.next_execution_label || 'Pausado', accent: 'text-slate-200 font-mono text-xs' },
             { label: 'Handoffs abertos', value: String(dash.open_handoffs), accent: dash.open_handoffs > 0 ? 'text-amber-300' : 'text-white' },
@@ -294,7 +416,8 @@ export const AiCenterView: React.FC = () => {
             { label: 'Leads / Conversas', value: `${dash.metrics.leads_researched} / ${dash.metrics.conversations_handled}`, accent: 'text-white' },
             { label: 'Msgs / Propostas', value: `${dash.metrics.messages_sent} / ${dash.metrics.proposals_generated}`, accent: 'text-white' },
             { label: 'Vendas pagas', value: String(dash.metrics.completed_sales), accent: 'text-emerald-400' },
-            { label: 'Tokens / Custo est.', value: `${dash.metrics.tokens_estimated_total.toLocaleString('pt-BR')} · ${formatBRL(dash.metrics.estimated_cost_brl)}`, accent: 'text-slate-200 text-xs' },
+            { label: 'Tokens est.', value: dash.metrics.tokens_estimated_total.toLocaleString('pt-BR'), accent: 'text-slate-200 text-xs' },
+            { label: 'Custo estimado', value: formatBRL(dash.metrics.estimated_cost_brl), accent: 'text-slate-200 text-xs' },
           ].map((k) => (
             <div key={k.label} className="p-4 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-1.5">
               <div className="text-[11px] text-slate-500">{k.label}</div>
@@ -307,7 +430,7 @@ export const AiCenterView: React.FC = () => {
       {/* Abas */}
       <div className="inline-flex p-1 rounded-lg bg-[#0E1117] border border-white/[0.07]">
         {[
-          { id: 'overview', label: 'Execução e regras', icon: BrainCircuit },
+          { id: 'overview', label: 'Execução e modelos', icon: BrainCircuit },
           { id: 'schedules', label: 'Horários (Cloud Scheduler)', icon: CalendarClock },
           { id: 'logs', label: 'Histórico e logs', icon: Activity },
         ].map((item) => {
@@ -331,20 +454,58 @@ export const AiCenterView: React.FC = () => {
       {tab === 'overview' && (
         <div className="grid lg:grid-cols-12 gap-6">
           <section className="lg:col-span-7 space-y-6">
-            {/* Console de teste real com Function Calling */}
+            {/* Console de teste real multi-provedor */}
             <div className="p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Wrench className="w-4 h-4 text-[#6D85FF]" />
-                  <h2 className="font-display text-base font-semibold text-white">Executar agente Gemini com ferramentas</h2>
+                  <h2 className="font-display text-base font-semibold text-white">Executar agente de IA</h2>
                 </div>
-                <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-                  <input type="checkbox" checked={enableTools} onChange={(e) => setEnableTools(e.target.checked)} />
-                  Function Calling (16 tools)
-                </label>
+                {(execProvider === 'gemini' || execProvider === 'auto') && (
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+                    <input type="checkbox" checked={enableTools} onChange={(e) => setEnableTools(e.target.checked)} />
+                    Function Calling (16 tools)
+                  </label>
+                )}
               </div>
 
               <div className="grid sm:grid-cols-2 gap-3">
+                <select
+                  value={execProvider}
+                  onChange={(e) => {
+                    const next = e.target.value as ProviderSelection;
+                    setExecProvider(next);
+                    setExecModel('');
+                  }}
+                  className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white"
+                >
+                  <option value="auto">Provedor: Automático (com fallback)</option>
+                  <option value="gemini">Google Gemini (Function Calling)</option>
+                  <option value="nvidia">NVIDIA NIM (Llama / DeepSeek / Qwen)</option>
+                  <option value="zai">GLM Z.AI</option>
+                </select>
+
+                <select
+                  value={selectedExecProviderCfg ? execModel || selectedExecProviderCfg.model : ''}
+                  disabled={!selectedExecProviderCfg}
+                  onChange={(e) => setExecModel(e.target.value)}
+                  className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs font-mono text-white disabled:opacity-50"
+                >
+                  {!selectedExecProviderCfg ? (
+                    <option value="">Modelo automático do provedor ativo</option>
+                  ) : (
+                    <>
+                      {Array.from(
+                        new Set([selectedExecProviderCfg.model, ...(selectedExecProviderCfg.model_presets || [])]),
+                      ).map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </>
+                  )}
+                </select>
+
                 <select value={taskType} onChange={(e) => setTaskType(e.target.value)} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white">
                   <option value="teste_ferramentas">Teste de Function Calling</option>
                   <option value="analisar_empresa">Analisar empresa</option>
@@ -353,6 +514,7 @@ export const AiCenterView: React.FC = () => {
                   <option value="elaborar_proposta">Elaborar proposta</option>
                   <option value="relatorio_executivo">Gerar relatório</option>
                 </select>
+
                 <select value={selectedLeadId} onChange={(e) => setSelectedLeadId(e.target.value)} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white">
                   <option value="">Sem lead vinculado</option>
                   {leads.map((l) => (
@@ -368,9 +530,9 @@ export const AiCenterView: React.FC = () => {
                 className="w-full p-3.5 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white focus:outline-none focus:border-[#4F6BFF]"
               />
 
-              <div className="flex items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center justify-between gap-4">
                 <span className="text-[11px] text-slate-500">
-                  A chave permanece apenas no servidor (Settings &gt; Secrets).
+                  As chaves permanecem apenas no servidor (Configurações &gt; Variáveis).
                 </span>
                 <button
                   type="button"
@@ -379,13 +541,13 @@ export const AiCenterView: React.FC = () => {
                   className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  {executing ? 'Executando...' : 'Executar Gemini'}
+                  {executing ? 'Executando...' : `Executar ${execProvider === 'auto' ? 'IA' : PROVIDER_SHORT_LABELS[execProvider]}`}
                 </button>
               </div>
 
               {toolsUsed.length > 0 && (
                 <div className="p-3 rounded-lg bg-[#08090C] border border-white/[0.06] space-y-1.5">
-                  <div className="text-[11px] font-semibold text-slate-300">Ferramentas acionadas pelo Gemini</div>
+                  <div className="text-[11px] font-semibold text-slate-300">Ferramentas acionadas</div>
                   {toolsUsed.map((t, idx) => (
                     <div key={idx} className="text-[11px] font-mono text-slate-400 flex justify-between gap-2">
                       <span className={t.ok ? 'text-emerald-400' : 'text-rose-400'}>{t.name}</span>
@@ -396,30 +558,103 @@ export const AiCenterView: React.FC = () => {
               )}
 
               {resultText && (
-                <div className="p-4 rounded-lg bg-[#08090C] border border-white/[0.08] text-sm text-slate-200 whitespace-pre-wrap leading-relaxed">
-                  {resultText}
+                <div className="p-4 rounded-lg bg-[#08090C] border border-white/[0.08] space-y-2">
+                  {resultMeta && (
+                    <div className="text-[11px] font-mono text-slate-400">
+                      Resposta gerada por <span className="text-[#8FA3FF]">{resultMeta.provider.toUpperCase()}</span> · {resultMeta.model}
+                      {resultMeta.fallback_used ? ' (fallback automático)' : ''}
+                    </div>
+                  )}
+                  <div className="text-sm text-slate-200 whitespace-pre-wrap leading-relaxed">{resultText}</div>
                 </div>
               )}
             </div>
 
-            {/* Configuração de modelo e limites Gemini */}
-            {geminiCfg && (
-              <form onSubmit={handleSaveGeminiConfig} className="p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4">
-                <h2 className="font-display text-base font-semibold text-white">Modelo e limites de execução</h2>
+            {/* Configuração dos modelos e limites por provedor */}
+            {editingProvider && (
+              <form onSubmit={handleSaveProviderConfig} className="p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <h2 className="font-display text-base font-semibold text-white">Modelos e limites de execução</h2>
+                  <div className="inline-flex p-1 rounded-lg bg-[#08090C] border border-white/[0.07]">
+                    {providers.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => setEditingProviderId(p.id)}
+                        className={`px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer ${
+                          editingProvider.id === p.id ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {PROVIDER_SHORT_LABELS[p.provider]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-400">
+                    Variável no servidor:{' '}
+                    <span className="font-mono text-slate-200">{PROVIDER_ENV_HINTS[editingProvider.provider]}</span> ·{' '}
+                    <span className={editingProvider.configured_on_server ? 'text-emerald-400' : 'text-amber-300'}>
+                      {editingProvider.configured_on_server ? 'Chave configurada' : 'Chave pendente'}
+                    </span>
+                  </span>
+                  <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editingProvider.is_active}
+                      onChange={(e) => updateEditingProviderField('is_active', e.target.checked)}
+                    />
+                    Ativo para fallback e workers
+                  </label>
+                </div>
+
                 <div className="grid sm:grid-cols-2 gap-3 text-xs">
                   <div className="space-y-1">
-                    <label className="text-slate-400">Modelo Gemini (configurável)</label>
-                    <input
-                      value={geminiCfg.model}
-                      onChange={(e) => setGeminiCfg({ ...geminiCfg, model: e.target.value })}
+                    <label className="text-slate-400">Modelo sugerido</label>
+                    <select
+                      value={(editingProvider.model_presets || []).includes(editingProvider.model) ? editingProvider.model : '__custom__'}
+                      onChange={(e) => {
+                        if (e.target.value !== '__custom__') {
+                          updateEditingProviderField('model', e.target.value);
+                        }
+                      }}
                       className="w-full h-9 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono text-white"
+                    >
+                      {(editingProvider.model_presets || []).map((preset) => (
+                        <option key={preset} value={preset}>
+                          {preset}
+                        </option>
+                      ))}
+                      <option value="__custom__">Personalizado</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-slate-400">Identificador do modelo</label>
+                    <input
+                      value={editingProvider.model}
+                      onChange={(e) => updateEditingProviderField('model', e.target.value)}
+                      className="w-full h-9 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono text-white"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-slate-400">Máximo de tokens por resposta</label>
+                    <input
+                      type="number"
+                      min={128}
+                      max={8192}
+                      value={editingProvider.max_tokens}
+                      onChange={(e) => updateEditingProviderField('max_tokens', Number(e.target.value))}
+                      className="w-full h-9 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono tabular-nums text-white"
                     />
                   </div>
                   <div className="space-y-1">
                     <label className="text-slate-400">Nível de raciocínio</label>
                     <select
-                      value={geminiCfg.thinking_level}
-                      onChange={(e) => setGeminiCfg({ ...geminiCfg, thinking_level: e.target.value as AiProviderConfig['thinking_level'] })}
+                      value={editingProvider.thinking_level}
+                      onChange={(e) =>
+                        updateEditingProviderField('thinking_level', e.target.value as AiProviderConfig['thinking_level'])
+                      }
                       className="w-full h-9 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-white"
                     >
                       <option value="minimal">Mínimo</option>
@@ -432,8 +667,8 @@ export const AiCenterView: React.FC = () => {
                     <label className="text-slate-400">Limite diário de tokens</label>
                     <input
                       type="number"
-                      value={geminiCfg.daily_token_limit}
-                      onChange={(e) => setGeminiCfg({ ...geminiCfg, daily_token_limit: Number(e.target.value) })}
+                      value={editingProvider.daily_token_limit}
+                      onChange={(e) => updateEditingProviderField('daily_token_limit', Number(e.target.value))}
                       className="w-full h-9 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono tabular-nums text-white"
                     />
                   </div>
@@ -441,15 +676,19 @@ export const AiCenterView: React.FC = () => {
                     <label className="text-slate-400">Teto mensal estimado (R$)</label>
                     <input
                       type="number"
-                      value={geminiCfg.monthly_budget_brl}
-                      onChange={(e) => setGeminiCfg({ ...geminiCfg, monthly_budget_brl: Number(e.target.value) })}
+                      value={editingProvider.monthly_budget_brl}
+                      onChange={(e) => updateEditingProviderField('monthly_budget_brl', Number(e.target.value))}
                       className="w-full h-9 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono tabular-nums text-white"
                     />
                   </div>
                 </div>
-                <button type="submit" className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-white/[0.06] hover:bg-[#4F6BFF] text-xs font-medium text-white cursor-pointer">
+                <button
+                  type="submit"
+                  disabled={savingProvider}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-white/[0.06] hover:bg-[#4F6BFF] disabled:opacity-60 text-xs font-medium text-white cursor-pointer"
+                >
                   <Save className="w-3.5 h-3.5" />
-                  Salvar limites Gemini
+                  {savingProvider ? 'Salvando...' : `Salvar ${PROVIDER_SHORT_LABELS[editingProvider.provider]}`}
                 </button>
               </form>
             )}
@@ -554,13 +793,14 @@ export const AiCenterView: React.FC = () => {
       {tab === 'logs' && dash && (
         <div className="grid lg:grid-cols-12 gap-6">
           <section className="lg:col-span-7 p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4">
-            <h2 className="font-display text-base font-semibold text-white">Execuções Gemini recentes</h2>
+            <h2 className="font-display text-base font-semibold text-white">Execuções de IA recentes</h2>
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="text-left text-slate-500 border-b border-white/[0.06]">
                     <th className="pb-2">Data</th>
                     <th className="pb-2">Worker · Tarefa</th>
+                    <th className="pb-2">Provedor / Modelo</th>
                     <th className="pb-2">Tools</th>
                     <th className="pb-2">Status</th>
                     <th className="pb-2 text-right">Custo est.</th>
@@ -568,12 +808,15 @@ export const AiCenterView: React.FC = () => {
                 </thead>
                 <tbody className="divide-y divide-white/[0.05]">
                   {dash.executions.length === 0 ? (
-                    <tr><td colSpan={5} className="py-6 text-center text-slate-500">Nenhuma execução registrada ainda.</td></tr>
+                    <tr><td colSpan={6} className="py-6 text-center text-slate-500">Nenhuma execução registrada ainda.</td></tr>
                   ) : (
                     dash.executions.map((ex) => (
                       <tr key={ex.id}>
                         <td className="py-2.5 font-mono text-slate-400">{formatDateBR(ex.created_at, true)}</td>
                         <td className="py-2.5 text-slate-200">{ex.worker_name} · {ex.task_type}</td>
+                        <td className="py-2.5 font-mono text-slate-400">
+                          {(ex.provider || 'gemini').toUpperCase()} · {ex.model}
+                        </td>
                         <td className="py-2.5 font-mono text-slate-400">{ex.tools_called.length}</td>
                         <td className={`py-2.5 ${ex.status === 'sucesso' ? 'text-emerald-400' : 'text-rose-400'}`}>{ex.status}</td>
                         <td className="py-2.5 text-right font-mono tabular-nums text-slate-200">{formatBRL(ex.estimated_cost_brl)}</td>

@@ -327,7 +327,7 @@ function buildInitialDb(): AgencyDatabase {
         entity_type: 'system',
         entity_id: null,
         action: 'inicializacao',
-        description: 'Plataforma Agência Digital IA pronta para uso com catálogo de 16 nichos e migrations Supabase geradas.',
+        description: 'Plataforma Agência Digital IA pronta para uso com catálogo de 17 nichos e migrations Supabase geradas.',
         actor: 'Sistema',
         created_at: new Date().toISOString(),
       },
@@ -381,16 +381,37 @@ export function loadDb(): AgencyDatabase {
       if (!parsed.ai_agent_logs) parsed.ai_agent_logs = [];
       if (!parsed.runtime_env) parsed.runtime_env = {};
       if (!parsed.revoked_sessions) parsed.revoked_sessions = [];
-      // Remove configurações operacionais da Anthropic/provedores antigos mantendo logs históricos
-      const geminiOnly = (parsed.ai_providers || []).filter((p) => p.provider === 'gemini');
-      parsed.ai_providers = geminiOnly.length > 0 ? geminiOnly.map((p) => ({ ...p, is_active: true })) : buildSeedProviders();
+      // Garante presença de todos os provedores de IA integrados (Gemini, NVIDIA NIM e GLM Z.AI)
+      const seedProviders = buildSeedProviders();
+      const allowedProviderIds = new Set(['gemini', 'nvidia', 'zai']);
+      const existingProviders = (parsed.ai_providers || []).filter((p) => allowedProviderIds.has(p.provider));
+      for (const sp of seedProviders) {
+        if (!existingProviders.some((p) => p.provider === sp.provider)) {
+          existingProviders.push(sp);
+        }
+      }
+      parsed.ai_providers = existingProviders;
+      // Garante presença do novo template padrão de Roupas e acessórios sem sobrescrever edições existentes
+      const seedTemplates = buildSeedTemplates();
+      const fashionTemplate = seedTemplates.find((t) => t.id === 'tpl-roupas-acessorios');
+      if (fashionTemplate && !(parsed.templates || []).some((t) => t.id === fashionTemplate.id)) {
+        parsed.templates = [...(parsed.templates || []), fashionTemplate];
+      }
+      // Remove apenas conversas/mensagens de exemplo legadas (sem tocar em registros reais)
+      const seedConvIds = new Set(['conv-301', 'conv-302', 'conv-303']);
+      const seedMsgIds = new Set(['msg-1', 'msg-2', 'msg-3']);
       // Normaliza company_id nas conversas existentes
-      parsed.conversations = (parsed.conversations || []).map((c) => ({
-        ...c,
-        company_id: c.company_id || DEFAULT_COMPANY_ID,
-        agent_enabled: c.agent_enabled ?? (c.status === 'ia_ativa'),
-        auto_messages_paused: c.auto_messages_paused ?? false,
-      }));
+      parsed.conversations = (parsed.conversations || [])
+        .filter((c) => !seedConvIds.has(c.id))
+        .map((c) => ({
+          ...c,
+          company_id: c.company_id || DEFAULT_COMPANY_ID,
+          agent_enabled: c.agent_enabled ?? (c.status === 'ia_ativa'),
+          auto_messages_paused: c.auto_messages_paused ?? false,
+        }));
+      parsed.messages = (parsed.messages || []).filter(
+        (m) => !seedMsgIds.has(m.id) && !seedConvIds.has(m.conversation_id),
+      );
       memoryDb = parsed;
       return memoryDb;
     }

@@ -140,27 +140,36 @@ function extractCepFallback(text: string): string {
   return match ? match[0] : '';
 }
 
+function isFashionNiche(niche: string): boolean {
+  const n = niche.toLowerCase();
+  return n.includes('roupa') || n.includes('acessór') || n.includes('acessor') || n.includes('moda') || n.includes('boutique');
+}
+
 export function buildNicheQueries(params: TavilySearchParams): string[] {
   const stateName = STATE_NAMES[params.state.toUpperCase()] || params.state;
   const baseNiche = params.niche.trim().toLowerCase();
+  const fashion = isFashionNiche(baseNiche);
+  const queryNiche = fashion ? 'loja de roupas moda acessórios boutique' : baseNiche;
   const sub = params.subcategory.trim();
   const kw = params.keywords.trim();
   const location = `${params.city.trim()} ${stateName}`;
 
-  const q1Parts = [baseNiche, sub, 'em', location, 'telefone contato', kw].filter(Boolean);
+  const q1Parts = [queryNiche, sub, 'em', location, 'telefone contato', kw].filter(Boolean);
   const segTerms = params.segment === 'food'
     ? (kw.toLowerCase().includes('delivery') ? 'WhatsApp' : 'WhatsApp delivery')
-    : 'WhatsApp agendamento';
-  const q2Parts = [baseNiche, location, segTerms, kw].filter(Boolean);
+    : fashion
+      ? 'WhatsApp catálogo instagram'
+      : 'WhatsApp agendamento';
+  const q2Parts = [fashion ? 'loja de roupas e acessórios' : baseNiche, location, segTerms, kw].filter(Boolean);
 
   const queries = [q1Parts.join(' '), q2Parts.join(' ')];
 
   if (params.require_instagram) {
-    queries.push(`site:instagram.com "${params.city.trim()}" "${baseNiche}" ${kw}`.trim());
+    queries.push(`site:instagram.com "${params.city.trim()}" "${fashion ? 'loja de roupas' : baseNiche}" ${kw}`.trim());
   } else if (params.require_website) {
-    queries.push(`"${baseNiche}" "${params.city.trim()}" "${params.state.toUpperCase()}" site oficial ${kw}`.trim());
+    queries.push(`"${fashion ? 'loja de roupas' : baseNiche}" "${params.city.trim()}" "${params.state.toUpperCase()}" site oficial ${kw}`.trim());
   } else {
-    queries.push(`"${baseNiche}" "${params.city.trim()}" ${stateName} endereço telefone`.trim());
+    queries.push(`"${fashion ? 'loja de roupas' : baseNiche}" "${params.city.trim()}" ${stateName} endereço telefone`.trim());
   }
 
   // Deduplica variações mantendo no máximo 3 chamadas por job para preservar créditos
@@ -175,28 +184,34 @@ export function buildDetailedProspectingQueries(params: TavilySearchParams): str
   const uf = params.state.toUpperCase();
   const stateName = STATE_NAMES[uf] || uf;
   const baseNiche = params.niche.trim().toLowerCase();
+  const fashion = isFashionNiche(baseNiche);
+  const queryNiche = fashion ? 'loja de roupas moda acessórios' : baseNiche;
   const city = params.city.trim();
   const sub = params.subcategory.trim();
   const kw = params.keywords.trim();
 
   const queries: string[] = [
-    [baseNiche, sub, 'em', city, stateName, 'telefone contato', kw].filter(Boolean).join(' '),
-    [baseNiche, city, uf, 'CNPJ endereço telefone', kw].filter(Boolean).join(' '),
+    [queryNiche, sub, 'em', city, stateName, 'telefone contato', kw].filter(Boolean).join(' '),
+    [fashion ? 'boutique loja de roupas' : baseNiche, city, uf, 'CNPJ endereço telefone', kw].filter(Boolean).join(' '),
     [
-      baseNiche,
+      fashion ? 'loja de roupas e acessórios' : baseNiche,
       city,
       uf,
-      params.segment === 'food' ? 'whatsapp delivery cardápio' : 'whatsapp agendamento horário',
+      params.segment === 'food'
+        ? 'whatsapp delivery cardápio'
+        : fashion
+          ? 'whatsapp catálogo coleção'
+          : 'whatsapp agendamento horário',
       kw,
     ].filter(Boolean).join(' '),
   ];
 
   if (params.search_depth === 'advanced') {
-    queries.push([baseNiche, city, uf, 'lista empresas ativos', sub, kw].filter(Boolean).join(' '));
+    queries.push([queryNiche, city, uf, 'lista empresas ativos', sub, kw].filter(Boolean).join(' '));
     queries.push(
       params.require_instagram
-        ? `instagram ${baseNiche} ${city} ${uf} ${kw}`.trim()
-        : `${baseNiche} ${city} ${stateName} instagram whatsapp`.trim(),
+        ? `instagram ${fashion ? 'loja de roupas moda' : baseNiche} ${city} ${uf} ${kw}`.trim()
+        : `${queryNiche} ${city} ${stateName} instagram whatsapp`.trim(),
     );
   }
 

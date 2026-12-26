@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { AutomationTask } from '../src/types/domain.ts';
 import { DEFAULT_COMPANY_ID, computeOpportunityScore, loadDb, logActivity, persistDb } from './store.ts';
-import { GeminiService } from './geminiService.ts';
+import { executeAiRequest, hasAnyConfiguredAiProvider, isProviderConfigured, type AiProviderSelection } from './aiProvider.ts';
 import { enqueueZaiJob } from './zaiService.ts';
 import { sendWhatsAppMessage } from './whatsappService.ts';
 
@@ -57,6 +57,7 @@ export async function runWorkerCycle(
   worker: WorkerServiceName,
   companyId: string = DEFAULT_COMPANY_ID,
   actor = 'Cloud Run Worker',
+  provider: AiProviderSelection = 'auto',
 ): Promise<{ worker: WorkerServiceName; status: string; summary: string; details: Record<string, unknown> }> {
   if (activeWorkers.has(`${companyId}:${worker}`)) {
     return {
@@ -125,6 +126,31 @@ export async function runWorkerCycle(
         }
         summary = `${updated} leads reavaliados e pontuados.`;
         details.updated_leads = updated;
+        const canUseAi = provider === 'auto' ? hasAnyConfiguredAiProvider() : isProviderConfigured(provider);
+        if (canUseAi && activeLeads.length > 0) {
+          const topLeads = [...activeLeads]
+            .sort((a, b) => b.opportunity_score - a.opportunity_score)
+            .slice(0, 5)
+            .map((l) => `${l.company_name} (${l.niche}, ${l.city}/${l.state}, score ${l.opportunity_score})`)
+            .join('; ');
+          try {
+            const aiRes = await executeAiRequest({
+              companyId,
+              provider,
+              workerName: 'qualification',
+              taskType: 'qualificacao_lote',
+              prompt: `Analise brevemente os 5 leads mais promissores abaixo e sugira 1 prioridade de abordagem para cada (máx. 6 linhas): ${topLeads}`,
+              enableTools: false,
+              actor,
+            });
+            summary = `${updated} leads pontuados + análise gerada via ${aiRes.provider.toUpperCase()} (${aiRes.model}).`;
+            details.provider = aiRes.provider;
+            details.model = aiRes.model;
+            details.ai_summary = aiRes.text;
+          } catch (err) {
+            details.ai_warning = err instanceof Error ? err.message : String(err);
+          }
+        }
         const sched = (db.ai_agent_schedules || []).find((s) => s.worker_service === 'qualification');
         if (sched) sched.last_run_at = now;
         break;
@@ -204,20 +230,25 @@ export async function runWorkerCycle(
       }
 
       case 'reports': {
-        if (GeminiService.isConfigured()) {
+        const canUseAi = provider === 'auto' ? hasAnyConfiguredAiProvider() : isProviderConfigured(provider);
+        if (canUseAi) {
           const activeLeads = db.leads.filter((l) => !l.deleted_at).length;
           const paidRevenue = db.orders.filter((o) => o.status === 'pago').reduce((s, o) => s + o.amount, 0);
-          const aiReport = await GeminiService.run({
+          const aiReport = await executeAiRequest({
             companyId,
+            provider,
             workerName: 'reports',
             taskType: 'relatorio_executivo_agendado',
             prompt: `Gere um resumo executivo curto (máx. 5 linhas) com base nos números REAIS: ${activeLeads} leads ativos, ${db.demonstrations.length} demonstrações, ${db.conversations.length} conversas, ${db.proposals.length} propostas e R$ ${paidRevenue.toFixed(2)} pagos.`,
             enableTools: false,
+            actor,
           });
-          summary = 'Relatório diário gerado pelo Gemini com dados reais.';
+          summary = `Relatório diário gerado via ${aiReport.provider.toUpperCase()} (${aiReport.model}) com dados reais.`;
+          details.provider = aiReport.provider;
+          details.model = aiReport.model;
           details.report_preview = aiReport.text;
         } else {
-          summary = 'Relatório diário estrutural registrado (GEMINI_API_KEY ausente para síntese textual).';
+          summary = 'Relatório diário estrutural registrado (configure GEMINI_API_KEY, NVIDIA_API_KEY ou ZAI_API_KEY para síntese textual).';
         }
         const sched = (db.ai_agent_schedules || []).find((s) => s.worker_service === 'reports');
         if (sched) sched.last_run_at = now;

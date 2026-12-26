@@ -20,6 +20,14 @@ import {
   syncBridgesWithAbly,
   verifyBridgeWebhookAuth,
 } from './whatsappBridgeService.ts';
+import {
+  filterMessagesByConversation,
+  findConversationById,
+  isSameCompanyId,
+  isSameWhatsAppPhone,
+} from './whatsappBridgeDb.ts';
+import { buildSeedConversations } from './seedData.ts';
+import { toUuid } from './supabaseSync.ts';
 
 const DATA_FILE = path.resolve(process.cwd(), '.data', 'agency_db.json');
 
@@ -697,7 +705,33 @@ async function runTests(): Promise<void> {
     assert.equal(syncErrSend.command!.status, 'falha', 'Teste 16h: syncBridgesWithAbly deve priorizar msg.name=message_error sobre data.type');
     assert.equal(syncErrSend.command!.error_message, 'bad-request');
 
-    console.log('16/16 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
+    // 17. Remoção de conversas teste + persistência de histórico + matching UUID/9º dígito BR
+    const seedCheck = buildSeedConversations();
+    assert.equal(seedCheck.conversations.length, 0, 'Teste 17a: buildSeedConversations não deve recriar conversas de teste');
+    assert.equal(seedCheck.messages.length, 0, 'Teste 17b: buildSeedConversations não deve recriar mensagens de teste');
+    assert.equal(isSameCompanyId(companyId, toUuid(companyId)), true, 'Teste 17c: isSameCompanyId deve equiparar ID local e UUID');
+    assert.equal(isSameWhatsAppPhone('5586988744768', '558688744768'), true, 'Teste 17d: isSameWhatsAppPhone deve unir variação do 9º dígito BR');
+    assert.equal(isSameWhatsAppPhone('5586988744768', '5586999999999'), false, 'Teste 17e: Números distintos não devem colidir');
+
+    const persistedDirect = await sendMessageViaBridge(
+      {
+        companyId,
+        bridgeId: 'empresa-principal',
+        toPhone: '5586988123456',
+        text: 'Mensagem persistida em nova conversa',
+        senderType: 'human',
+        authorizeContact: true,
+      },
+      mockAblyFetchOk,
+    );
+    assert.equal(persistedDirect.ok, true);
+    const convUuid = toUuid(persistedDirect.conversation!.id)!;
+    const foundByUuid = findConversationById(loadDb().conversations, toUuid(companyId)!, convUuid);
+    assert.ok(foundByUuid, 'Teste 17f: Conversa recém-criada deve ser encontrada via UUID');
+    const msgsByUuid = filterMessagesByConversation(loadDb().messages, convUuid);
+    assert.ok(msgsByUuid.some((m) => m.body === 'Mensagem persistida em nova conversa'), 'Teste 17g: Mensagem enviada deve persistir vinculada à conversa');
+
+    console.log('17/17 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
   } finally {
     // Restaura estado original em disco e variáveis de ambiente sem deixar resíduos de teste
     for (const [k, v] of Object.entries(savedEnv)) {

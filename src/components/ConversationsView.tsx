@@ -125,8 +125,42 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
   const [activeProposal, setActiveProposal] = useState<Proposal | null>(null);
   const [followUps, setFollowUps] = useState<SalesFollowUp[]>([]);
   const conversationsRef = useRef<Conversation[]>([]);
+  const recentLocalMessagesRef = useRef<Record<string, { message: Message; savedAt: number }[]>>({});
+  const skipNextThreadLoadIdRef = useRef<string | null>(null);
   const listReqSeqRef = useRef(0);
   const threadReqSeqRef = useRef(0);
+
+  const upsertMessageInList = (prev: Message[], msg: Message): Message[] => {
+    const idx = prev.findIndex(
+      (m) =>
+        m.id === msg.id ||
+        (msg.command_id && m.command_id === msg.command_id) ||
+        (msg.external_message_id && m.external_message_id === msg.external_message_id),
+    );
+    const next = idx === -1 ? [...prev, msg] : prev.map((m, i) => (i === idx ? msg : m));
+    return next.sort((a, b) => a.created_at.localeCompare(b.created_at));
+  };
+
+  const rememberLocalMessage = (convId: string, msg: Message) => {
+    const current = recentLocalMessagesRef.current[convId] || [];
+    const filtered = current.filter(
+      (entry) => entry.message.id !== msg.id && Date.now() - entry.savedAt < 30_000,
+    );
+    recentLocalMessagesRef.current[convId] = [...filtered, { message: msg, savedAt: Date.now() }];
+  };
+
+  const mergeWithRecentLocalMessages = (convId: string, incoming: Message[]): Message[] => {
+    const now = Date.now();
+    const recent = (recentLocalMessagesRef.current[convId] || []).filter(
+      (entry) => now - entry.savedAt < 30_000,
+    );
+    recentLocalMessagesRef.current[convId] = recent;
+    let merged = [...incoming];
+    for (const entry of recent) {
+      merged = upsertMessageInList(merged, entry.message);
+    }
+    return merged.sort((a, b) => a.created_at.localeCompare(b.created_at));
+  };
 
   useEffect(() => {
     if (
@@ -358,7 +392,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
           }
         }
         setError((prev) => (prev && /conversa n[ãa]o encontrada/i.test(prev) ? null : prev));
-        setMessages(res.messages);
+        const resolvedConvId = res.conversation?.id || id;
+        setMessages(mergeWithRecentLocalMessages(resolvedConvId, Array.isArray(res.messages) ? res.messages : []));
         setActiveLead(res.lead);
         setActiveDemo(res.demo);
         setActiveProposal(res.proposal);
@@ -463,7 +498,12 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
   }, []);
 
   useEffect(() => {
-    if (activeId) loadThread(activeId);
+    if (!activeId) return;
+    if (skipNextThreadLoadIdRef.current === activeId) {
+      skipNextThreadLoadIdRef.current = null;
+      return;
+    }
+    loadThread(activeId);
   }, [activeId]);
 
   // Atualização em tempo real sem recarregar a página inteira (Inbox e Bridge)
@@ -506,7 +546,12 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
     setFeedback(null);
     setSending(true);
     try {
-      const res = await apiRequest<{ external_api_sent: boolean; warning?: string | null }>(
+      const res = await apiRequest<{
+        message?: Message;
+        conversation?: Conversation;
+        external_api_sent: boolean;
+        warning?: string | null;
+      }>(
         `/api/conversations/${activeId}/messages`,
         {
           method: 'POST',
@@ -522,8 +567,22 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
       setDraft('');
       setMediaUrl('');
       if (res.warning) setFeedback(res.warning);
-      loadThread(activeId);
-      loadList();
+      if (res.message) {
+        rememberLocalMessage(activeId, res.message);
+        setMessages((prev) => upsertMessageInList(prev, res.message!));
+      }
+      if (res.conversation) {
+        setLoadedConversation(res.conversation);
+        setConversations((prev) => {
+          const updated = [res.conversation!, ...prev.filter((c) => c.id !== res.conversation!.id)];
+          conversationsRef.current = updated;
+          return updated;
+        });
+      }
+      window.setTimeout(() => {
+        loadThread(activeId, true);
+        loadList(filter, searchTerm, true);
+      }, 450);
       loadBridges();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Envio bloqueado pelas regras de conformidade.');
@@ -553,6 +612,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
     try {
       const res = await apiRequest<{
         ok: boolean;
+        message?: Message;
         conversation?: Conversation;
         error?: string | null;
       }>('/api/integrations/whatsapp/send', {
@@ -580,14 +640,24 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
       );
       loadBridges();
       if (res.conversation?.id) {
+        const targetConvId = res.conversation.id;
         setLoadedConversation(res.conversation);
         setConversations((prev) => {
-          const updated = [res.conversation!, ...prev.filter((c) => c.id !== res.conversation!.id)];
+          const updated = [res.conversation!, ...prev.filter((c) => c.id !== targetConvId)];
           conversationsRef.current = updated;
           return updated;
         });
-        setActiveId(res.conversation.id);
-        loadThread(res.conversation.id);
+        if (res.message) {
+          rememberLocalMessage(targetConvId, res.message);
+          setMessages((prev) =>
+            activeId === targetConvId ? upsertMessageInList(prev, res.message!) : [res.message!],
+          );
+        }
+        if (activeId !== targetConvId) {
+          skipNextThreadLoadIdRef.current = targetConvId;
+          setActiveId(targetConvId);
+        }
+        loadThread(targetConvId, true);
       }
       loadList(filter, searchTerm, true);
     } catch (err: unknown) {

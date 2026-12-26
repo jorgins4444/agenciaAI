@@ -518,9 +518,11 @@ export interface SalesFollowUp {
   executed_at: string | null;
 }
 
+export type AiProviderId = 'gemini' | 'nvidia' | 'zai';
+
 export interface AiProviderConfig {
   id: string;
-  provider: 'gemini';
+  provider: AiProviderId;
   label: string;
   model: string;
   is_active: boolean;
@@ -529,6 +531,7 @@ export interface AiProviderConfig {
   max_tokens: number;
   thinking_level: 'minimal' | 'low' | 'medium' | 'high';
   configured_on_server?: boolean;
+  model_presets?: string[];
 }
 
 export interface ToolCallRecord {
@@ -543,6 +546,7 @@ export interface AiAgentExecution {
   company_id: string;
   worker_name: string;
   task_type: string;
+  provider?: AiProviderId;
   model: string;
   lead_id: string | null;
   conversation_id: string | null;
