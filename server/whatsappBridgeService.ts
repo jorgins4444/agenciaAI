@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 import {
   DEFAULT_COMPANY_ID,
+  isSupabaseMode,
   loadDb,
   logActivity,
   persistDb,
@@ -27,6 +28,7 @@ import {
   isSameWhatsAppPhone,
   loadBridgesFromSupabase,
   loadCommandsFromSupabase,
+  loadConversationByIdFromSupabase,
   loadWhatsAppInboxFromSupabase,
   persistBridgeRecordToSupabase,
   persistCommandToSupabase,
@@ -131,7 +133,7 @@ export function ensureDefaultBridge(companyId: string): WhatsAppBridge {
   const bridgeId = env.defaultBridgeId || 'empresa-principal';
 
   let existing = db.whatsapp_bridges.find(
-    (b) => b.company_id === companyId && b.bridge_id === bridgeId,
+    (b) => isSameCompanyId(b.company_id, companyId) && b.bridge_id === bridgeId,
   );
   if (!existing) {
     const now = new Date().toISOString();
@@ -164,13 +166,13 @@ export function ensureDefaultBridge(companyId: string): WhatsAppBridge {
 export function listBridges(companyId: string, nowMs = Date.now()): WhatsAppBridge[] {
   const db = loadDb();
   if (!db.whatsapp_bridges) db.whatsapp_bridges = [];
-  const scoped = db.whatsapp_bridges.filter((b) => b.company_id === companyId);
+  const scoped = db.whatsapp_bridges.filter((b) => isSameCompanyId(b.company_id, companyId));
   if (scoped.length === 0) {
     ensureDefaultBridge(companyId);
   }
   let changed = false;
   const list = db.whatsapp_bridges
-    .filter((b) => b.company_id === companyId)
+    .filter((b) => isSameCompanyId(b.company_id, companyId))
     .map((b) => {
       const before = b.status;
       evaluateBridgeExpiration(b, nowMs);
@@ -213,7 +215,7 @@ export function registerOrUpdateBridge(params: {
   const cleanId = params.bridge_id.trim();
 
   const existing = db.whatsapp_bridges.find(
-    (b) => b.company_id === params.companyId && b.bridge_id === cleanId,
+    (b) => isSameCompanyId(b.company_id, params.companyId) && b.bridge_id === cleanId,
   );
   if (existing) {
     if (params.name !== undefined) existing.name = params.name.trim() || existing.name;
@@ -267,7 +269,7 @@ export function deleteBridgeRecord(companyId: string, bridgeId: string): boolean
   if (!db.whatsapp_bridges) return false;
   const before = db.whatsapp_bridges.length;
   db.whatsapp_bridges = db.whatsapp_bridges.filter(
-    (b) => !(b.company_id === companyId && b.bridge_id === bridgeId),
+    (b) => !(isSameCompanyId(b.company_id, companyId) && b.bridge_id === bridgeId),
   );
   if (db.whatsapp_bridges.length === before) return false;
   persistDb();
@@ -480,7 +482,7 @@ export async function dispatchBridgeCommand(
 
   const duplicateCmd = db.whatsapp_commands.find(
     (c) =>
-      c.company_id === params.companyId &&
+      isSameCompanyId(c.company_id, params.companyId) &&
       c.idempotency_key === computedIdemKey &&
       c.status !== 'falha' &&
       c.status !== 'duplicado',
@@ -626,7 +628,7 @@ export async function retryBridgeCommand(
 ) {
   const db = loadDb();
   const cmd = (db.whatsapp_commands || []).find(
-    (c) => c.company_id === companyId && c.command_id === commandId,
+    (c) => isSameCompanyId(c.company_id, companyId) && c.command_id === commandId,
   );
   if (!cmd) return { ok: false, error: 'Comando não encontrado.' };
 
@@ -789,6 +791,58 @@ export async function startOrFindConversation(params: {
         error: 'Não é permitido reabrir conversa: contato em opt-out ou consentimento revogado.',
       };
     }
+    let updatedExisting = false;
+    if (leadRecord && !existing.lead_id) {
+      existing.lead_id = leadRecord.id;
+      if (!existing.lead_name || existing.lead_name.startsWith('+')) {
+        existing.lead_name = leadRecord.company_name;
+      }
+      if (!existing.niche || existing.niche === 'Atendimento WhatsApp' || existing.niche === 'Atendimento direto') {
+        existing.niche = leadRecord.niche || existing.niche;
+      }
+      if (!existing.city && leadRecord.city) existing.city = leadRecord.city;
+      updatedExisting = true;
+    }
+    if (params.authorizeContact && existing.consent_status !== 'autorizado') {
+      const nowAuth = new Date().toISOString();
+      existing.consent_status = 'autorizado';
+      if (existing.status === 'aguardando_autorizacao') {
+        existing.status = 'humano';
+      }
+      existing.updated_at = nowAuth;
+      updatedExisting = true;
+      if (leadRecord && leadRecord.consent_status !== 'autorizado') {
+        leadRecord.consent_status = 'autorizado';
+        leadRecord.consent_origin = 'Autorização confirmada ao abrir conversa';
+        leadRecord.consent_date = nowAuth;
+        leadRecord.updated_at = nowAuth;
+        db.consents.unshift({
+          id: `cns-${crypto.randomUUID().slice(0, 8)}`,
+          lead_id: leadRecord.id,
+          channel: 'whatsapp',
+          status: 'autorizado',
+          origin: 'Painel Conversas / WhatsApp',
+          evidence_note: `Autorizado por ${params.actor || 'Operador'} ao abrir conversa existente`,
+          recorded_at: nowAuth,
+          recorded_by: params.actor || 'Operador',
+        });
+      }
+    }
+    if (updatedExisting) {
+      persistDb();
+      let savedExisting = await persistConversationToSupabase(existing);
+      if (!savedExisting) {
+        savedExisting = await persistConversationToSupabase(existing);
+      }
+      if (isSupabaseMode() && !savedExisting) {
+        return {
+          ok: false,
+          statusCode: 503,
+          error: 'Não foi possível atualizar a conversa no banco de dados. Tente novamente.',
+        };
+      }
+      invalidateWhatsAppInboxCache(params.companyId);
+    }
     return { ok: true, statusCode: 200, created: false, conversation: existing };
   }
 
@@ -848,7 +902,19 @@ export async function startOrFindConversation(params: {
   db.conversations.unshift(conv);
   persistDb();
   await persistContactToSupabase(resolvedContact.contact);
-  await persistConversationToSupabase(conv);
+  let persisted = await persistConversationToSupabase(conv);
+  if (!persisted) {
+    persisted = await persistConversationToSupabase(conv);
+  }
+  if (isSupabaseMode() && !persisted) {
+    db.conversations = db.conversations.filter((c) => c.id !== conv.id);
+    persistDb();
+    return {
+      ok: false,
+      statusCode: 503,
+      error: 'Não foi possível salvar a nova conversa no banco de dados. Tente novamente.',
+    };
+  }
   invalidateWhatsAppInboxCache(params.companyId);
 
   logActivity(
@@ -900,7 +966,10 @@ export async function sendMessageViaBridge(
     conv = findConversationById(db.conversations, params.companyId, params.conversationId);
     if (!conv) {
       await loadWhatsAppInboxFromSupabase(params.companyId, true);
-      conv = findConversationById(db.conversations, params.companyId, params.conversationId);
+      conv = findConversationById(loadDb().conversations, params.companyId, params.conversationId);
+    }
+    if (!conv) {
+      conv = await loadConversationByIdFromSupabase(params.companyId, params.conversationId);
     }
     if (!conv) {
       return { ok: false, statusCode: 404, delivery_status: 'bloqueada', error: 'Conversa não encontrada.' };
@@ -1189,6 +1258,16 @@ export async function sendMessageViaBridge(
   };
 
   db.messages.push(msg);
+  if (leadRecord && !conv.lead_id) {
+    conv.lead_id = leadRecord.id;
+    if (!conv.lead_name || conv.lead_name.startsWith('+')) {
+      conv.lead_name = leadRecord.company_name;
+    }
+    if (!conv.niche || conv.niche === 'Atendimento WhatsApp' || conv.niche === 'Atendimento direto') {
+      conv.niche = leadRecord.niche || conv.niche;
+    }
+    if (!conv.city && leadRecord.city) conv.city = leadRecord.city;
+  }
   conv.bridge_id = targetBridgeId;
   conv.contact_id = conv.contact_id || resolvedContact.contact.id;
   conv.last_message_preview = cleanText;
@@ -1197,7 +1276,10 @@ export async function sendMessageViaBridge(
   persistDb();
 
   await persistContactToSupabase(resolvedContact.contact);
-  await persistConversationToSupabase(conv);
+  const convSaved = await persistConversationToSupabase(conv);
+  if (!convSaved) {
+    await persistConversationToSupabase(conv);
+  }
   await persistMessageToSupabase(msg);
   await persistCommandToSupabase(cmdRes.command);
   invalidateWhatsAppInboxCache(params.companyId);
@@ -2059,7 +2141,7 @@ export function getBridgeIntegrationPublicSummary(companyId: string) {
   }));
   const db = loadDb();
   const commands = (db.whatsapp_commands || [])
-    .filter((c) => c.company_id === companyId)
+    .filter((c) => isSameCompanyId(c.company_id, companyId))
     .slice(0, 40);
 
   return {

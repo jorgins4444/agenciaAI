@@ -24,9 +24,11 @@ import {
 import {
   filterMessagesByConversation,
   findConversationById,
+  isMissingColumnError,
   isSameCompanyId,
   isSameWhatsAppPhone,
 } from './whatsappBridgeDb.ts';
+import { sendWhatsAppMessage } from './whatsappService.ts';
 import { buildSeedConversations } from './seedData.ts';
 import { toUuid } from './supabaseSync.ts';
 
@@ -840,7 +842,107 @@ async function runTests(): Promise<void> {
       'Teste 18g: Bloqueio por opt-out não deve criar conversa fantasma',
     );
 
-    console.log('18/18 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
+    // 19. Envio para contato salvo em Leads com company_id em formato UUID + preservação da conversa + detecção de coluna ausente
+    assert.equal(isMissingColumnError({ code: 'PGRST204', message: 'schema cache' }), true, 'Teste 19a: PGRST204 deve ser detectado');
+    assert.equal(isMissingColumnError({ code: '42703', message: 'column bridge_id does not exist' }), true, 'Teste 19b: 42703 deve ser detectado');
+    assert.equal(isMissingColumnError({ code: '23503', message: 'foreign key violation' }), false, 'Teste 19c: 23503 não é coluna ausente');
+
+    const uuidCompanyId = toUuid(companyId)!;
+    const savedLeadId = `lead-uuid-company-${Date.now()}`;
+    loadDb().leads.unshift({
+      id: savedLeadId,
+      company_id: uuidCompanyId,
+      company_name: 'Boutique Teste UUID',
+      contact_name: 'Ana',
+      phone: '5586999443322',
+      whatsapp: '5586999443322',
+      email: '',
+      address: '',
+      neighborhood: '',
+      city: 'Teresina',
+      state: 'PI',
+      niche: 'Roupas e acessórios',
+      category: 'Moda',
+      segment: 'servicos',
+      current_website: '',
+      website_status: 'nao_verificado',
+      has_digital_menu: null,
+      instagram: '',
+      source_name: 'Teste',
+      source_external_id: savedLeadId,
+      status: 'novo',
+      opportunity_score: 70,
+      score_explanation: [],
+      estimated_value: 250,
+      notes: '',
+      consent_status: 'pendente',
+      consent_origin: '',
+      consent_date: null,
+      history: [],
+      deleted_at: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+    persistDb();
+
+    // Reabre lead pendente sem autorizar primeiro, depois autoriza ao reabrir
+    const pendingConvRes = await startOrFindConversation({
+      companyId,
+      leadId: savedLeadId,
+      actor: 'Operador Teste',
+      authorizeContact: false,
+    });
+    assert.equal(pendingConvRes.ok, true, 'Teste 19d: Deve criar conversa para lead com company_id UUID');
+    assert.equal(pendingConvRes.conversation?.status, 'aguardando_autorizacao');
+
+    const authConvRes = await startOrFindConversation({
+      companyId,
+      leadId: savedLeadId,
+      actor: 'Operador Teste',
+      authorizeContact: true,
+    });
+    assert.equal(authConvRes.ok, true, 'Teste 19e: Reabrir com authorizeContact deve autorizar conversa existente');
+    assert.equal(authConvRes.conversation?.id, pendingConvRes.conversation?.id);
+    assert.equal(authConvRes.conversation?.consent_status, 'autorizado');
+    assert.equal(authConvRes.conversation?.status, 'humano');
+
+    const convLocalId = authConvRes.conversation!.id;
+    const convUuidId = toUuid(convLocalId)!;
+
+    const sendByLocalId = await sendWhatsAppMessage(
+      {
+        companyId,
+        conversationId: convLocalId,
+        senderType: 'human',
+        body: 'Olá Ana, tudo bem?',
+      },
+      mockAblyFetchOk,
+    );
+    assert.equal(sendByLocalId.ok, true, 'Teste 19f: sendWhatsAppMessage por ID local não deve falhar com Conversa não encontrada');
+    assert.equal(sendByLocalId.conversation?.id, convLocalId, 'Teste 19g: Retorno via Bridge deve incluir conversation');
+
+    const sendByUuid = await sendWhatsAppMessage(
+      {
+        companyId: uuidCompanyId,
+        conversationId: convUuidId,
+        senderType: 'human',
+        body: 'Segunda mensagem via UUID',
+      },
+      mockAblyFetchOk,
+    );
+    assert.equal(sendByUuid.ok, true, 'Teste 19h: sendWhatsAppMessage por company_id/conversation_id UUID deve encontrar a mesma conversa');
+    assert.equal(
+      filterMessagesByConversation(loadDb().messages, convLocalId).length >= 2,
+      true,
+      'Teste 19i: Ambas as mensagens devem permanecer no histórico da conversa',
+    );
+    assert.equal(
+      Boolean(findConversationById(loadDb().conversations, companyId, convLocalId)),
+      true,
+      'Teste 19j: Conversa deve permanecer salva após envios',
+    );
+
+    console.log('19/19 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
   } finally {
     // Restaura estado original em disco e variáveis de ambiente sem deixar resíduos de teste
     for (const [k, v] of Object.entries(savedEnv)) {

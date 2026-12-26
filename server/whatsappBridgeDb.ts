@@ -100,6 +100,15 @@ export function isSameWhatsAppPhone(a?: string | null, b?: string | null): boole
   return Boolean(ca && cb && ca === cb);
 }
 
+export function isMissingColumnError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  if (error.code === 'PGRST204' || error.code === '42703') return true;
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    msg.includes('does not exist') && msg.includes('column')
+  ) || msg.includes('could not find the') && msg.includes('column');
+}
+
 export function findConversationById(
   conversations: Conversation[],
   companyId: string,
@@ -302,7 +311,7 @@ export async function persistConversationToSupabase(conv: Conversation): Promise
     let candidate: Record<string, unknown> = fullRow;
     let error = await tryUpsert(candidate);
 
-    if (error && error.code === 'PGRST204') {
+    if (error && isMissingColumnError(error)) {
       // Caso a coluna opcional bridge_id (migration 007) ainda não exista no Supabase
       const { bridge_id: _ignored, ...withoutBridgeId } = candidate;
       candidate = withoutBridgeId;
@@ -317,7 +326,7 @@ export async function persistConversationToSupabase(conv: Conversation): Promise
         error = await tryUpsert(candidate);
       }
     }
-    if (error && error.code === 'PGRST204' && 'bridge_id' in candidate) {
+    if (error && isMissingColumnError(error) && 'bridge_id' in candidate) {
       const { bridge_id: _ignored, ...withoutBridgeId } = candidate;
       error = await tryUpsert(withoutBridgeId);
     }
@@ -409,7 +418,7 @@ export async function persistMessageToSupabase(msg: Message): Promise<void> {
       }
       return;
     }
-    if (error && error.code === 'PGRST204') {
+    if (error && isMissingColumnError(error)) {
       // Caso alguma coluna opcional da migration 007 ainda não exista, grava o núcleo obrigatório
       const { error: coreErr } = await sb.from('whatsapp_messages').upsert([coreRow], { onConflict: 'id' });
       if (coreErr) {
@@ -846,7 +855,16 @@ export async function loadWhatsAppInboxFromSupabase(companyId: string, force = f
       if (!sb) return;
       const companyUuid = toUuid(companyId || DEFAULT_COMPANY_ID)!;
 
-      const [, , contactsRes, convsRes, msgsRes] = await Promise.all([
+      const CORE_CONV_SELECT =
+        'id, company_id, connection_id, contact_id, lead_id, status, sales_stage, agent_enabled, auto_messages_paused, consent_status, window_expires_at, unread_count, last_message_preview, last_message_at, created_at, updated_at';
+      const EXTENDED_CONV_SELECT =
+        'id, company_id, connection_id, contact_id, bridge_id, lead_id, status, sales_stage, agent_enabled, auto_messages_paused, consent_status, window_expires_at, unread_count, last_message_preview, last_message_at, created_at, updated_at';
+      const CORE_MSG_SELECT =
+        'id, company_id, conversation_id, external_message_id, direction, sender_type, message_type, body, media_url, template_name, delivery_status, error_reason, created_at';
+      const EXTENDED_MSG_SELECT =
+        'id, company_id, conversation_id, external_message_id, command_id, direction, sender_type, sender, recipient, message_type, body, media_url, template_name, delivery_status, error_reason, sent_at, received_at, created_at';
+
+      let [, , contactsRes, convsRes, msgsRes] = await Promise.all([
         loadLeadsFromSupabase(force),
         removeSeedTestConversationsFromSupabase(companyId),
         sb
@@ -857,21 +875,35 @@ export async function loadWhatsAppInboxFromSupabase(companyId: string, force = f
           .limit(300),
         sb
           .from('whatsapp_conversations')
-          .select(
-            'id, company_id, connection_id, contact_id, bridge_id, lead_id, status, sales_stage, agent_enabled, auto_messages_paused, consent_status, window_expires_at, unread_count, last_message_preview, last_message_at, created_at, updated_at',
-          )
+          .select(EXTENDED_CONV_SELECT)
           .eq('company_id', companyUuid)
           .order('updated_at', { ascending: false })
           .limit(200),
         sb
           .from('whatsapp_messages')
-          .select(
-            'id, company_id, conversation_id, external_message_id, command_id, direction, sender_type, sender, recipient, message_type, body, media_url, template_name, delivery_status, error_reason, sent_at, received_at, created_at',
-          )
+          .select(EXTENDED_MSG_SELECT)
           .eq('company_id', companyUuid)
           .order('created_at', { ascending: false })
           .limit(600),
       ]);
+
+      // Fallback para schema anterior à migration 007 (colunas bridge_id / command_id / sender / recipient ausentes)
+      if (isMissingColumnError(convsRes.error)) {
+        convsRes = (await sb
+          .from('whatsapp_conversations')
+          .select(CORE_CONV_SELECT)
+          .eq('company_id', companyUuid)
+          .order('updated_at', { ascending: false })
+          .limit(200)) as typeof convsRes;
+      }
+      if (isMissingColumnError(msgsRes.error)) {
+        msgsRes = (await sb
+          .from('whatsapp_messages')
+          .select(CORE_MSG_SELECT)
+          .eq('company_id', companyUuid)
+          .order('created_at', { ascending: false })
+          .limit(600)) as typeof msgsRes;
+      }
 
       if (contactsRes.error) {
         console.error('Erro ao carregar whatsapp_contacts do Supabase:', contactsRes.error.message);
@@ -901,10 +933,12 @@ export async function loadWhatsAppInboxFromSupabase(companyId: string, force = f
         });
       }
 
-      lastInboxLoadedAt.set(companyId, Date.now());
+      // Não armazena em cache quando alguma consulta falhou, permitindo nova tentativa imediata
+      if (!contactsRes.error && !convsRes.error && !msgsRes.error) {
+        lastInboxLoadedAt.set(companyId, Date.now());
+      }
     } catch (err) {
       console.error('Exceção ao carregar caixa de entrada WhatsApp do Supabase:', err instanceof Error ? err.message : err);
-      lastInboxLoadedAt.set(companyId, Date.now());
     } finally {
       inboxLoadPromises.delete(companyId);
     }
@@ -912,6 +946,99 @@ export async function loadWhatsAppInboxFromSupabase(companyId: string, force = f
 
   inboxLoadPromises.set(companyId, p);
   return p;
+}
+
+/**
+ * Busca diretamente uma conversa específica (por ID local ou UUID) e suas mensagens no Supabase,
+ * evitando falso "Conversa não encontrada para esta empresa." quando fora da janela do limit(200)
+ * ou quando o cache em memória está defasado entre instâncias serverless.
+ */
+export async function loadConversationByIdFromSupabase(
+  companyId: string,
+  conversationId: string,
+): Promise<Conversation | undefined> {
+  const db = loadDb();
+  const localMatch = findConversationById(db.conversations, companyId, conversationId);
+  if (localMatch) return localMatch;
+  if (!isSupabaseMode()) return undefined;
+  const sb = getSupabaseAdmin();
+  if (!sb) return undefined;
+  const convUuid = toUuid(conversationId);
+  if (!convUuid) return undefined;
+
+  try {
+    const CORE_CONV_SELECT =
+      'id, company_id, connection_id, contact_id, lead_id, status, sales_stage, agent_enabled, auto_messages_paused, consent_status, window_expires_at, unread_count, last_message_preview, last_message_at, created_at, updated_at';
+    const EXTENDED_CONV_SELECT =
+      'id, company_id, connection_id, contact_id, bridge_id, lead_id, status, sales_stage, agent_enabled, auto_messages_paused, consent_status, window_expires_at, unread_count, last_message_preview, last_message_at, created_at, updated_at';
+    const CORE_MSG_SELECT =
+      'id, company_id, conversation_id, external_message_id, direction, sender_type, message_type, body, media_url, template_name, delivery_status, error_reason, created_at';
+    const EXTENDED_MSG_SELECT =
+      'id, company_id, conversation_id, external_message_id, command_id, direction, sender_type, sender, recipient, message_type, body, media_url, template_name, delivery_status, error_reason, sent_at, received_at, created_at';
+
+    let convRes = await sb
+      .from('whatsapp_conversations')
+      .select(EXTENDED_CONV_SELECT)
+      .eq('id', convUuid)
+      .maybeSingle();
+    if (isMissingColumnError(convRes.error)) {
+      convRes = (await sb
+        .from('whatsapp_conversations')
+        .select(CORE_CONV_SELECT)
+        .eq('id', convUuid)
+        .maybeSingle()) as typeof convRes;
+    }
+    if (convRes.error || !convRes.data) return undefined;
+    const convRow = convRes.data as Record<string, unknown>;
+    // Isolamento multi-tenant obrigatório
+    if (!isSameCompanyId(String(convRow.company_id || DEFAULT_COMPANY_ID), companyId)) {
+      return undefined;
+    }
+
+    const contactsRows: Array<Record<string, unknown>> = [];
+    if (convRow.contact_id) {
+      const contactRes = await sb
+        .from('whatsapp_contacts')
+        .select('id, company_id, connection_id, lead_id, wa_id, phone_e164, display_name, profile_name, created_at, updated_at')
+        .eq('id', String(convRow.contact_id))
+        .maybeSingle();
+      if (!contactRes.error && contactRes.data) {
+        contactsRows.push(contactRes.data as Record<string, unknown>);
+      }
+    }
+
+    let msgsRes = await sb
+      .from('whatsapp_messages')
+      .select(EXTENDED_MSG_SELECT)
+      .eq('conversation_id', convUuid)
+      .order('created_at', { ascending: true })
+      .limit(200);
+    if (isMissingColumnError(msgsRes.error)) {
+      msgsRes = (await sb
+        .from('whatsapp_messages')
+        .select(CORE_MSG_SELECT)
+        .eq('conversation_id', convUuid)
+        .order('created_at', { ascending: true })
+        .limit(200)) as typeof msgsRes;
+    }
+
+    const messageRows = Array.isArray(msgsRes.data)
+      ? (msgsRes.data as Array<Record<string, unknown>>)
+      : [];
+
+    mergeWhatsAppInboxRows(companyId, {
+      contactsRows,
+      conversationRows: [convRow],
+      messageRows,
+    });
+    return findConversationById(loadDb().conversations, companyId, conversationId);
+  } catch (err) {
+    console.error(
+      'Erro ao buscar conversa específica no Supabase:',
+      err instanceof Error ? err.message : err,
+    );
+    return undefined;
+  }
 }
 
 /**
@@ -964,7 +1091,7 @@ export async function loadBridgesFromSupabase(companyId: string): Promise<void> 
       };
 
       const idx = db.whatsapp_bridges.findIndex(
-        (b) => b.company_id === companyId && b.bridge_id === bridgeId,
+        (b) => isSameCompanyId(b.company_id, companyId) && b.bridge_id === bridgeId,
       );
       if (idx === -1) {
         db.whatsapp_bridges.push(remote);
@@ -1029,7 +1156,7 @@ export async function loadCommandsFromSupabase(companyId: string): Promise<void>
         processed_at: row.processed_at ? String(row.processed_at) : null,
       };
       const idx = db.whatsapp_commands.findIndex(
-        (c) => c.company_id === companyId && c.command_id === commandId,
+        (c) => isSameCompanyId(c.company_id, companyId) && c.command_id === commandId,
       );
       if (idx === -1) {
         db.whatsapp_commands.push(remote);

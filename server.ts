@@ -89,6 +89,7 @@ import {
   isSameCompanyId,
   isSameConversationId,
   loadBridgesFromSupabase,
+  loadConversationByIdFromSupabase,
   loadWhatsAppInboxFromSupabase,
   persistConversationToSupabase,
 } from './server/whatsappBridgeDb.ts';
@@ -2682,6 +2683,9 @@ app.get('/api/conversations/:id/messages', requireAuth, async (req: AuthRequest,
   await loadWhatsAppInboxFromSupabase(companyId, !conv);
   conv = findConversationById(db.conversations, companyId, req.params.id);
   if (!conv) {
+    conv = await loadConversationByIdFromSupabase(companyId, req.params.id);
+  }
+  if (!conv) {
     await syncBridgesWithAbly(companyId, { forceAbly: true });
     conv = findConversationById(db.conversations, companyId, req.params.id);
   }
@@ -2734,6 +2738,9 @@ app.post('/api/conversations/:id/messages', requireAuth, async (req: AuthRequest
   const db = loadDb();
   if (!findConversationById(db.conversations, companyId, req.params.id)) {
     await loadWhatsAppInboxFromSupabase(companyId, true);
+    if (!findConversationById(loadDb().conversations, companyId, req.params.id)) {
+      await loadConversationByIdFromSupabase(companyId, req.params.id);
+    }
   }
   const result = await sendWhatsAppMessage({
     companyId,
@@ -2774,7 +2781,10 @@ app.patch('/api/conversations/:id/status', requireAuth, async (req: AuthRequest,
   let conv = findConversationById(db.conversations, companyId, req.params.id);
   if (!conv) {
     await loadWhatsAppInboxFromSupabase(companyId, true);
-    conv = findConversationById(db.conversations, companyId, req.params.id);
+    conv = findConversationById(loadDb().conversations, companyId, req.params.id);
+  }
+  if (!conv) {
+    conv = await loadConversationByIdFromSupabase(companyId, req.params.id);
   }
   if (!conv) {
     safeError(res, 404, 'Conversa não encontrada.');

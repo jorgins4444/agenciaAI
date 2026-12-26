@@ -143,10 +143,34 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
   const [activeProposal, setActiveProposal] = useState<Proposal | null>(null);
   const [followUps, setFollowUps] = useState<SalesFollowUp[]>([]);
   const conversationsRef = useRef<Conversation[]>([]);
+  const recentLocalConversationsRef = useRef<Record<string, { conversation: Conversation; savedAt: number }>>({});
   const recentLocalMessagesRef = useRef<Record<string, { message: Message; savedAt: number }[]>>({});
   const skipNextThreadLoadIdRef = useRef<string | null>(null);
   const listReqSeqRef = useRef(0);
   const threadReqSeqRef = useRef(0);
+
+  const rememberLocalConversation = (conv: Conversation) => {
+    recentLocalConversationsRef.current[conv.id] = {
+      conversation: conv,
+      savedAt: Date.now(),
+    };
+  };
+
+  const mergeWithRecentLocalConversations = (incoming: Conversation[]): Conversation[] => {
+    const now = Date.now();
+    const map = new Map<string, Conversation>();
+    for (const c of incoming) map.set(c.id, c);
+    for (const [id, entry] of Object.entries(recentLocalConversationsRef.current)) {
+      if (now - entry.savedAt >= 30_000) {
+        delete recentLocalConversationsRef.current[id];
+        continue;
+      }
+      if (!map.has(id)) {
+        map.set(id, entry.conversation);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  };
 
   const upsertMessageInList = (prev: Message[], msg: Message): Message[] => {
     const idx = prev.findIndex(
@@ -179,18 +203,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
     }
     return merged.sort((a, b) => a.created_at.localeCompare(b.created_at));
   };
-
-  useEffect(() => {
-    if (
-      error &&
-      /conversa n[ãa]o encontrada/i.test(error) &&
-      conversations.length > 0 &&
-      !conversations.some((c) => c.id === activeId)
-    ) {
-      setError(null);
-      setActiveId(conversations[0].id);
-    }
-  }, [error, conversations, activeId]);
 
   const [draft, setDraft] = useState('');
   const [messageType, setMessageType] = useState<'text' | 'link' | 'image' | 'document' | 'template'>('text');
@@ -359,7 +371,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
     }>(`/api/conversations${qs}`)
       .then((res) => {
         if (seq !== listReqSeqRef.current) return;
-        const incoming = Array.isArray(res.conversations) ? res.conversations : [];
+        const rawIncoming = Array.isArray(res.conversations) ? res.conversations : [];
+        const incoming =
+          !nextSearch.trim() && nextFilter === 'todas'
+            ? mergeWithRecentLocalConversations(rawIncoming)
+            : rawIncoming;
         conversationsRef.current = incoming;
         setConversations(incoming);
         setWaConfigured(res.whatsapp_configured);
@@ -421,12 +437,12 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
         if (seq !== threadReqSeqRef.current) return;
         const msg = err instanceof Error ? err.message : 'Erro ao carregar conversa.';
         if (!silent && /conversa n[ãa]o encontrada/i.test(msg)) {
-          const fallback = conversationsRef.current[0];
-          if (fallback && fallback.id !== id) {
-            setLoadedConversation(fallback);
-            setActiveId(fallback.id);
+          // Mantém conversa recém-criada em tela enquanto a persistência sincroniza
+          if (recentLocalConversationsRef.current[id]) {
             return;
           }
+          setError(msg);
+          return;
         }
         if (!silent) setError(msg);
       });
@@ -573,32 +589,50 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
     setFeedback(null);
     setSending(true);
     try {
-      const res = await apiRequest<{
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'AgenciaDigitalIA',
+      };
+      const tok = getAuthToken();
+      if (tok) headers.Authorization = `Bearer ${tok}`;
+
+      const response = await fetch(`/api/conversations/${encodeURIComponent(activeId)}/messages`, {
+        method: 'POST',
+        headers,
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          body: draft.trim(),
+          sender_type: 'human',
+          message_type: messageType,
+          ...(mediaUrl.trim() && (messageType === 'image' || messageType === 'document') ? { media_url: mediaUrl.trim() } : {}),
+          ...(templateName.trim() && messageType === 'template' ? { template_name: templateName.trim() } : {}),
+        }),
+      });
+      const res = (await response.json().catch(() => ({}))) as {
         message?: Message;
         conversation?: Conversation;
-        external_api_sent: boolean;
+        external_api_sent?: boolean;
         warning?: string | null;
-      }>(
-        `/api/conversations/${activeId}/messages`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            body: draft.trim(),
-            sender_type: 'human',
-            message_type: messageType,
-            ...(mediaUrl.trim() && (messageType === 'image' || messageType === 'document') ? { media_url: mediaUrl.trim() } : {}),
-            ...(templateName.trim() && messageType === 'template' ? { template_name: templateName.trim() } : {}),
-          }),
-        },
-      );
+        error?: string | null;
+      };
+
+      if (!response.ok && response.status !== 502) {
+        throw new ApiError(res.error || `Envio bloqueado (HTTP ${response.status}).`, response.status);
+      }
+
       setDraft('');
       setMediaUrl('');
-      if (res.warning) setFeedback(res.warning);
+      if (res.warning) {
+        setFeedback(res.warning);
+      } else if (response.status === 502) {
+        setFeedback('Mensagem registrada no histórico, mas houve falha no envio externo. Verifique a conexão do Bridge.');
+      }
       if (res.message) {
         rememberLocalMessage(activeId, res.message);
         setMessages((prev) => upsertMessageInList(prev, res.message!));
       }
       if (res.conversation) {
+        rememberLocalConversation(res.conversation);
         setLoadedConversation(res.conversation);
         setConversations((prev) => {
           const updated = [res.conversation!, ...prev.filter((c) => c.id !== res.conversation!.id)];
@@ -620,6 +654,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
 
   const applyCreatedConversation = (conv: Conversation, msg?: Message) => {
     const targetConvId = conv.id;
+    rememberLocalConversation(conv);
     setLoadedConversation(conv);
     setConversations((prev) => {
       const updated = [conv, ...prev.filter((c) => c.id !== targetConvId)];
@@ -726,30 +761,47 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
       const tok = getAuthToken();
       if (tok) headers.Authorization = `Bearer ${tok}`;
 
-      const response = await fetch('/api/integrations/whatsapp/send', {
+      const sendPayload = (includeConversationId: boolean) => ({
+        ...(directForm.bridge_id ? { bridge_id: directForm.bridge_id } : {}),
+        ...(includeConversationId && chosenContact?.conversation_id
+          ? { conversation_id: chosenContact.conversation_id }
+          : chosenContact?.contact_id
+          ? { contact_id: chosenContact.contact_id }
+          : chosenContact?.lead_id
+          ? { lead_id: chosenContact.lead_id }
+          : { to_phone: chosenContact?.phone || directForm.to_phone.trim() }),
+        text: directForm.text.trim(),
+        sender_type: 'human',
+        authorize_contact: directForm.authorize_contact,
+      });
+
+      let response = await fetch('/api/integrations/whatsapp/send', {
         method: 'POST',
         headers,
         credentials: 'same-origin',
-        body: JSON.stringify({
-          ...(directForm.bridge_id ? { bridge_id: directForm.bridge_id } : {}),
-          ...(chosenContact?.conversation_id
-            ? { conversation_id: chosenContact.conversation_id }
-            : chosenContact?.contact_id
-            ? { contact_id: chosenContact.contact_id }
-            : chosenContact?.lead_id
-            ? { lead_id: chosenContact.lead_id }
-            : { to_phone: directForm.to_phone.trim() }),
-          text: directForm.text.trim(),
-          sender_type: 'human',
-          authorize_contact: directForm.authorize_contact,
-        }),
+        body: JSON.stringify(sendPayload(true)),
       });
-      const res = (await response.json().catch(() => ({}))) as {
+      let res = (await response.json().catch(() => ({}))) as {
         ok?: boolean;
         message?: Message;
         conversation?: Conversation;
         error?: string | null;
       };
+
+      // Caso o conversation_id em cache do contato esteja desatualizado, tenta novamente via lead/contato/telefone
+      if (
+        response.status === 404 &&
+        chosenContact?.conversation_id &&
+        /conversa n[ãa]o encontrada/i.test(String(res.error || ''))
+      ) {
+        response = await fetch('/api/integrations/whatsapp/send', {
+          method: 'POST',
+          headers,
+          credentials: 'same-origin',
+          body: JSON.stringify(sendPayload(false)),
+        });
+        res = (await response.json().catch(() => ({}))) as typeof res;
+      }
 
       if (!response.ok && response.status !== 502) {
         throw new ApiError(res.error || `Envio bloqueado (HTTP ${response.status}).`, response.status);

@@ -8,7 +8,9 @@ import { getAblyBridgeEnvConfig } from './ablyService.ts';
 import {
   findConversationById,
   invalidateWhatsAppInboxCache,
+  isSameCompanyId,
   isSameConversationId,
+  loadConversationByIdFromSupabase,
   loadWhatsAppInboxFromSupabase,
   persistConversationToSupabase,
   persistMessageToSupabase,
@@ -155,7 +157,7 @@ function getEffectiveConnConfig(conn?: WhatsAppConnection | null) {
 
 function getPrimaryConnection(companyId: string): WhatsAppConnection | null {
   const db = loadDb();
-  const list = (db.whatsapp_connections || []).filter((c) => c.company_id === companyId);
+  const list = (db.whatsapp_connections || []).filter((c) => isSameCompanyId(c.company_id, companyId));
   return list.find((c) => c.status === 'conectado') || list[0] || null;
 }
 
@@ -164,7 +166,7 @@ export function getEnvBackedConnection(companyId: string): WhatsAppConnection | 
   if (!cfg.baseUrl || !cfg.apiKey || !cfg.defaultInstance) return null;
   const db = loadDb();
   const existing = (db.whatsapp_connections || []).find(
-    (c) => c.company_id === companyId && c.instance_name === cfg.defaultInstance,
+    (c) => isSameCompanyId(c.company_id, companyId) && c.instance_name === cfg.defaultInstance,
   );
   if (existing) return existing;
   return {
@@ -582,7 +584,10 @@ export async function sendWhatsAppMessage(
   let conv = findConversationById(db.conversations, params.companyId, params.conversationId);
   if (!conv) {
     await loadWhatsAppInboxFromSupabase(params.companyId, true);
-    conv = findConversationById(db.conversations, params.companyId, params.conversationId);
+    conv = findConversationById(loadDb().conversations, params.companyId, params.conversationId);
+  }
+  if (!conv) {
+    conv = await loadConversationByIdFromSupabase(params.companyId, params.conversationId);
   }
   if (!conv) {
     return {
@@ -682,6 +687,7 @@ export async function sendWhatsAppMessage(
     return {
       ok: bridgeRes.ok,
       message: bridgeRes.message,
+      conversation: bridgeRes.conversation || conv,
       delivery_status: bridgeRes.delivery_status,
       external_api_sent: bridgeRes.ok,
       error: bridgeRes.error,
@@ -951,14 +957,14 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
     }
 
     let conv = db.conversations.find(
-      (c) => (c.company_id || DEFAULT_COMPANY_ID) === companyId && normalizeBrazilianPhone(c.whatsapp) === fromPhone,
+      (c) => isSameCompanyId(c.company_id, companyId) && normalizeBrazilianPhone(c.whatsapp) === fromPhone,
     );
 
     if (!conv) {
       const lead = db.leads.find(
         (l) =>
           !l.deleted_at &&
-          (l.company_id || DEFAULT_COMPANY_ID) === companyId &&
+          isSameCompanyId(l.company_id, companyId) &&
           (normalizeBrazilianPhone(l.whatsapp) === fromPhone || normalizeBrazilianPhone(l.phone) === fromPhone),
       );
       conv = {
@@ -1045,7 +1051,7 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
       conversationLocks.add(conv.id);
       try {
         const recentMsgs = db.messages
-          .filter((m) => m.conversation_id === conv.id)
+          .filter((m) => isSameConversationId(m.conversation_id, conv.id))
           .sort((a, b) => a.created_at.localeCompare(b.created_at))
           .slice(-10)
           .map((m) => `${m.direction === 'inbound' ? 'Cliente' : 'Agência'}: ${m.body}`)
@@ -1103,7 +1109,7 @@ registerBridgeInboundAiHandler(async ({ companyId, conversation, messageBody, fe
   const db = loadDb();
   try {
     const recentMsgs = db.messages
-      .filter((m) => m.conversation_id === conversation.id)
+      .filter((m) => isSameConversationId(m.conversation_id, conversation.id))
       .sort((a, b) => a.created_at.localeCompare(b.created_at))
       .slice(-10)
       .map((m) => `${m.direction === 'inbound' ? 'Cliente' : 'Agência'}: ${m.body}`)
