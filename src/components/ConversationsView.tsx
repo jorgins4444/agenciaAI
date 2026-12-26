@@ -3,11 +3,13 @@ import {
   Bot,
   CalendarPlus,
   Check,
+  Clock,
   Database,
   KeyRound,
   Link2,
   Loader2,
   LogOut,
+  MessageSquare,
   PauseCircle,
   Pencil,
   Phone,
@@ -18,11 +20,13 @@ import {
   Search,
   Send,
   Server,
+  Settings2,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
   UserRound,
+  Users,
   Wifi,
   X,
 } from 'lucide-react';
@@ -33,6 +37,7 @@ import type {
   Demonstration,
   Lead,
   Message,
+  NavSectionId,
   Proposal,
   SalesFollowUp,
   WhatsAppBridge,
@@ -73,19 +78,28 @@ const TEMPLATE_VARIABLES = [
   '{{valor_mensal}}',
 ];
 
+type WorkspaceTab = 'inbox' | 'queue' | 'connection' | 'contacts' | 'templates';
+
 interface ConversationsViewProps {
   mode: 'whatsapp' | 'conversations';
+  onNavigate?: (section: NavSectionId) => void;
 }
 
-export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) => {
-  const [tab, setTab] = useState<'inbox' | 'connection' | 'templates'>(() => {
+const WHATSAPP_TABS: WorkspaceTab[] = ['connection', 'contacts', 'templates'];
+const CONVERSATIONS_TABS: WorkspaceTab[] = ['inbox', 'queue'];
+
+export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNavigate }) => {
+  const allowedTabs = mode === 'whatsapp' ? WHATSAPP_TABS : CONVERSATIONS_TABS;
+  const defaultTab: WorkspaceTab = mode === 'whatsapp' ? 'connection' : 'inbox';
+
+  const [tab, setTab] = useState<WorkspaceTab>(() => {
     try {
-      const saved = window.sessionStorage.getItem(`agencia_wa_tab_${mode}`);
-      if (saved === 'inbox' || saved === 'connection' || saved === 'templates') return saved;
+      const saved = window.sessionStorage.getItem(`agencia_wa_tab_${mode}`) as WorkspaceTab | null;
+      if (saved && allowedTabs.includes(saved)) return saved;
     } catch {
       // ignora sessionStorage indisponível
     }
-    return 'inbox';
+    return defaultTab;
   });
   useEffect(() => {
     try {
@@ -95,6 +109,10 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
     }
   }, [mode, tab]);
   const [filter, setFilter] = useState<'todas' | 'nao_lidas' | 'em_atendimento' | 'aguardando_resposta' | 'finalizadas'>('todas');
+  const [ownerFilter, setOwnerFilter] = useState<'todos' | 'ia_ativa' | 'humano'>('todos');
+  const [allFollowUps, setAllFollowUps] = useState<SalesFollowUp[]>([]);
+  const [contactSearch, setContactSearch] = useState('');
+  const [contactFilter, setContactFilter] = useState<'todos' | 'autorizado' | 'com_conversa' | 'opt_out'>('todos');
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [salesStages, setSalesStages] = useState<string[]>([]);
   const [waConfigured, setWaConfigured] = useState(false);
@@ -488,6 +506,12 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
       .catch(() => {});
   };
 
+  const loadAllFollowUps = () => {
+    apiRequest<{ follow_ups: SalesFollowUp[] }>('/api/follow-ups')
+      .then((res) => setAllFollowUps(res.follow_ups || []))
+      .catch(() => {});
+  };
+
   useEffect(() => {
     loadList();
     loadConnections();
@@ -495,7 +519,10 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
     loadBridgeConfig();
     loadContacts();
     loadTemplates();
-  }, []);
+    if (mode === 'conversations') {
+      loadAllFollowUps();
+    }
+  }, [mode]);
 
   useEffect(() => {
     if (!activeId) return;
@@ -660,6 +687,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
         loadThread(targetConvId, true);
       }
       loadList(filter, searchTerm, true);
+      if (mode === 'whatsapp' && res.conversation?.id) {
+        loadContacts(contactSearch);
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Falha ao enviar mensagem pelo Bridge.');
     } finally {
@@ -1168,6 +1198,63 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
     setDraft(filled);
   };
 
+  const openConversationInModule = (conversationId: string) => {
+    try {
+      window.sessionStorage.setItem('agencia_wa_active_conv_conversations', conversationId);
+      window.sessionStorage.setItem('agencia_wa_tab_conversations', 'inbox');
+    } catch {
+      // ignora
+    }
+    if (mode === 'conversations') {
+      setActiveId(conversationId);
+      setTab('inbox');
+      return;
+    }
+    onNavigate?.('conversations');
+  };
+
+  const onlineBridgesCount = bridges.filter((b) => b.status === 'online').length;
+  const activeConnectionsCount = connections.filter((c) => c.status === 'conectado').length;
+  const failedCommandsCount = bridgeCommands.filter((c) => c.status === 'falha').length;
+  const activeTemplatesCount = templates.filter((t) => t.active_for_agent !== false).length;
+
+  const unreadCount = conversations.filter((c) => (c.unread_count || 0) > 0).length;
+  const aiActiveCount = conversations.filter((c) => c.status === 'ia_ativa').length;
+  const humanActiveCount = conversations.filter((c) => c.status === 'humano').length;
+  const awaitingCount = conversations.filter((c) => c.status === 'aguardando_autorizacao' || c.status === 'pausada').length;
+  const pendingFollowUpsCount = allFollowUps.filter((f) => f.status === 'agendado').length;
+
+  const filteredConversations = conversations.filter((conv) => {
+    if (ownerFilter === 'ia_ativa') return conv.status === 'ia_ativa';
+    if (ownerFilter === 'humano') return conv.status === 'humano';
+    return true;
+  });
+
+  const filteredContacts = contacts.filter((c) => {
+    if (contactFilter === 'autorizado' && c.consent_status !== 'autorizado') return false;
+    if (contactFilter === 'com_conversa' && !c.conversation_id) return false;
+    if (contactFilter === 'opt_out' && !c.suppressed) return false;
+    const q = contactSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      (c.company_name || '').toLowerCase().includes(q) ||
+      (c.name || '').toLowerCase().includes(q) ||
+      (c.phone || '').toLowerCase().includes(q)
+    );
+  });
+
+  const headerTabs =
+    mode === 'whatsapp'
+      ? [
+          { id: 'connection' as const, label: 'Conexão & Bridge' },
+          { id: 'contacts' as const, label: 'Contatos & Disparo' },
+          { id: 'templates' as const, label: 'Respostas rápidas' },
+        ]
+      : [
+          { id: 'inbox' as const, label: 'Caixa de entrada' },
+          { id: 'queue' as const, label: 'Fila & Follow-ups' },
+        ];
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
@@ -1176,35 +1263,48 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
             {mode === 'whatsapp' ? 'Central de WhatsApp' : 'Central de conversas'}
           </h1>
           <p className="text-sm text-slate-400">
-            Bridge Local Windows (Baileys + Ably Realtime), Evolution API ou Baileys integrado ao CRM e ao agente Google Gemini.
+            {mode === 'whatsapp'
+              ? 'Infraestrutura do canal: Bridge Local Windows (Baileys + Ably), instâncias Evolution API, contatos sincronizados e respostas rápidas.'
+              : 'Atendimento ao vivo integrado ao CRM: histórico unificado, alternância IA/humano, fila prioritária e follow-ups comerciais.'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {tab === 'inbox' && (
+          {mode === 'conversations' && onNavigate && (
             <button
               type="button"
-              onClick={() => {
-                setShowNewDirectMsg((v) => !v);
-                loadContacts();
-              }}
-              className="px-3 py-1.5 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              onClick={() => onNavigate('whatsapp')}
+              className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-slate-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <Plus className="w-3.5 h-3.5" />
-              Nova mensagem
+              <Settings2 className="w-3.5 h-3.5" />
+              Configurar WhatsApp
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => {
+              setShowNewDirectMsg((v) => !v);
+              loadContacts();
+            }}
+            className="px-3 py-1.5 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            {mode === 'whatsapp' ? 'Disparo direto' : 'Nova mensagem'}
+          </button>
           <div className="inline-flex p-1 rounded-lg bg-[#0E1117] border border-white/[0.07]">
-            {[
-              { id: 'inbox', label: 'Atendimento' },
-              { id: 'connection', label: 'Conexão & Bridge' },
-              { id: 'templates', label: 'Respostas rápidas' },
-            ].map((t) => (
+            {headerTabs.map((t) => (
               <button
                 key={t.id}
                 type="button"
-                onClick={() => setTab(t.id as typeof tab)}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+                onClick={() => {
+                  setTab(t.id);
+                  if (t.id === 'contacts') loadContacts(contactSearch);
+                  if (t.id === 'queue') {
+                    loadList(filter, searchTerm, true);
+                    loadAllFollowUps();
+                  }
+                }}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap ${
                   tab === t.id ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
                 }`}
               >
@@ -1215,19 +1315,107 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
         </div>
       </div>
 
+      {/* Painel de resumo exclusivo de cada módulo */}
+      {mode === 'whatsapp' ? (
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+          <div className="p-3.5 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+            <div className="text-[11px] text-slate-400">Bridges online</div>
+            <div className="text-lg font-mono font-semibold text-white mt-0.5 tabular-nums">
+              {onlineBridgesCount}/{bridges.length}
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+            <div className="text-[11px] text-slate-400">Instâncias ativas</div>
+            <div className="text-lg font-mono font-semibold text-white mt-0.5 tabular-nums">
+              {activeConnectionsCount}/{connections.length}
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+            <div className="text-[11px] text-slate-400">Comandos (falhas)</div>
+            <div className={`text-lg font-mono font-semibold mt-0.5 tabular-nums ${failedCommandsCount > 0 ? 'text-amber-300' : 'text-white'}`}>
+              {bridgeCommands.length} ({failedCommandsCount})
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+            <div className="text-[11px] text-slate-400">Contatos sincronizados</div>
+            <div className="text-lg font-mono font-semibold text-white mt-0.5 tabular-nums">
+              {contacts.length}
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-[#0E1117] border border-white/[0.07] col-span-2 lg:col-span-1">
+            <div className="text-[11px] text-slate-400">Respostas rápidas IA</div>
+            <div className="text-lg font-mono font-semibold text-[#8FA3FF] mt-0.5 tabular-nums">
+              {activeTemplatesCount}/{templates.length}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+          <div className="p-3.5 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+            <div className="text-[11px] text-slate-400">Conversas abertas</div>
+            <div className="text-lg font-mono font-semibold text-white mt-0.5 tabular-nums">
+              {conversations.length}
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+            <div className="text-[11px] text-slate-400">Não lidas</div>
+            <div className={`text-lg font-mono font-semibold mt-0.5 tabular-nums ${unreadCount > 0 ? 'text-[#8FA3FF]' : 'text-white'}`}>
+              {unreadCount}
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+            <div className="text-[11px] text-slate-400">Com IA ativa</div>
+            <div className="text-lg font-mono font-semibold text-emerald-300 mt-0.5 tabular-nums">
+              {aiActiveCount}
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-[#0E1117] border border-white/[0.07]">
+            <div className="text-[11px] text-slate-400">Humano / Aguardando</div>
+            <div className="text-lg font-mono font-semibold text-white mt-0.5 tabular-nums">
+              {humanActiveCount} / {awaitingCount}
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-[#0E1117] border border-white/[0.07] col-span-2 lg:col-span-1">
+            <div className="text-[11px] text-slate-400">Follow-ups pendentes</div>
+            <div className={`text-lg font-mono font-semibold mt-0.5 tabular-nums ${pendingFollowUpsCount > 0 ? 'text-amber-300' : 'text-white'}`}>
+              {pendingFollowUpsCount}
+            </div>
+          </div>
+        </div>
+      )}
+
       {!waConfigured && (
-        <div className="p-4 rounded-xl bg-amber-500/8 border border-amber-500/20 text-xs text-amber-200 flex items-start gap-2.5">
-          <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>
-            Conecte seu <strong>Bridge Local Windows (Baileys + Ably)</strong> na aba <strong>Conexão &amp; Bridge</strong> ou configure <span className="font-mono">ABLY_API_KEY</span> e <span className="font-mono">WHATSAPP_BRIDGE_WEBHOOK_SECRET</span> (ou Evolution API) em <strong>Configurações &gt; Variáveis de ambiente</strong>.
-          </span>
+        <div className="p-4 rounded-xl bg-amber-500/8 border border-amber-500/20 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              {mode === 'whatsapp' ? (
+                <>
+                  Conecte seu <strong>Bridge Local Windows (Baileys + Ably)</strong> na aba <strong>Conexão &amp; Bridge</strong> ou configure <span className="font-mono">ABLY_API_KEY</span> e <span className="font-mono">WHATSAPP_BRIDGE_WEBHOOK_SECRET</span> (ou Evolution API).
+                </>
+              ) : (
+                <>
+                  Nenhum canal WhatsApp conectado no momento. Configure o <strong>Bridge Local Windows</strong> ou <strong>Evolution API</strong> no módulo <strong>WhatsApp</strong> para enviar e receber mensagens em tempo real.
+                </>
+              )}
+            </span>
+          </div>
+          {mode === 'conversations' && onNavigate && (
+            <button
+              type="button"
+              onClick={() => onNavigate('whatsapp')}
+              className="px-2.5 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 text-[11px] font-medium cursor-pointer whitespace-nowrap"
+            >
+              Abrir módulo WhatsApp
+            </button>
+          )}
         </div>
       )}
 
       {error && <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg p-3">{error}</div>}
       {feedback && <div className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg p-3">{feedback}</div>}
 
-      {tab === 'inbox' && showNewDirectMsg && (
+      {showNewDirectMsg && (
         <form onSubmit={handleDirectSend} className="p-5 rounded-xl bg-[#0E1117] border border-[#4F6BFF]/35 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-semibold text-white">
@@ -1358,12 +1546,30 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
                   </button>
                 ))}
               </div>
+              <div className="flex flex-wrap gap-1 pt-1 border-t border-white/[0.05]">
+                {[
+                  { id: 'todos', label: 'Todos' },
+                  { id: 'ia_ativa', label: 'IA ativa' },
+                  { id: 'humano', label: 'Humano' },
+                ].map((o) => (
+                  <button
+                    key={o.id}
+                    type="button"
+                    onClick={() => setOwnerFilter(o.id as typeof ownerFilter)}
+                    className={`px-2 py-0.5 rounded text-[10px] cursor-pointer ${
+                      ownerFilter === o.id ? 'bg-white/[0.12] text-white' : 'text-slate-500 hover:text-slate-300'
+                    }`}
+                  >
+                    {o.label}
+                  </button>
+                ))}
+              </div>
             </div>
             <div className="divide-y divide-white/[0.05] max-h-[540px] overflow-y-auto">
-              {conversations.length === 0 ? (
+              {filteredConversations.length === 0 ? (
                 <div className="p-6 text-xs text-slate-500 text-center">Nenhuma conversa neste filtro.</div>
               ) : (
-                conversations.map((conv) => (
+                filteredConversations.map((conv) => (
                   <button
                     key={conv.id}
                     type="button"
@@ -1633,6 +1839,245 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
             ) : (
               <p className="text-xs text-slate-500">Nenhum lead vinculado a esta conversa.</p>
             )}
+          </div>
+        </div>
+      )}
+
+      {tab === 'queue' && (
+        <div className="grid lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-7 p-5 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <MessageSquare className="w-4 h-4 text-[#8FA3FF]" />
+                <h2 className="font-display text-base font-semibold text-white">Fila de atendimento</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => loadList('todas', searchTerm, true)}
+                className="px-2.5 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.09] text-[11px] text-slate-300 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Atualizar
+              </button>
+            </div>
+            {conversations.length === 0 ? (
+              <div className="p-8 rounded-lg bg-[#08090C] border border-white/[0.05] text-xs text-slate-500 text-center">
+                Nenhuma conversa aberta na fila no momento.
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {[...conversations]
+                  .sort((a, b) => (b.unread_count || 0) - (a.unread_count || 0) || (b.last_message_at || '').localeCompare(a.last_message_at || ''))
+                  .map((conv) => (
+                    <div key={conv.id} className="py-3.5 flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-medium text-white truncate">{conv.lead_name}</span>
+                          {(conv.unread_count || 0) > 0 && (
+                            <span className="text-[10px] font-mono text-[#8FA3FF] font-semibold">
+                              {conv.unread_count} nova(s)
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-400 font-mono">
+                          {conv.whatsapp} · {conv.status === 'ia_ativa' ? 'IA ativa' : conv.status === 'humano' ? 'Humano' : conv.status}
+                        </div>
+                        <p className="text-xs text-slate-500 truncate max-w-md">
+                          {conv.last_message_preview || 'Sem prévia disponível'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openConversationInModule(conv.id)}
+                        className="px-3 py-1.5 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+                      >
+                        Abrir atendimento
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            )}
+          </div>
+
+          <div className="lg:col-span-5 p-5 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Clock className="w-4 h-4 text-amber-300" />
+                <h2 className="font-display text-base font-semibold text-white">Follow-ups programados</h2>
+              </div>
+              <button
+                type="button"
+                onClick={loadAllFollowUps}
+                className="px-2.5 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.09] text-[11px] text-slate-300 cursor-pointer"
+              >
+                Atualizar
+              </button>
+            </div>
+            {allFollowUps.length === 0 ? (
+              <div className="p-8 rounded-lg bg-[#08090C] border border-white/[0.05] text-xs text-slate-500 text-center">
+                Nenhum follow-up agendado ainda. Programe retornos diretamente no painel do lead dentro da Caixa de entrada.
+              </div>
+            ) : (
+              <div className="space-y-2.5 max-h-[520px] overflow-y-auto">
+                {allFollowUps.map((fu) => (
+                  <div key={fu.id} className="p-3.5 rounded-lg bg-[#08090C] border border-white/[0.06] space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-white">{fu.follow_up_type.replace(/_/g, ' ')}</span>
+                      <span className={`font-mono text-[10px] ${fu.status === 'enviado' ? 'text-emerald-300' : fu.status === 'cancelado' || fu.status === 'falha' || fu.status === 'bloqueado_conformidade' ? 'text-rose-300' : 'text-amber-300'}`}>
+                        {fu.status.replace(/_/g, ' ')}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 font-mono">
+                      Agendado para {formatDateBR(fu.scheduled_for, true)}
+                    </div>
+                    {fu.message_hint && (
+                      <p className="text-xs text-slate-300">{fu.message_hint}</p>
+                    )}
+                    {fu.conversation_id && (
+                      <button
+                        type="button"
+                        onClick={() => openConversationInModule(fu.conversation_id!)}
+                        className="mt-1 text-[11px] text-[#8FA3FF] hover:text-white cursor-pointer"
+                      >
+                        Ir para conversa →
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === 'contacts' && (
+        <div className="p-6 rounded-xl bg-[#0E1117] border border-white/[0.07] space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2">
+                <Users className="w-4 h-4 text-[#8FA3FF]" />
+                <h2 className="font-display text-base font-semibold text-white">Contatos sincronizados &amp; disparo</h2>
+              </div>
+              <p className="text-xs text-slate-400">
+                Lista unificada de contatos do WhatsApp e leads do CRM com status de consentimento e atalho direto para disparo ou atendimento.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => loadContacts(contactSearch)}
+              className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-xs text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Sincronizar lista
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="relative w-full sm:w-80">
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                value={contactSearch}
+                onChange={(e) => setContactSearch(e.target.value)}
+                placeholder="Buscar empresa, nome ou telefone..."
+                className="w-full h-9 pl-9 pr-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white placeholder:text-slate-500"
+              />
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                { id: 'todos', label: `Todos (${contacts.length})` },
+                { id: 'autorizado', label: 'Autorizados' },
+                { id: 'com_conversa', label: 'Com conversa' },
+                { id: 'opt_out', label: 'Opt-out' },
+              ].map((cf) => (
+                <button
+                  key={cf.id}
+                  type="button"
+                  onClick={() => setContactFilter(cf.id as typeof contactFilter)}
+                  className={`px-2.5 py-1 rounded-md text-xs cursor-pointer ${
+                    contactFilter === cf.id ? 'bg-[#4F6BFF] text-white' : 'bg-white/[0.04] text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {cf.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="overflow-x-auto border border-white/[0.06] rounded-lg">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#08090C] text-slate-400 border-b border-white/[0.06]">
+                <tr>
+                  <th className="px-4 py-2.5 font-medium">Contato / Empresa</th>
+                  <th className="px-4 py-2.5 font-medium">WhatsApp</th>
+                  <th className="px-4 py-2.5 font-medium">Consentimento</th>
+                  <th className="px-4 py-2.5 font-medium">Origem</th>
+                  <th className="px-4 py-2.5 font-medium text-right">Ações</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.05]">
+                {filteredContacts.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                      Nenhum contato encontrado para este filtro.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredContacts.map((c) => (
+                    <tr key={`${c.phone}-${c.lead_id || c.contact_id || ''}`} className="hover:bg-white/[0.02]">
+                      <td className="px-4 py-3">
+                        <div className="font-medium text-white">{c.company_name || c.name}</div>
+                        {c.name && c.name !== c.company_name && (
+                          <div className="text-[11px] text-slate-500">{c.name}</div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-slate-300">{c.phone}</td>
+                      <td className="px-4 py-3">
+                        {c.suppressed ? (
+                          <span className="text-rose-300">Opt-out</span>
+                        ) : c.consent_status === 'autorizado' ? (
+                          <span className="text-emerald-300">Autorizado</span>
+                        ) : c.consent_status === 'revogado' ? (
+                          <span className="text-rose-300">Revogado</span>
+                        ) : (
+                          <span className="text-amber-300">Pendente</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-slate-400">
+                        {c.lead_id ? 'CRM + WhatsApp' : 'Agenda WhatsApp'}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="inline-flex items-center gap-2">
+                          {c.conversation_id && (
+                            <button
+                              type="button"
+                              onClick={() => openConversationInModule(c.conversation_id!)}
+                              className="px-2.5 py-1 rounded bg-white/[0.06] hover:bg-white/[0.10] text-slate-200 cursor-pointer"
+                            >
+                              Ver conversa
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={c.suppressed}
+                            onClick={() => {
+                              setDirectForm({
+                                ...directForm,
+                                targetMode: 'contact',
+                                selectedPhoneKey: c.phone,
+                              });
+                              setShowNewDirectMsg(true);
+                            }}
+                            className="px-2.5 py-1 rounded bg-[#4F6BFF] hover:bg-[#3F59E6] disabled:opacity-40 text-white cursor-pointer"
+                          >
+                            Enviar mensagem
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
           </div>
         </div>
       )}

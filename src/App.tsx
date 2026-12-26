@@ -257,9 +257,9 @@ export default function App() {
       case 'ai_center':
         return <AiCenterView />;
       case 'whatsapp':
-        return <ConversationsView mode="whatsapp" />;
+        return <ConversationsView key="whatsapp" mode="whatsapp" onNavigate={setActiveSection} />;
       case 'conversations':
-        return <ConversationsView mode="conversations" />;
+        return <ConversationsView key="conversations" mode="conversations" onNavigate={setActiveSection} />;
       case 'clients':
         return <CommerceView section="clients" onDataChanged={loadDashboard} />;
       case 'sales':
