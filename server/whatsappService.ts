@@ -6,6 +6,13 @@ import { GeminiService } from './geminiService.ts';
 import { isBaileysSocketConnected, sendBaileysMessage } from './baileysService.ts';
 import { getAblyBridgeEnvConfig } from './ablyService.ts';
 import {
+  findConversationById,
+  isSameConversationId,
+  loadWhatsAppInboxFromSupabase,
+  persistConversationToSupabase,
+  persistMessageToSupabase,
+} from './whatsappBridgeDb.ts';
+import {
   getActiveOnlineBridge,
   listBridges,
   registerBridgeInboundAiHandler,
@@ -570,9 +577,11 @@ export async function sendWhatsAppMessage(
   fetchImpl: typeof fetch = fetch,
 ): Promise<SendMessageResult> {
   const db = loadDb();
-  const conv = db.conversations.find(
-    (c) => c.id === params.conversationId && (c.company_id || DEFAULT_COMPANY_ID) === params.companyId,
-  );
+  let conv = findConversationById(db.conversations, params.companyId, params.conversationId);
+  if (!conv) {
+    await loadWhatsAppInboxFromSupabase(params.companyId, true);
+    conv = findConversationById(db.conversations, params.companyId, params.conversationId);
+  }
   if (!conv) {
     return {
       ok: false,
@@ -629,7 +638,7 @@ export async function sendWhatsAppMessage(
   const today = new Date().toISOString().slice(0, 10);
   const sentToday = db.messages.filter(
     (m) =>
-      m.conversation_id === conv.id &&
+      isSameConversationId(m.conversation_id, conv.id) &&
       m.direction === 'outbound' &&
       m.created_at.slice(0, 10) === today &&
       m.delivery_status !== 'bloqueada',
@@ -765,6 +774,8 @@ export async function sendWhatsAppMessage(
   conv.last_message_at = now;
   conv.updated_at = now;
   persistDb();
+  await persistConversationToSupabase(conv);
+  await persistMessageToSupabase(msg);
 
   return {
     ok: deliveryStatus !== 'falha',
@@ -975,7 +986,7 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
       conv.updated_at = now;
     }
 
-    db.messages.push({
+    const inboundMsg: Message = {
       id: `msg-${crypto.randomUUID().slice(0, 8)}`,
       conversation_id: conv.id,
       company_id: companyId,
@@ -986,7 +997,8 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
       body: textBody || '[mídia recebida]',
       delivery_status: 'lida',
       created_at: now,
-    });
+    };
+    db.messages.push(inboundMsg);
     processedMessages += 1;
 
     // Opt-out imediato obrigatório (SAIR / PARAR / CANCELAR)
@@ -1006,11 +1018,15 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
       }
       optOutsDetected += 1;
       persistDb();
+      await persistConversationToSupabase(conv);
+      await persistMessageToSupabase(inboundMsg);
       logActivity('whatsapp', conv.id, 'opt_out', `Opt-out imediato registrado para ${conv.lead_name}`, 'Webhook Evolution');
       return { event, processedMessages, updatedStatuses, duplicatesSkipped, optOutsDetected, aiRepliesTriggered, connectionUpdated };
     }
 
     persistDb();
+    await persistConversationToSupabase(conv);
+    await persistMessageToSupabase(inboundMsg);
 
     // Resposta autônoma pelo agente Gemini (com trava contra concorrência na mesma conversa)
     const shouldAutoReply =

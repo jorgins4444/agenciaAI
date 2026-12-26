@@ -19,9 +19,12 @@ import {
 } from './ablyService.ts';
 import {
   deleteBridgeFromSupabase,
+  findConversationById,
   hasSupabaseEventId,
+  isSameConversationId,
   loadBridgesFromSupabase,
   loadCommandsFromSupabase,
+  loadWhatsAppInboxFromSupabase,
   persistBridgeRecordToSupabase,
   persistCommandToSupabase,
   persistContactToSupabase,
@@ -646,11 +649,11 @@ export async function retryBridgeCommand(
     bridge.last_outbound_at = now;
     bridge.last_error = null;
     if (cmd.message_id) {
-      const msg = db.messages.find((m) => m.id === cmd.message_id);
+      const msg = db.messages.find((m) => isSameConversationId(m.id, cmd.message_id));
       if (msg && msg.delivery_status === 'falha') {
         msg.delivery_status = 'pendente';
         msg.error_reason = null;
-        void persistMessageToSupabase(msg);
+        await persistMessageToSupabase(msg);
       }
     }
   } else {
@@ -699,9 +702,11 @@ export async function sendMessageViaBridge(
 
   let conv: Conversation | undefined;
   if (params.conversationId) {
-    conv = db.conversations.find(
-      (c) => c.id === params.conversationId && (c.company_id || DEFAULT_COMPANY_ID) === params.companyId,
-    );
+    conv = findConversationById(db.conversations, params.companyId, params.conversationId);
+    if (!conv) {
+      await loadWhatsAppInboxFromSupabase(params.companyId, true);
+      conv = findConversationById(db.conversations, params.companyId, params.conversationId);
+    }
     if (!conv) {
       return { ok: false, statusCode: 404, delivery_status: 'bloqueada', error: 'Conversa não encontrada.' };
     }
@@ -710,8 +715,18 @@ export async function sendMessageViaBridge(
   let contactRecord: WhatsAppContact | undefined;
   if (!conv && params.contactId) {
     contactRecord = (db.whatsapp_contacts || []).find(
-      (c) => c.id === params.contactId && c.company_id === params.companyId,
+      (c) =>
+        (c.company_id || DEFAULT_COMPANY_ID) === params.companyId &&
+        isSameConversationId(c.id, params.contactId),
     );
+    if (!contactRecord) {
+      await loadWhatsAppInboxFromSupabase(params.companyId, true);
+      contactRecord = (db.whatsapp_contacts || []).find(
+        (c) =>
+          (c.company_id || DEFAULT_COMPANY_ID) === params.companyId &&
+          isSameConversationId(c.id, params.contactId),
+      );
+    }
     if (!contactRecord) {
       return { ok: false, statusCode: 404, delivery_status: 'bloqueada', error: 'Contato não encontrado.' };
     }
@@ -721,7 +736,10 @@ export async function sendMessageViaBridge(
   const targetLeadId = params.leadId || contactRecord?.lead_id || conv?.lead_id || '';
   if (targetLeadId) {
     leadRecord = db.leads.find(
-      (l) => l.id === targetLeadId && !l.deleted_at && (l.company_id || DEFAULT_COMPANY_ID) === params.companyId,
+      (l) =>
+        isSameConversationId(l.id, targetLeadId) &&
+        !l.deleted_at &&
+        (l.company_id || DEFAULT_COMPANY_ID) === params.companyId,
     );
   }
 
@@ -869,7 +887,7 @@ export async function sendMessageViaBridge(
   const today = now.slice(0, 10);
   const sentToday = db.messages.filter(
     (m) =>
-      m.conversation_id === conv!.id &&
+      isSameConversationId(m.conversation_id, conv!.id) &&
       m.direction === 'outbound' &&
       m.created_at.slice(0, 10) === today &&
       m.delivery_status !== 'bloqueada',
@@ -967,7 +985,9 @@ export async function sendMessageViaBridge(
   conv.updated_at = now;
   persistDb();
 
-  await Promise.all([persistConversationToSupabase(conv), persistMessageToSupabase(msg)]);
+  await persistContactToSupabase(resolvedContact.contact);
+  await persistConversationToSupabase(conv);
+  await persistMessageToSupabase(msg);
 
   return {
     ok: cmdRes.ok,
@@ -1357,6 +1377,13 @@ export async function processBridgeWebhookEvent(
     // Qualquer evento autenticado renova last_seen_at e coloca bridge online (exceto offline explícito)
     applyBridgeConnectionFields(bridge, rawBodyObj, data, canonicalEventType, now);
 
+    if (
+      OUTBOUND_STATUS_BRIDGE_EVENTS.has(canonicalEventType) ||
+      INBOUND_MESSAGE_BRIDGE_EVENTS.has(canonicalEventType)
+    ) {
+      await loadWhatsAppInboxFromSupabase(companyId);
+    }
+
     if (STATUS_BRIDGE_EVENTS.has(canonicalEventType)) {
       const statusCmdId = String(data.commandId || data.command_id || rawBodyObj.commandId || '').trim();
       if (statusCmdId) {
@@ -1366,7 +1393,7 @@ export async function processBridgeWebhookEvent(
           cmd.processed_at = now;
           cmd.error_message = null;
           updatedCommands += 1;
-          void persistCommandToSupabase(cmd);
+          await persistCommandToSupabase(cmd);
         }
       }
     } else if (OUTBOUND_STATUS_BRIDGE_EVENTS.has(canonicalEventType)) {
@@ -1421,7 +1448,7 @@ export async function processBridgeWebhookEvent(
             cmd.error_message = null;
           }
           updatedCommands += 1;
-          void persistCommandToSupabase(cmd);
+          await persistCommandToSupabase(cmd);
           logActivity(
             'whatsapp_bridge',
             bridgeId,
@@ -1457,7 +1484,7 @@ export async function processBridgeWebhookEvent(
           targetMsg.error_reason = null;
           bridge.last_outbound_at = now;
         }
-        void persistMessageToSupabase(targetMsg);
+        await persistMessageToSupabase(targetMsg);
       } else if (!isFailure) {
         bridge.last_outbound_at = now;
       } else if (errMsg) {
@@ -1537,8 +1564,9 @@ export async function processBridgeWebhookEvent(
         }
 
         const alreadyStored = messageId && db.messages.some((m) => m.external_message_id === messageId);
+        let storedInboundMsg: Message | null = null;
         if (!alreadyStored) {
-          const msg: Message = {
+          storedInboundMsg = {
             id: `msg-${crypto.randomUUID().slice(0, 8)}`,
             conversation_id: conv.id,
             company_id: companyId,
@@ -1557,9 +1585,8 @@ export async function processBridgeWebhookEvent(
             received_at: receivedAt,
             created_at: now,
           };
-          db.messages.push(msg);
+          db.messages.push(storedInboundMsg);
           processedMessages += 1;
-          void persistMessageToSupabase(msg);
         }
 
         bridge.last_inbound_at = now;
@@ -1580,8 +1607,13 @@ export async function processBridgeWebhookEvent(
             });
           }
           logActivity('whatsapp_bridge', conv.id, 'opt_out', `Opt-out registrado para ${conv.lead_name}`, 'Bridge Local');
+          await persistContactToSupabase(resolved.contact);
+          await persistConversationToSupabase(conv);
+          if (storedInboundMsg) await persistMessageToSupabase(storedInboundMsg);
         } else {
-          void persistConversationToSupabase(conv);
+          await persistContactToSupabase(resolved.contact);
+          await persistConversationToSupabase(conv);
+          if (storedInboundMsg) await persistMessageToSupabase(storedInboundMsg);
           if (
             inboundAiCallback &&
             db.ai_agent.is_active &&
@@ -1605,7 +1637,7 @@ export async function processBridgeWebhookEvent(
             }
           }
         }
-        void persistConversationToSupabase(conv);
+        await persistConversationToSupabase(conv);
       }
     }
 
@@ -1705,7 +1737,7 @@ export async function syncBridgesWithAbly(
           const rawObj =
             msg.data && typeof msg.data === 'object' ? (msg.data as Record<string, unknown>) : null;
           const eventType = String(
-            rawObj?.eventType || rawObj?.event || rawObj?.type || msg.name || '',
+            rawObj?.eventType || rawObj?.event || msg.name || rawObj?.type || '',
           ).trim();
           if (!eventType || !msg.id) continue;
 

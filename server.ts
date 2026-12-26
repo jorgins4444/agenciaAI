@@ -75,7 +75,14 @@ import {
   syncBridgesWithAbly,
   verifyBridgeWebhookAuth,
 } from './server/whatsappBridgeService.ts';
-import { loadBridgesFromSupabase } from './server/whatsappBridgeDb.ts';
+import {
+  filterMessagesByConversation,
+  findConversationById,
+  isSameConversationId,
+  loadBridgesFromSupabase,
+  loadWhatsAppInboxFromSupabase,
+  persistConversationToSupabase,
+} from './server/whatsappBridgeDb.ts';
 import { normalizeBrazilianPhone } from './server/tavilyService.ts';
 import {
   enqueueZaiJob,
@@ -2542,7 +2549,7 @@ app.post('/api/whatsapp/templates/seed-playbook', requireAuth, (req: AuthRequest
 app.get('/api/conversations', requireAuth, async (req: AuthRequest, res) => {
   const db = loadDb();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
-  await syncBridgesWithAbly(companyId);
+  await Promise.all([loadWhatsAppInboxFromSupabase(companyId), syncBridgesWithAbly(companyId)]);
   const filter = String(req.query.filter || '');
   const search = String(req.query.search || '').trim().toLowerCase();
   const searchDigits = search.replace(/\D/g, '');
@@ -2568,26 +2575,44 @@ app.get('/api/conversations', requireAuth, async (req: AuthRequest, res) => {
   });
 });
 
-app.get('/api/conversations/:id/messages', requireAuth, (req: AuthRequest, res) => {
+app.get('/api/conversations/:id/messages', requireAuth, async (req: AuthRequest, res) => {
   const db = loadDb();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
-  const conv = db.conversations.find(
-    (c) => c.id === req.params.id && (c.company_id || DEFAULT_COMPANY_ID) === companyId,
-  );
+  let conv = findConversationById(db.conversations, companyId, req.params.id);
+  await loadWhatsAppInboxFromSupabase(companyId, !conv);
+  conv = findConversationById(db.conversations, companyId, req.params.id);
+  if (!conv) {
+    await syncBridgesWithAbly(companyId, { forceAbly: true });
+    conv = findConversationById(db.conversations, companyId, req.params.id);
+  }
   if (!conv) {
     safeError(res, 404, 'Conversa não encontrada.');
     return;
   }
-  conv.unread_count = 0;
-  persistDb();
-  const lead = conv.lead_id ? db.leads.find((l) => l.id === conv.lead_id) || null : null;
-  const demo = conv.lead_id ? db.demonstrations.find((d) => d.lead_id === conv.lead_id) || null : null;
-  const proposal = conv.lead_id ? db.proposals.find((p) => p.lead_id === conv.lead_id) || null : null;
-  const messages = db.messages
-    .filter((m) => m.conversation_id === conv.id)
-    .sort((a, b) => a.created_at.localeCompare(b.created_at));
+  if (conv.unread_count > 0) {
+    conv.unread_count = 0;
+    persistDb();
+    await persistConversationToSupabase(conv);
+  }
+  const lead = conv.lead_id
+    ? findLeadById(db.leads, conv.lead_id) ||
+      db.leads.find((l) => isSameConversationId(l.id, conv.lead_id)) ||
+      null
+    : null;
+  const demo = conv.lead_id
+    ? db.demonstrations.find((d) => isSameConversationId(d.lead_id, conv.lead_id)) || null
+    : null;
+  const proposal = conv.lead_id
+    ? db.proposals.find((p) => isSameConversationId(p.lead_id, conv.lead_id)) || null
+    : null;
+  const messages = filterMessagesByConversation(db.messages, conv.id).sort((a, b) =>
+    a.created_at.localeCompare(b.created_at),
+  );
   const followUps = (db.sales_follow_ups || []).filter(
-    (f) => f.company_id === companyId && (f.conversation_id === conv.id || (conv.lead_id && f.lead_id === conv.lead_id)),
+    (f) =>
+      f.company_id === companyId &&
+      (isSameConversationId(f.conversation_id, conv.id) ||
+        (conv.lead_id && isSameConversationId(f.lead_id, conv.lead_id))),
   );
   res.json({ conversation: conv, lead, demo, proposal, messages, follow_ups: followUps });
 });
@@ -2606,6 +2631,10 @@ app.post('/api/conversations/:id/messages', requireAuth, async (req: AuthRequest
     return;
   }
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const db = loadDb();
+  if (!findConversationById(db.conversations, companyId, req.params.id)) {
+    await loadWhatsAppInboxFromSupabase(companyId, true);
+  }
   const result = await sendWhatsAppMessage({
     companyId,
     conversationId: req.params.id,
@@ -2627,7 +2656,7 @@ app.post('/api/conversations/:id/messages', requireAuth, async (req: AuthRequest
   });
 });
 
-app.patch('/api/conversations/:id/status', requireAuth, (req: AuthRequest, res) => {
+app.patch('/api/conversations/:id/status', requireAuth, async (req: AuthRequest, res) => {
   const schema = z.object({
     status: z.enum(['aguardando_autorizacao', 'ia_ativa', 'humano', 'pausada', 'encerrada', 'opt_out']).optional(),
     sales_stage: z.string().trim().max(80).optional(),
@@ -2641,9 +2670,11 @@ app.patch('/api/conversations/:id/status', requireAuth, (req: AuthRequest, res) 
   }
   const db = loadDb();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
-  const conv = db.conversations.find(
-    (c) => c.id === req.params.id && (c.company_id || DEFAULT_COMPANY_ID) === companyId,
-  );
+  let conv = findConversationById(db.conversations, companyId, req.params.id);
+  if (!conv) {
+    await loadWhatsAppInboxFromSupabase(companyId, true);
+    conv = findConversationById(db.conversations, companyId, req.params.id);
+  }
   if (!conv) {
     safeError(res, 404, 'Conversa não encontrada.');
     return;
@@ -2674,6 +2705,7 @@ app.patch('/api/conversations/:id/status', requireAuth, (req: AuthRequest, res) 
   }
   conv.updated_at = new Date().toISOString();
   persistDb();
+  await persistConversationToSupabase(conv);
   logActivity('conversations', conv.id, 'status', `Atendimento de ${conv.lead_name} alterado para "${conv.status}"`, req.user?.full_name || 'Usuário');
   res.json({ conversation: conv });
 });
@@ -3028,8 +3060,9 @@ app.post('/api/integrations/whatsapp/commands/:commandId/retry', requireAuth, as
   res.status(result.ok ? 200 : 400).json(result);
 });
 
-app.get('/api/integrations/whatsapp/contacts', requireAuth, (req: AuthRequest, res) => {
+app.get('/api/integrations/whatsapp/contacts', requireAuth, async (req: AuthRequest, res) => {
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  await loadWhatsAppInboxFromSupabase(companyId);
   const search = String(req.query.search || '');
   res.json({ contacts: listUnifiedWhatsAppContacts(companyId, search) });
 });

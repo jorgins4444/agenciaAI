@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Bot,
   CalendarPlus,
@@ -98,12 +98,45 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [salesStages, setSalesStages] = useState<string[]>([]);
   const [waConfigured, setWaConfigured] = useState(false);
-  const [activeId, setActiveId] = useState<string | null>(null);
+  const [activeId, setActiveId] = useState<string | null>(() => {
+    try {
+      return window.sessionStorage.getItem(`agencia_wa_active_conv_${mode}`) || null;
+    } catch {
+      return null;
+    }
+  });
+  useEffect(() => {
+    try {
+      if (activeId) {
+        window.sessionStorage.setItem(`agencia_wa_active_conv_${mode}`, activeId);
+      } else {
+        window.sessionStorage.removeItem(`agencia_wa_active_conv_${mode}`);
+      }
+    } catch {
+      // ignora sessionStorage indisponível
+    }
+  }, [mode, activeId]);
+  const [loadedConversation, setLoadedConversation] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [activeLead, setActiveLead] = useState<Lead | null>(null);
   const [activeDemo, setActiveDemo] = useState<Demonstration | null>(null);
   const [activeProposal, setActiveProposal] = useState<Proposal | null>(null);
   const [followUps, setFollowUps] = useState<SalesFollowUp[]>([]);
+  const conversationsRef = useRef<Conversation[]>([]);
+  const listReqSeqRef = useRef(0);
+  const threadReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (
+      error &&
+      /conversa n[ãa]o encontrada/i.test(error) &&
+      conversations.length > 0 &&
+      !conversations.some((c) => c.id === activeId)
+    ) {
+      setError(null);
+      setActiveId(conversations[0].id);
+    }
+  }, [error, conversations, activeId]);
 
   const [draft, setDraft] = useState('');
   const [messageType, setMessageType] = useState<'text' | 'link' | 'image' | 'document' | 'template'>('text');
@@ -246,9 +279,23 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
   });
   const [sendingDirect, setSendingDirect] = useState(false);
 
-  const activeConv = conversations.find((c) => c.id === activeId) || null;
+  const activeConv =
+    conversations.find((c) => c.id === activeId) ||
+    (loadedConversation &&
+    (loadedConversation.id === activeId ||
+      conversations.some((c) => c.id === loadedConversation.id))
+      ? loadedConversation
+      : null) ||
+    (activeId && loadedConversation ? loadedConversation : null);
+
+  const selectConversation = (conv: Conversation) => {
+    setError((prev) => (prev && /conversa n[ãa]o encontrada/i.test(prev) ? null : prev));
+    setLoadedConversation(conv);
+    setActiveId(conv.id);
+  };
 
   const loadList = (nextFilter = filter, nextSearch = searchTerm, silent = false) => {
+    const seq = ++listReqSeqRef.current;
     const params = new URLSearchParams();
     if (nextFilter !== 'todas') params.set('filter', nextFilter);
     if (nextSearch.trim()) params.set('search', nextSearch.trim());
@@ -259,17 +306,29 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
       sales_stages?: string[];
     }>(`/api/conversations${qs}`)
       .then((res) => {
-        setConversations(res.conversations);
+        if (seq !== listReqSeqRef.current) return;
+        const incoming = Array.isArray(res.conversations) ? res.conversations : [];
+        conversationsRef.current = incoming;
+        setConversations(incoming);
         setWaConfigured(res.whatsapp_configured);
         if (res.sales_stages) setSalesStages(res.sales_stages);
-        if (!activeId && res.conversations.length > 0) setActiveId(res.conversations[0].id);
+        setLoadedConversation((prev) => {
+          if (!prev) return prev;
+          const fresh = incoming.find((c) => c.id === prev.id);
+          return fresh || prev;
+        });
+        if (!activeId && incoming.length > 0) {
+          setActiveId(incoming[0].id);
+        }
       })
       .catch((err: unknown) => {
+        if (seq !== listReqSeqRef.current) return;
         if (!silent) setError(err instanceof Error ? err.message : 'Erro ao listar conversas.');
       });
   };
 
   const loadThread = (id: string, silent = false) => {
+    const seq = ++threadReqSeqRef.current;
     apiRequest<{
       conversation: Conversation;
       lead: Lead | null;
@@ -277,8 +336,28 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
       proposal: Proposal | null;
       messages: Message[];
       follow_ups: SalesFollowUp[];
-    }>(`/api/conversations/${id}/messages`)
+    }>(`/api/conversations/${encodeURIComponent(id)}/messages`)
       .then((res) => {
+        if (seq !== threadReqSeqRef.current) return;
+        if (res.conversation) {
+          setLoadedConversation(res.conversation);
+          setConversations((prev) => {
+            const exists = prev.some((c) => c.id === res.conversation.id);
+            if (!exists && !searchTerm.trim() && filter === 'todas') {
+              const updated = [res.conversation, ...prev];
+              conversationsRef.current = updated;
+              return updated;
+            }
+            return prev.map((c) => (c.id === res.conversation.id ? res.conversation : c));
+          });
+          if (
+            res.conversation.id !== id &&
+            conversationsRef.current.some((c) => c.id === res.conversation.id)
+          ) {
+            setActiveId(res.conversation.id);
+          }
+        }
+        setError((prev) => (prev && /conversa n[ãa]o encontrada/i.test(prev) ? null : prev));
         setMessages(res.messages);
         setActiveLead(res.lead);
         setActiveDemo(res.demo);
@@ -286,7 +365,17 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
         setFollowUps(res.follow_ups || []);
       })
       .catch((err: unknown) => {
-        if (!silent) setError(err instanceof Error ? err.message : 'Erro ao carregar conversa.');
+        if (seq !== threadReqSeqRef.current) return;
+        const msg = err instanceof Error ? err.message : 'Erro ao carregar conversa.';
+        if (!silent && /conversa n[ãa]o encontrada/i.test(msg)) {
+          const fallback = conversationsRef.current[0];
+          if (fallback && fallback.id !== id) {
+            setLoadedConversation(fallback);
+            setActiveId(fallback.id);
+            return;
+          }
+        }
+        if (!silent) setError(msg);
       });
   };
 
@@ -489,12 +578,18 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
           ? 'Comando de envio publicado no Bridge com sucesso.'
           : res.error || 'Mensagem registrada com alerta de entrega.',
       );
-      loadList();
       loadBridges();
       if (res.conversation?.id) {
+        setLoadedConversation(res.conversation);
+        setConversations((prev) => {
+          const updated = [res.conversation!, ...prev.filter((c) => c.id !== res.conversation!.id)];
+          conversationsRef.current = updated;
+          return updated;
+        });
         setActiveId(res.conversation.id);
         loadThread(res.conversation.id);
       }
+      loadList(filter, searchTerm, true);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Falha ao enviar mensagem pelo Bridge.');
     } finally {
@@ -1202,9 +1297,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
                   <button
                     key={conv.id}
                     type="button"
-                    onClick={() => setActiveId(conv.id)}
+                    onClick={() => selectConversation(conv)}
                     className={`w-full text-left p-4 space-y-1 transition-colors cursor-pointer ${
-                      conv.id === activeId ? 'bg-[#4F6BFF]/12' : 'hover:bg-white/[0.02]'
+                      conv.id === activeConv?.id ? 'bg-[#4F6BFF]/12' : 'hover:bg-white/[0.02]'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">

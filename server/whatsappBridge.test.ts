@@ -658,6 +658,45 @@ async function runTests(): Promise<void> {
     assert.equal(msgErrSend.message!.delivery_status, 'falha');
     assert.equal(msgErrSend.command!.error_message, 'Falha Baileys ao enviar texto');
 
+    const syncErrSend = await sendMessageViaBridge(
+      {
+        companyId,
+        bridgeId: 'empresa-principal',
+        toPhone: '5586988744771',
+        text: 'Teste Ably sync message_error com data.type=send_message',
+        senderType: 'human',
+        authorizeContact: true,
+      },
+      mockAblyFetchOk,
+    );
+    await syncBridgesWithAbly(companyId, {
+      forceAbly: true,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes('/messages')) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: 'ably-msg-err-name-16',
+                name: 'message_error',
+                timestamp: Date.now(),
+                data: {
+                  commandId: syncErrSend.command!.command_id,
+                  type: 'send_message',
+                  error: 'bad-request',
+                  bridgeId: 'empresa-principal',
+                },
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('[]', { status: 200 });
+      },
+    });
+    assert.equal(syncErrSend.command!.status, 'falha', 'Teste 16h: syncBridgesWithAbly deve priorizar msg.name=message_error sobre data.type');
+    assert.equal(syncErrSend.command!.error_message, 'bad-request');
+
     console.log('16/16 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
   } finally {
     // Restaura estado original em disco e variáveis de ambiente sem deixar resíduos de teste
