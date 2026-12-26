@@ -397,6 +397,22 @@ export function loadDb(): AgencyDatabase {
       if (fashionTemplate && !(parsed.templates || []).some((t) => t.id === fashionTemplate.id)) {
         parsed.templates = [...(parsed.templates || []), fashionTemplate];
       }
+      // Garante inclusão única das respostas rápidas padrão para negativas, agradecimento e retorno em 30 dias
+      const newOutcomeNames = new Set([
+        'negativa_reabordagem_consultiva',
+        'retorno_30_dias_pensar_melhor',
+        'agradecimento_encerramento_cordial',
+      ]);
+      const hasAnyOutcomeTemplate = parsed.whatsapp_templates.some((t) => newOutcomeNames.has(t.name));
+      if (!hasAnyOutcomeTemplate) {
+        const defaults = buildDefaultCommercialPlaybook(DEFAULT_COMPANY_ID);
+        const existingNames = new Set(parsed.whatsapp_templates.map((t) => t.name));
+        for (const tpl of defaults) {
+          if (newOutcomeNames.has(tpl.name) && !existingNames.has(tpl.name)) {
+            parsed.whatsapp_templates.push(tpl);
+          }
+        }
+      }
       // Remove apenas conversas/mensagens de exemplo legadas (sem tocar em registros reais)
       const seedConvIds = new Set(['conv-301', 'conv-302', 'conv-303']);
       const seedMsgIds = new Set(['msg-1', 'msg-2', 'msg-3']);

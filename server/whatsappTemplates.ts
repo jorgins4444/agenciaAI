@@ -221,6 +221,16 @@ export function buildDefaultCommercialPlaybook(companyId: string): WhatsAppTempl
         'Entendo totalmente, {{nome}}! Como se trata de um investimento pensado para gerar retorno trazendo novos clientes para {{empresa}}, podemos começar no formato mais enxuto e já te entrego tudo pronto para uso. Ficou alguma dúvida específica sobre o projeto ou forma de pagamento?',
     },
     {
+      id: 'tpl-wa-negativa-insistencia',
+      name: 'negativa_reabordagem_consultiva',
+      label: 'Negativa: tentativa leve de reabordagem',
+      stage: 'objecoes',
+      stage_order: 5,
+      category: 'UTILITY',
+      body_text:
+        'Entendo perfeitamente, {{nome}}! Respeito o momento da {{empresa}}. Só para não deixar passar: muitos clientes fecham conosco justamente por não precisarem se preocupar com parte técnica e passarem a receber mais contatos pelo WhatsApp e Google. Posso deixar o link da prévia salvo para você olhar em 1 minuto quando puder? Se preferir encerrar por aqui, é só avisar.',
+    },
+    {
       id: 'tpl-wa-followup',
       name: 'retorno_proposta_comercial',
       label: 'Follow-up da proposta',
@@ -229,6 +239,26 @@ export function buildDefaultCommercialPlaybook(companyId: string): WhatsAppTempl
       category: 'UTILITY',
       body_text:
         'Olá {{nome}}, passando rapidamente para confirmar se conseguiu avaliar a demonstração e a proposta da {{agencia}} para {{empresa}}. Se quiser ajustar algum detalhe antes de decidir, estou por aqui! (Para encerrar o contato, responda SAIR.)',
+    },
+    {
+      id: 'tpl-wa-retorno-30d',
+      name: 'retorno_30_dias_pensar_melhor',
+      label: 'Negativa: combinar retorno em 30 dias',
+      stage: 'followup',
+      stage_order: 6,
+      category: 'UTILITY',
+      body_text:
+        'Combinado, {{nome}}! Sei que cada fase da {{empresa}} tem suas prioridades. Vou agendar aqui para voltar a falar com você daqui a 30 dias, só para saber se já faz sentido retomarmos a conversa sobre a presença digital da empresa — tudo bem por você? (Caso prefira não receber retorno, basta responder SAIR.)',
+    },
+    {
+      id: 'tpl-wa-agradecimento',
+      name: 'agradecimento_encerramento_cordial',
+      label: 'Agradecimento cordial e portas abertas',
+      stage: 'followup',
+      stage_order: 6,
+      category: 'UTILITY',
+      body_text:
+        'Muito obrigado pela atenção e sinceridade, {{nome}}! Desejo muito sucesso para a {{empresa}} em {{cidade}}. Não vou insistir por aqui — caso no futuro queiram colocar um site, cardápio ou catálogo profissional no ar com a {{agencia}}, nossas portas estarão sempre abertas. Um abraço!',
     },
     {
       id: 'tpl-wa-fechamento',

@@ -1145,7 +1145,7 @@ export const GeminiService = {
       '- Autonomia total em demonstrações: sempre que estiver abordando, apresentando ou vendendo para uma empresa (lead) que ainda não tenha prévia — ou quando o cliente pedir ajustes — você tem autonomia total para criar, personalizar com os dados reais da empresa e salvar a demonstração no sistema usando create_demonstration ou update_demonstration, sem precisar pedir permissão interna. Depois envie exatamente o public_url retornado.',
       '- Nunca confirme pagamento sem validação do sistema financeiro.',
       '- Nunca prometa descontos ou recursos não autorizados.',
-      '- Respeite opt-out imediato (SAIR, PARAR, CANCELAR) e nunca insista após recusa.',
+      '- Respeite opt-out imediato (SAIR, PARAR, CANCELAR ou pedido explícito para não receber mensagens) encerrando sem insistir; em negativas leves ou "sem interesse agora", faça no máximo uma tentativa educada agregando valor, proponha retorno em 30 dias se fizer sentido ou agradeça de forma cordial mantendo as portas abertas.',
       '- Quando houver dúvida técnica complexa, pedido de desconto fora da regra ou solicitação de atendente humano, use request_human_handoff.',
     ];
     if (playbookBlock) {

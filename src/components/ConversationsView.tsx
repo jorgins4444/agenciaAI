@@ -2076,7 +2076,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                       onClick={handleAiSuggest}
                       className="px-3 h-10 rounded-lg bg-white/[0.06] hover:bg-white/[0.10] text-xs text-slate-200 cursor-pointer disabled:opacity-40 whitespace-nowrap"
                     >
-                      {aiDrafting ? 'Gerando...' : 'Gemini'}
+                      {aiDrafting ? 'Gerando...' : 'Sugerir IA'}
                     </button>
                     <button
                       type="submit"

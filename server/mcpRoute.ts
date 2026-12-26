@@ -2029,13 +2029,13 @@ function buildTools(): ToolDefinition[] {
         const existing = db.whatsapp_templates
           .filter((t) => t.company_id === DEFAULT_COMPANY_ID)
           .map(normalizeTemplate);
-        const existingStages = new Set(existing.map((t) => t.stage));
+        const existingNames = new Set(existing.map((t) => t.name));
         const defaults = buildDefaultCommercialPlaybook(DEFAULT_COMPANY_ID);
-        const added = defaults.filter((d) => !existingStages.has(d.stage));
+        const added = defaults.filter((d) => !existingNames.has(d.name));
         if (added.length > 0) {
           db.whatsapp_templates.push(...added);
           persistDb();
-          logActivity('whatsapp_template', 'playbook', 'roteiro_carregado', `${added.length} etapa(s) padrão adicionada(s) via MCP.`, 'mcp');
+          logActivity('whatsapp_template', 'playbook', 'roteiro_carregado', `${added.length} resposta(s) padrão adicionada(s) via MCP.`, 'mcp');
         }
         const templates = sortWhatsAppTemplates(
           db.whatsapp_templates.filter((t) => t.company_id === DEFAULT_COMPANY_ID),

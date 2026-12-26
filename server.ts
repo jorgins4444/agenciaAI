@@ -2598,13 +2598,13 @@ app.post('/api/whatsapp/templates/seed-playbook', requireAuth, (req: AuthRequest
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
   if (!db.whatsapp_templates) db.whatsapp_templates = [];
   const existing = db.whatsapp_templates.filter((t) => t.company_id === companyId).map(normalizeTemplate);
-  const existingStages = new Set(existing.map((t) => t.stage));
+  const existingNames = new Set(existing.map((t) => t.name));
   const defaults = buildDefaultCommercialPlaybook(companyId);
-  const added = defaults.filter((d) => !existingStages.has(d.stage));
+  const added = defaults.filter((d) => !existingNames.has(d.name));
   if (added.length > 0) {
     db.whatsapp_templates.push(...added);
     persistDb();
-    logActivity('whatsapp_template', 'playbook', 'roteiro_carregado', `${added.length} etapa(s) padrão adicionada(s) ao roteiro comercial.`, req.user?.email || 'sistema');
+    logActivity('whatsapp_template', 'playbook', 'roteiro_carregado', `${added.length} resposta(s) padrão adicionada(s) ao roteiro comercial.`, req.user?.email || 'sistema');
   }
   const templates = sortWhatsAppTemplates(
     db.whatsapp_templates.filter((t) => t.company_id === companyId),
