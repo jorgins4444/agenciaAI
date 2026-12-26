@@ -201,6 +201,27 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
   const [savingBridgeEnv, setSavingBridgeEnv] = useState(false);
   const [testingAbly, setTestingAbly] = useState(false);
   const [busyEnvKey, setBusyEnvKey] = useState<string | null>(null);
+  const [diagnosingBridgeId, setDiagnosingBridgeId] = useState<string | null>(null);
+  const [bridgeDiagnostics, setBridgeDiagnostics] = useState<
+    Record<
+      string,
+      {
+        ok: boolean;
+        ably_valid: boolean;
+        app_id?: string;
+        command_channel: string;
+        event_channel: string;
+        event_messages_count: number;
+        command_messages_count: number;
+        presence_event_count: number;
+        presence_command_count: number;
+        last_event_type: string | null;
+        last_event_bridge_id: string | null;
+        last_event_at: string | null;
+        diagnosis: string;
+      }
+    >
+  >({});
 
   const [showNewDirectMsg, setShowNewDirectMsg] = useState(false);
   const [contacts, setContacts] = useState<
@@ -512,6 +533,32 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
       setError(err instanceof Error ? err.message : 'Erro ao enviar comando ao Bridge.');
     } finally {
       setBusyBridgeId(null);
+    }
+  };
+
+  const handleDiagnoseBridge = async (bridgeId: string) => {
+    setDiagnosingBridgeId(bridgeId);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        diagnostic: (typeof bridgeDiagnostics)[string];
+        bridge?: WhatsAppBridge;
+      }>(`/api/integrations/whatsapp/bridges/${encodeURIComponent(bridgeId)}/diagnose`, {
+        method: 'POST',
+      });
+      setBridgeDiagnostics((prev) => ({ ...prev, [bridgeId]: res.diagnostic }));
+      if (res.diagnostic.ok) {
+        setFeedback(res.diagnostic.diagnosis);
+      } else {
+        setError(res.diagnostic.diagnosis);
+      }
+      loadBridges(true);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao diagnosticar conexão do Bridge com o Ably.');
+    } finally {
+      setDiagnosingBridgeId(null);
     }
   };
 
@@ -1721,6 +1768,48 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
                       </div>
                     )}
 
+                    {typeof b.metadata?.qr_code === 'string' &&
+                      b.metadata.qr_code.trim() !== '' &&
+                      b.whatsapp_status !== 'conectado' && (
+                        <div className="p-3 rounded-lg bg-[#0E1117] border border-amber-500/25 flex flex-col sm:flex-row items-center gap-3">
+                          {b.metadata.qr_code.startsWith('data:image/') ? (
+                            <img
+                              src={b.metadata.qr_code}
+                              alt={`QR Code do Bridge ${b.bridge_id}`}
+                              className="w-36 h-36 rounded-md bg-white p-1.5 object-contain shrink-0"
+                            />
+                          ) : (
+                            <div className="p-2 rounded bg-[#08090C] border border-white/[0.08] font-mono text-[10px] text-slate-300 break-all max-w-full">
+                              {b.metadata.qr_code}
+                            </div>
+                          )}
+                          <div className="space-y-1 text-[11px] text-slate-300">
+                            <div className="font-semibold text-amber-300">QR Code do Bridge aguardando leitura</div>
+                            <p className="text-slate-400">
+                              Abra o WhatsApp no celular → Dispositivos conectados → Conectar dispositivo e escaneie o código.
+                            </p>
+                          </div>
+                        </div>
+                      )}
+
+                    {bridgeDiagnostics[b.bridge_id] && (
+                      <div
+                        className={`p-2.5 rounded-lg border text-[11px] space-y-1 ${
+                          bridgeDiagnostics[b.bridge_id].ok
+                            ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-200'
+                            : 'bg-rose-500/10 border-rose-500/25 text-rose-200'
+                        }`}
+                      >
+                        <div className="font-medium">{bridgeDiagnostics[b.bridge_id].diagnosis}</div>
+                        <div className="font-mono text-[10px] text-slate-300/90">
+                          evt_msgs={bridgeDiagnostics[b.bridge_id].event_messages_count} · cmd_msgs={bridgeDiagnostics[b.bridge_id].command_messages_count} · presença=({bridgeDiagnostics[b.bridge_id].presence_command_count}/{bridgeDiagnostics[b.bridge_id].presence_event_count})
+                          {bridgeDiagnostics[b.bridge_id].last_event_at
+                            ? ` · último_evt=${formatDateBR(bridgeDiagnostics[b.bridge_id].last_event_at!, true)}`
+                            : ''}
+                        </div>
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                       <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
                         <input
@@ -1732,6 +1821,19 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
                         Manter conexão persistente
                       </label>
                       <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isBusy || diagnosingBridgeId === b.bridge_id}
+                          onClick={() => handleDiagnoseBridge(b.bridge_id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#4F6BFF]/15 hover:bg-[#4F6BFF]/30 text-[#9EB0FF] cursor-pointer disabled:opacity-50"
+                        >
+                          {diagnosingBridgeId === b.bridge_id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Wifi className="w-3 h-3" />
+                          )}
+                          Verificar Ably
+                        </button>
                         <button
                           type="button"
                           disabled={isBusy}
@@ -1748,6 +1850,17 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
                         >
                           Solicitar status
                         </button>
+                        {b.whatsapp_status !== 'conectado' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleBridgeCommand(b.bridge_id, 'request_qr')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 cursor-pointer disabled:opacity-50"
+                          >
+                            <QrCode className="w-3 h-3" />
+                            QR Code
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={isBusy}

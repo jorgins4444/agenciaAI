@@ -84,13 +84,57 @@ export async function publishToAblyChannel(
     };
   }
 
+  const commandId = String(envelope.commandId || '').trim();
+  const bridgeId = String(envelope.bridgeId || '').trim();
+  const action = String(envelope.action || '').trim();
+  if (!commandId) {
+    return {
+      ok: false,
+      channel: cleanChannel,
+      error: 'Contrato inválido: commandId ausente ao publicar comando no Ably.',
+    };
+  }
+  if (!bridgeId) {
+    return {
+      ok: false,
+      channel: cleanChannel,
+      error: 'Contrato inválido: bridgeId ausente ao publicar comando no Ably.',
+    };
+  }
+  if (!action) {
+    return {
+      ok: false,
+      channel: cleanChannel,
+      error: 'Contrato inválido: action ausente ao publicar comando no Ably.',
+    };
+  }
+  if (action === 'send_message') {
+    const to = String(envelope.payload?.to || '').trim();
+    const text = String(envelope.payload?.text || '').trim();
+    if (!to || !text) {
+      return {
+        ok: false,
+        channel: cleanChannel,
+        error: 'Contrato inválido para send_message: payload.to e payload.text são obrigatórios.',
+      };
+    }
+  }
+
+  const normalizedEnvelope: BridgeCommandEnvelope = {
+    commandId,
+    bridgeId,
+    action: envelope.action,
+    payload: envelope.payload || {},
+    createdAt: envelope.createdAt || new Date().toISOString(),
+  };
+
   const endpoint = `${ABLY_REST_BASE}/channels/${encodeURIComponent(cleanChannel)}/messages?clientType=server`;
   const basicToken = Buffer.from(apiKey, 'utf8').toString('base64');
 
   const body = JSON.stringify({
-    id: envelope.commandId,
-    name: envelope.action,
-    data: envelope,
+    id: commandId,
+    name: action,
+    data: normalizedEnvelope,
   });
 
   let lastError = 'Falha ao publicar no Ably.';
@@ -302,4 +346,114 @@ export async function fetchAblyChannelMessages(
       error: err instanceof Error ? err.message : 'Erro ao consultar histórico no Ably.',
     };
   }
+}
+
+export interface AblyBridgeDiagnosticResult {
+  ok: boolean;
+  ably_valid: boolean;
+  app_id?: string;
+  command_channel: string;
+  event_channel: string;
+  event_messages_count: number;
+  command_messages_count: number;
+  presence_event_count: number;
+  presence_command_count: number;
+  last_event_type: string | null;
+  last_event_bridge_id: string | null;
+  last_event_at: string | null;
+  diagnosis: string;
+}
+
+export async function diagnoseAblyBridgeChannels(
+  params: {
+    bridgeId: string;
+    commandChannel?: string | null;
+    eventChannel?: string | null;
+  },
+  fetchImpl: typeof fetch = fetch,
+): Promise<AblyBridgeDiagnosticResult> {
+  const cmdCh = resolveCommandChannel(params.commandChannel);
+  const evtCh = resolveEventChannel(params.eventChannel);
+  const verify = await verifyAblyApiKey(fetchImpl);
+
+  if (!verify.ok) {
+    return {
+      ok: false,
+      ably_valid: false,
+      app_id: verify.app_id,
+      command_channel: cmdCh,
+      event_channel: evtCh,
+      event_messages_count: 0,
+      command_messages_count: 0,
+      presence_event_count: 0,
+      presence_command_count: 0,
+      last_event_type: null,
+      last_event_bridge_id: null,
+      last_event_at: null,
+      diagnosis: verify.message,
+    };
+  }
+
+  if (!cmdCh || !evtCh) {
+    return {
+      ok: false,
+      ably_valid: true,
+      app_id: verify.app_id,
+      command_channel: cmdCh,
+      event_channel: evtCh,
+      event_messages_count: 0,
+      command_messages_count: 0,
+      presence_event_count: 0,
+      presence_command_count: 0,
+      last_event_type: null,
+      last_event_bridge_id: null,
+      last_event_at: null,
+      diagnosis: `Chave Ably válida (App ${verify.app_id || 'ativo'}), porém os canais de comando/evento do Bridge não estão preenchidos.`,
+    };
+  }
+
+  const [evtHist, cmdHist, evtPres, cmdPres] = await Promise.all([
+    fetchAblyChannelMessages(evtCh, 10, fetchImpl),
+    fetchAblyChannelMessages(cmdCh, 5, fetchImpl),
+    fetchAblyChannelPresence(evtCh, fetchImpl),
+    fetchAblyChannelPresence(cmdCh, fetchImpl),
+  ]);
+
+  const latestEvt = evtHist.messages[0];
+  const latestObj =
+    latestEvt?.data && typeof latestEvt.data === 'object'
+      ? (latestEvt.data as Record<string, unknown>)
+      : null;
+  const lastEvtType = latestEvt
+    ? String(latestObj?.eventType || latestObj?.event || latestObj?.type || latestEvt.name || '') || null
+    : null;
+  const lastEvtBridgeId = latestObj
+    ? String(latestObj.bridgeId || latestObj.bridge_id || '') || null
+    : null;
+  const lastEvtAt = latestEvt?.timestamp ? new Date(latestEvt.timestamp).toISOString() : null;
+
+  let diagnosis = `Chave Ably válida (App ${verify.app_id || 'ativo'}). `;
+  if (evtHist.messages.length === 0 && evtPres.members.length === 0 && cmdPres.members.length === 0) {
+    diagnosis += `Nenhum evento do Bridge Windows foi encontrado no canal "${evtCh}". Confirme se o erp-whatsapp-bridge está rodando com o mesmo ABLY_API_KEY, BRIDGE_ID="${params.bridgeId}" e eventChannel="${evtCh}".`;
+  } else if (lastEvtBridgeId && lastEvtBridgeId !== params.bridgeId) {
+    diagnosis += `Eventos no canal "${evtCh}" pertencem ao bridgeId "${lastEvtBridgeId}", diferente de "${params.bridgeId}".`;
+  } else {
+    diagnosis += `Canal "${evtCh}" possui ${evtHist.messages.length} evento(s) recente(s) (último: ${lastEvtType || 'desconhecido'}). Presença ativa: cmd=${cmdPres.members.length}, evt=${evtPres.members.length}.`;
+  }
+
+  return {
+    ok: true,
+    ably_valid: true,
+    app_id: verify.app_id,
+    command_channel: cmdCh,
+    event_channel: evtCh,
+    event_messages_count: evtHist.messages.length,
+    command_messages_count: cmdHist.messages.length,
+    presence_event_count: evtPres.members.length,
+    presence_command_count: cmdPres.members.length,
+    last_event_type: lastEvtType,
+    last_event_bridge_id: lastEvtBridgeId,
+    last_event_at: lastEvtAt,
+    diagnosis,
+  };
 }

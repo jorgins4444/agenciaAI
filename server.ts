@@ -64,6 +64,7 @@ import {
 } from './server/baileysService.ts';
 import {
   deleteBridgeRecord,
+  diagnoseBridgeAblyConnection,
   dispatchBridgeCommand,
   getBridgeIntegrationPublicSummary,
   listUnifiedWhatsAppContacts,
@@ -2970,6 +2971,7 @@ app.delete('/api/integrations/whatsapp/bridges/:bridgeId', requireAuth, (req: Au
 });
 
 app.post('/api/integrations/whatsapp/bridges/:bridgeId/command', requireAuth, async (req: AuthRequest, res) => {
+  await ensureRuntimeConfigLoaded();
   const schema = z.object({
     action: z.enum(['ping', 'get_status', 'reconnect', 'request_qr']).default('ping'),
     payload: z.record(z.string(), z.unknown()).optional().default({}),
@@ -2990,6 +2992,19 @@ app.post('/api/integrations/whatsapp/bridges/:bridgeId/command', requireAuth, as
     actor: req.user?.full_name || 'Usuário',
   });
   res.status(result.ok ? 200 : 502).json(result);
+});
+
+app.post('/api/integrations/whatsapp/bridges/:bridgeId/diagnose', requireAuth, async (req: AuthRequest, res) => {
+  await ensureRuntimeConfigLoaded(true);
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const diag = await diagnoseBridgeAblyConnection(companyId, req.params.bridgeId);
+  const summary = getBridgeIntegrationPublicSummary(companyId);
+  res.json({
+    ok: diag.diagnostic.ok,
+    diagnostic: diag.diagnostic,
+    bridge: diag.bridge,
+    summary,
+  });
 });
 
 app.get('/api/integrations/whatsapp/commands', requireAuth, async (req: AuthRequest, res) => {
@@ -3020,6 +3035,7 @@ app.get('/api/integrations/whatsapp/contacts', requireAuth, (req: AuthRequest, r
 });
 
 app.post('/api/integrations/whatsapp/send', requireAuth, async (req: AuthRequest, res) => {
+  await ensureRuntimeConfigLoaded();
   const schema = z.object({
     bridge_id: z.string().trim().max(64).optional(),
     conversation_id: z.string().trim().max(80).optional(),
@@ -3078,6 +3094,7 @@ app.post('/api/integrations/whatsapp/send', requireAuth, async (req: AuthRequest
 
 // Endpoint HTTPS autenticado para recebimento de eventos do Bridge local (compatível com Vercel Serverless)
 app.post('/api/integrations/whatsapp/events', async (req: Request & { rawBody?: Buffer }, res) => {
+  await ensureRuntimeConfigLoaded();
   const rawBody = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(req.body || {});
   const bodyObj = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
   const auth = verifyBridgeWebhookAuth({

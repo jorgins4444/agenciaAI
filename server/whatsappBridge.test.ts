@@ -9,7 +9,7 @@ import {
   getBridgePublicRuntimeConfig,
   saveRuntimeConfigValues,
 } from './runtimeConfig.ts';
-import { verifyAblyApiKey } from './ablyService.ts';
+import { diagnoseAblyBridgeChannels, publishToAblyChannel, verifyAblyApiKey } from './ablyService.ts';
 import {
   dispatchBridgeCommand,
   evaluateBridgeExpiration,
@@ -411,7 +411,252 @@ async function runTests(): Promise<void> {
     assert.equal(syncedMain.whatsapp_status, 'conectado', 'Teste 14d: Sincronização Ably REST atualiza whatsapp_status');
     assert.equal(syncedMain.phone_number, '5599922334455');
 
-    console.log('14/14 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
+    // 15. Eventos com underline (bridge_online, connection_update, message_received), pré-sync no envio e diagnóstico Ably
+    syncedMain.whatsapp_status = 'reconectando';
+    syncedMain.phone_number = '';
+    persistDb();
+
+    const underscoreOnlineRes = await processBridgeWebhookEvent({
+      eventId: 'evt-under-online-1',
+      bridgeId: 'empresa-principal',
+      eventType: 'bridge_online',
+      data: { whatsappStatus: 'connecting' },
+    });
+    assert.equal(underscoreOnlineRes.ok, true);
+    assert.equal(syncedMain.status, 'online', 'Teste 15a: bridge_online deve colocar bridge online');
+    assert.equal(syncedMain.whatsapp_status, 'reconectando');
+
+    const underscoreConnRes = await processBridgeWebhookEvent({
+      eventId: 'evt-under-conn-2',
+      bridgeId: 'empresa-principal',
+      eventType: 'connection_update',
+      data: { state: 'open', phone: '5599933445566:12@s.whatsapp.net' },
+    });
+    assert.equal(underscoreConnRes.ok, true);
+    assert.equal(syncedMain.whatsapp_status, 'conectado', 'Teste 15b: connection_update com state=open deve marcar conectado');
+    assert.equal(syncedMain.phone_number, '5599933445566', 'Teste 15c: Deve remover sufixo :12@s.whatsapp.net do JID');
+
+    const underscoreInboundRes = await processBridgeWebhookEvent({
+      eventId: 'evt-under-in-3',
+      bridgeId: 'empresa-principal',
+      eventType: 'message_received',
+      data: {
+        messageId: 'wamid.under.in.3',
+        from: '5599900112233@s.whatsapp.net',
+        senderName: 'Cliente Underline',
+        text: 'Mensagem via bridge_online/message_received',
+      },
+    });
+    assert.equal(underscoreInboundRes.ok, true);
+    assert.equal(underscoreInboundRes.processedMessages, 1, 'Teste 15d: message_received com underline deve gravar mensagem');
+
+    // Simula Bridge offline em memória antes do envio -> sendMessageViaBridge deve sincronizar Ably REST e enviar
+    syncedMain.status = 'offline';
+    syncedMain.whatsapp_status = 'desconectado';
+    persistDb();
+    const preSyncSend = await sendMessageViaBridge(
+      {
+        companyId,
+        bridgeId: 'empresa-principal',
+        toPhone: '5599988112233',
+        text: 'Envio com pré-sync Ably automático',
+        senderType: 'human',
+        authorizeContact: true,
+      },
+      async (input, init) => {
+        const url = String(input);
+        assert.ok(url.includes('clientType=server'));
+        if (init?.method === 'POST') {
+          const body = JSON.parse(String(init.body || '{}')) as Record<string, unknown>;
+          return new Response(JSON.stringify({ id: body.id }), { status: 201 });
+        }
+        if (url.includes('/messages')) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: 'ably-presync-1',
+                name: 'connection_update',
+                timestamp: Date.now(),
+                data: {
+                  eventId: 'evt-presync-1',
+                  bridgeId: 'empresa-principal',
+                  eventType: 'connection_update',
+                  data: { status: 'open', phoneNumber: '5599933445566' },
+                },
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('[]', { status: 200 });
+      },
+    );
+    assert.equal(preSyncSend.ok, true, 'Teste 15e: Envio deve pré-sincronizar status online no Ably antes de falhar');
+
+    const diagRes = await diagnoseAblyBridgeChannels(
+      {
+        bridgeId: 'empresa-principal',
+        commandChannel: 'erp:empresa-principal:commands',
+        eventChannel: 'erp:empresa-principal:events',
+      },
+      async (input) => {
+        const url = String(input);
+        assert.ok(url.includes('clientType=server'));
+        if (url.includes('/messages') && url.includes('events')) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: 'diag-evt-1',
+                name: 'connection_update',
+                timestamp: Date.now(),
+                data: { bridgeId: 'empresa-principal', eventType: 'connection_update' },
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        return new Response('[]', { status: 200 });
+      },
+    );
+    assert.equal(diagRes.ok, true);
+    assert.equal(diagRes.ably_valid, true);
+    assert.equal(diagRes.app_id, 'appTest');
+    assert.equal(diagRes.event_messages_count, 1);
+    assert.equal(diagRes.last_event_type, 'connection_update');
+
+    // 16. Contrato padronizado de comando, retorno command_result / command_ignored e auditoria de eventos inválidos
+    const badCmdPub = await publishToAblyChannel('erp:empresa-principal:commands', {
+      commandId: '',
+      bridgeId: 'empresa-principal',
+      action: 'send_message',
+      payload: { to: '5586988744768', text: 'teste' },
+      createdAt: new Date().toISOString(),
+    });
+    assert.equal(badCmdPub.ok, false, 'Teste 16a: publishToAblyChannel deve bloquear commandId ausente');
+
+    let capturedSendEnvelope: Record<string, unknown> | null = null;
+    const contractSendRes = await sendMessageViaBridge(
+      {
+        companyId,
+        bridgeId: 'empresa-principal',
+        toPhone: '5586988744768',
+        text: 'Teste contrato padronizado ERP -> Bridge',
+        senderType: 'human',
+        authorizeContact: true,
+      },
+      async (_input, init) => {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        capturedSendEnvelope = body;
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 });
+      },
+    );
+    assert.equal(contractSendRes.ok, true, 'Teste 16b: Envio com contrato válido deve publicar no Ably');
+    assert.ok(capturedSendEnvelope, 'Teste 16b: Envelope JSON publicado capturado');
+    const capturedData = (capturedSendEnvelope as Record<string, unknown>).data as Record<string, unknown>;
+    assert.equal(capturedData.commandId, contractSendRes.command?.command_id);
+    assert.equal(capturedData.bridgeId, 'empresa-principal');
+    assert.equal(capturedData.action, 'send_message');
+    assert.equal((capturedData.payload as Record<string, unknown>).to, '5586988744768');
+    assert.equal((capturedData.payload as Record<string, unknown>).text, 'Teste contrato padronizado ERP -> Bridge');
+
+    const cmdResultEvt = await processBridgeWebhookEvent({
+      eventId: 'evt-cmd-result-16',
+      bridgeId: 'empresa-principal',
+      eventType: 'command_result',
+      data: {
+        commandId: contractSendRes.command!.command_id,
+        status: 'sent',
+        messageId: 'wamid.result.16',
+      },
+    });
+    assert.equal(cmdResultEvt.ok, true);
+    assert.equal(cmdResultEvt.updatedCommands, 1);
+    assert.equal(contractSendRes.command!.status, 'confirmado', 'Teste 16c: command_result(sent) deve confirmar comando no ERP');
+    assert.equal(contractSendRes.message!.delivery_status, 'enviada');
+
+    const contractFailRes = await sendMessageViaBridge(
+      {
+        companyId,
+        bridgeId: 'empresa-principal',
+        toPhone: '5586988744769',
+        text: 'Teste comando rejeitado pelo Bridge',
+        senderType: 'human',
+        authorizeContact: true,
+      },
+      mockAblyFetchOk,
+    );
+    const ignoredEvt = await processBridgeWebhookEvent({
+      eventId: 'evt-cmd-ignored-16',
+      bridgeId: 'empresa-principal',
+      eventType: 'command_ignored',
+      data: {
+        commandId: contractFailRes.command!.command_id,
+        status: 'ignored',
+        error: 'ID ausente ou inválido',
+      },
+    });
+    assert.equal(ignoredEvt.ok, true);
+    assert.equal(contractFailRes.command!.status, 'falha', 'Teste 16d: command_ignored deve marcar comando como falha no ERP');
+    assert.equal(contractFailRes.command!.error_message, 'ID ausente ou inválido');
+    assert.equal(contractFailRes.message!.delivery_status, 'falha');
+
+    const invalidEvtRes = await processBridgeWebhookEvent({ foo: 'bar' });
+    assert.equal(invalidEvtRes.ok, false, 'Teste 16e: Evento inválido não deve ser aceito');
+    assert.ok(
+      loadDb().activity_logs.some((a) => a.entity_type === 'whatsapp_bridge' && a.action === 'evento_sem_tipo'),
+      'Teste 16e: Evento inválido deve gerar trilha de auditoria segura',
+    );
+
+    const statusCmd = await dispatchBridgeCommand(
+      {
+        companyId,
+        bridgeId: 'empresa-principal',
+        action: 'get_status',
+        payload: {},
+      },
+      mockAblyFetchOk,
+    );
+    const statusResultEvt = await processBridgeWebhookEvent({
+      eventId: 'evt-status-result-16',
+      bridgeId: 'empresa-principal',
+      eventType: 'status_result',
+      data: {
+        commandId: statusCmd.command.command_id,
+        connected: true,
+        status: 'connected',
+        phoneNumber: '5586999112233',
+      },
+    });
+    assert.equal(statusResultEvt.ok, true);
+    assert.equal(statusCmd.command.status, 'confirmado', 'Teste 16f: status_result deve confirmar comando get_status');
+
+    const msgErrSend = await sendMessageViaBridge(
+      {
+        companyId,
+        bridgeId: 'empresa-principal',
+        toPhone: '5586988744770',
+        text: 'Teste evento message_error do Bridge',
+        senderType: 'human',
+        authorizeContact: true,
+      },
+      mockAblyFetchOk,
+    );
+    const msgErrEvt = await processBridgeWebhookEvent({
+      eventId: 'evt-msg-error-16',
+      bridgeId: 'empresa-principal',
+      eventType: 'message_error',
+      data: {
+        commandId: msgErrSend.command!.command_id,
+        type: 'send_message',
+        error: 'Falha Baileys ao enviar texto',
+      },
+    });
+    assert.equal(msgErrEvt.ok, true);
+    assert.equal(msgErrSend.command!.status, 'falha', 'Teste 16g: message_error deve marcar comando como falha');
+    assert.equal(msgErrSend.message!.delivery_status, 'falha');
+    assert.equal(msgErrSend.command!.error_message, 'Falha Baileys ao enviar texto');
+
+    console.log('16/16 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
   } finally {
     // Restaura estado original em disco e variáveis de ambiente sem deixar resíduos de teste
     for (const [k, v] of Object.entries(savedEnv)) {
