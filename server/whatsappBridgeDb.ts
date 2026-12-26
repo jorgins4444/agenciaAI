@@ -350,6 +350,16 @@ export async function persistMessageToSupabase(msg: Message): Promise<void> {
     const companyUuid = toUuid(msg.company_id || DEFAULT_COMPANY_ID)!;
     await ensureCompanyRow(companyUuid);
 
+    const toIsoTimestamp = (raw?: string | null): string | null => {
+      if (!raw) return null;
+      const str = String(raw).trim();
+      if (!str) return null;
+      if (/^\d{10}$/.test(str)) return new Date(Number(str) * 1000).toISOString();
+      if (/^\d{13}$/.test(str)) return new Date(Number(str)).toISOString();
+      const ms = Date.parse(str);
+      return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+    };
+
     const row = {
       id: toUuid(msg.id),
       company_id: companyUuid,
@@ -366,9 +376,9 @@ export async function persistMessageToSupabase(msg: Message): Promise<void> {
       template_name: msg.template_name || null,
       delivery_status: msg.delivery_status,
       error_reason: msg.error_reason || null,
-      sent_at: msg.sent_at || null,
-      received_at: msg.received_at || null,
-      created_at: msg.created_at,
+      sent_at: toIsoTimestamp(msg.sent_at),
+      received_at: toIsoTimestamp(msg.received_at),
+      created_at: toIsoTimestamp(msg.created_at) || new Date().toISOString(),
     };
 
     const coreRow = {

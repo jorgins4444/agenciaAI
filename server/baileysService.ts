@@ -338,13 +338,36 @@ export async function startBaileysSession(
       if (!m.key || m.key.fromMe) continue;
       const remoteJid = m.key.remoteJid || '';
       if (!remoteJid || remoteJid.includes('@g.us') || remoteJid.includes('status@broadcast')) continue;
+      const keyAny = m.key as unknown as Record<string, unknown>;
+      const rawMsg = (m.message || {}) as Record<string, unknown>;
+      const innerMsg =
+        ((rawMsg.ephemeralMessage as Record<string, unknown> | undefined)?.message as Record<string, unknown> | undefined) ||
+        ((rawMsg.viewOnceMessage as Record<string, unknown> | undefined)?.message as Record<string, unknown> | undefined) ||
+        ((rawMsg.viewOnceMessageV2 as Record<string, unknown> | undefined)?.message as Record<string, unknown> | undefined) ||
+        rawMsg;
+      const extCtx =
+        ((innerMsg.extendedTextMessage as Record<string, unknown> | undefined)?.contextInfo as Record<string, unknown> | undefined) ||
+        ((innerMsg.imageMessage as Record<string, unknown> | undefined)?.contextInfo as Record<string, unknown> | undefined) ||
+        ((innerMsg.videoMessage as Record<string, unknown> | undefined)?.contextInfo as Record<string, unknown> | undefined) ||
+        ((innerMsg.documentMessage as Record<string, unknown> | undefined)?.contextInfo as Record<string, unknown> | undefined) ||
+        ((innerMsg.audioMessage as Record<string, unknown> | undefined)?.contextInfo as Record<string, unknown> | undefined) ||
+        undefined;
       await inboundHandler({
         event: 'messages.upsert',
         instance: conn.instance_name,
         data: {
-          key: { id: m.key.id, fromMe: false, remoteJid },
+          key: {
+            id: m.key.id,
+            fromMe: false,
+            remoteJid,
+            remoteJidAlt: typeof keyAny.remoteJidAlt === 'string' ? keyAny.remoteJidAlt : undefined,
+            senderPn: typeof keyAny.senderPn === 'string' ? keyAny.senderPn : undefined,
+            participant: typeof m.key.participant === 'string' ? m.key.participant : undefined,
+            participantAlt: typeof keyAny.participantAlt === 'string' ? keyAny.participantAlt : undefined,
+          },
           pushName: m.pushName || '',
-          message: m.message || {},
+          message: innerMsg,
+          quotedMessageId: typeof extCtx?.stanzaId === 'string' ? extCtx.stanzaId : undefined,
         },
       });
     }

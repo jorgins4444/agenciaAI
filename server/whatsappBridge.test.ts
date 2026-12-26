@@ -1026,7 +1026,71 @@ async function runTests(): Promise<void> {
     assert.equal(cmdSecond.ok, false, 'Teste 20m: Segundo comando igual na janela móvel de 30s deve ser bloqueado mesmo com outra chave');
     assert.equal(cmdSecond.duplicate, true, 'Teste 20n: Comando duplicado na janela móvel deve retornar duplicate: true');
 
-    console.log('20/20 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
+    // 21. Respostas inbound com @lid + remoteJidAlt, timestamp Unix em segundos, quotedMessageId e proteção do bridge.phone_number
+    const origBridgePhone = loadDb().whatsapp_bridges?.find((b) => b.bridge_id === 'empresa-principal')?.phone_number || '';
+    const lidTestDigits = '232113039999999';
+    const lidEvt1 = await processBridgeWebhookEvent(
+      {
+        eventId: `evt-lid-alt-${Date.now()}`,
+        bridgeId: 'empresa-principal',
+        eventType: 'message_received',
+        timestamp: 1798303269,
+        data: {
+          messageId: `wamid.lid.alt.${Date.now()}`,
+          from: `${lidTestDigits}@lid`,
+          remoteJidAlt: '558688744768@s.whatsapp.net',
+          senderName: 'Cliente Teste LID',
+          text: 'Resposta com remoteJidAlt',
+          timestamp: '1798303269',
+        },
+      },
+      {},
+    );
+    assert.equal(lidEvt1.ok, true, 'Teste 21a: Mensagem @lid com remoteJidAlt deve ser processada');
+    assert.equal(lidEvt1.processedMessages, 1, 'Teste 21b: Deve registrar 1 mensagem inbound');
+    const savedLidMsg1 = loadDb().messages.find((m) => m.body === 'Resposta com remoteJidAlt');
+    assert.ok(savedLidMsg1, 'Teste 21c: Mensagem deve existir no banco');
+    assert.match(
+      String(savedLidMsg1.received_at || ''),
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+      'Teste 21d: received_at Unix em segundos deve ser convertido para ISO-8601',
+    );
+    assert.equal(
+      loadDb().conversations.some((c) => c.whatsapp === lidTestDigits),
+      false,
+      'Teste 21e: Não deve criar conversa fantasma com número @lid quando remoteJidAlt existe',
+    );
+    const bridgeAfterInbound = loadDb().whatsapp_bridges?.find((b) => b.bridge_id === 'empresa-principal');
+    assert.equal(
+      bridgeAfterInbound?.phone_number || '',
+      origBridgePhone,
+      'Teste 21f: Evento message_received não deve sobrescrever bridge.phone_number',
+    );
+
+    const targetConvIdForLid = savedLidMsg1.conversation_id;
+    const lidEvt2 = await processBridgeWebhookEvent(
+      {
+        eventId: `evt-lid-only-${Date.now()}`,
+        bridgeId: 'empresa-principal',
+        eventType: 'message_received',
+        data: {
+          messageId: `wamid.lid.only.${Date.now()}`,
+          from: `${lidTestDigits}@lid`,
+          senderName: 'Cliente Teste LID',
+          text: 'Segunda resposta apenas com @lid',
+        },
+      },
+      {},
+    );
+    assert.equal(lidEvt2.ok, true, 'Teste 21g: Mensagem @lid subsequente deve ser processada');
+    const savedLidMsg2 = loadDb().messages.find((m) => m.body === 'Segunda resposta apenas com @lid');
+    assert.equal(
+      savedLidMsg2?.conversation_id,
+      targetConvIdForLid,
+      'Teste 21h: Mensagem @lid subsequente deve cair na mesma conversa mapeada',
+    );
+
+    console.log('21/21 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
   } finally {
     // Restaura estado original em disco e variáveis de ambiente sem deixar resíduos de teste
     for (const [k, v] of Object.entries(savedEnv)) {

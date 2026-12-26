@@ -308,7 +308,7 @@ export async function fetchAblyChannelMessages(
   if (!apiKey || !apiKey.includes(':') || !cleanChannel) {
     return { ok: false, messages: [] };
   }
-  const boundedLimit = Math.max(1, Math.min(50, Math.round(limit)));
+  const boundedLimit = Math.max(1, Math.min(100, Math.round(limit)));
   const endpoint = `${ABLY_REST_BASE}/channels/${encodeURIComponent(cleanChannel)}/messages?limit=${boundedLimit}&direction=backwards&clientType=server`;
   const basicToken = Buffer.from(apiKey, 'utf8').toString('base64');
   try {

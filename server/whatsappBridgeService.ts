@@ -1502,11 +1502,161 @@ const OUTBOUND_STATUS_BRIDGE_EVENTS = new Set([
 
 const INBOUND_MESSAGE_BRIDGE_EVENTS = new Set([
   'message.received',
+  'messages.received',
   'messages.upsert',
   'message.upsert',
   'inbound.message',
+  'inbound',
   'whatsapp.message',
+  'whatsapp.message.received',
+  'message',
 ]);
+
+const bridgeLidToPhoneMap = new Map<string, string>();
+
+function normalizeEventTimestamp(raw: unknown, fallbackIso: string): string {
+  if (raw === null || raw === undefined) return fallbackIso;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    const d = new Date(ms);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : fallbackIso;
+  }
+  const str = String(raw).trim();
+  if (!str) return fallbackIso;
+  if (/^\d{10}$/.test(str)) return new Date(Number(str) * 1000).toISOString();
+  if (/^\d{13}$/.test(str)) return new Date(Number(str)).toISOString();
+  const parsed = Date.parse(str);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : fallbackIso;
+}
+
+function unwrapInboundMessageObject(rawMsg: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (!rawMsg) return null;
+  let current: Record<string, unknown> = rawMsg;
+  for (let i = 0; i < 4; i += 1) {
+    const eph = current.ephemeralMessage as Record<string, unknown> | undefined;
+    const vo = current.viewOnceMessage as Record<string, unknown> | undefined;
+    const vo2 = current.viewOnceMessageV2 as Record<string, unknown> | undefined;
+    const vo2e = current.viewOnceMessageV2Extension as Record<string, unknown> | undefined;
+    const dwc = current.documentWithCaptionMessage as Record<string, unknown> | undefined;
+    const next =
+      (eph?.message && typeof eph.message === 'object' ? (eph.message as Record<string, unknown>) : null) ||
+      (vo?.message && typeof vo.message === 'object' ? (vo.message as Record<string, unknown>) : null) ||
+      (vo2?.message && typeof vo2.message === 'object' ? (vo2.message as Record<string, unknown>) : null) ||
+      (vo2e?.message && typeof vo2e.message === 'object' ? (vo2e.message as Record<string, unknown>) : null) ||
+      (dwc?.message && typeof dwc.message === 'object' ? (dwc.message as Record<string, unknown>) : null);
+    if (!next) break;
+    current = next;
+  }
+  return current;
+}
+
+function extractInboundTextBody(data: Record<string, unknown>, msgObj: Record<string, unknown> | null): string {
+  const getObj = (val: unknown): Record<string, unknown> | null =>
+    val && typeof val === 'object' ? (val as Record<string, unknown>) : null;
+  const extTextObj = getObj(msgObj?.extendedTextMessage);
+  const imgObj = getObj(msgObj?.imageMessage);
+  const vidObj = getObj(msgObj?.videoMessage);
+  const docObj = getObj(msgObj?.documentMessage);
+  const btnResp = getObj(msgObj?.buttonsResponseMessage);
+  const listResp = getObj(msgObj?.listResponseMessage);
+  const tplBtnResp = getObj(msgObj?.templateButtonReplyMessage);
+  const text = String(
+    data.text ||
+      data.body ||
+      (typeof data.message === 'string' ? data.message : '') ||
+      msgObj?.conversation ||
+      extTextObj?.text ||
+      imgObj?.caption ||
+      vidObj?.caption ||
+      docObj?.caption ||
+      btnResp?.selectedDisplayText ||
+      listResp?.title ||
+      tplBtnResp?.selectedDisplayText ||
+      '',
+  ).trim();
+  if (text) return text;
+  if (msgObj?.audioMessage) return '[áudio recebido]';
+  if (msgObj?.imageMessage || data.messageType === 'image') return '[imagem recebida]';
+  if (msgObj?.videoMessage || data.messageType === 'video') return '[vídeo recebido]';
+  if (msgObj?.documentMessage || data.messageType === 'document') return '[documento recebido]';
+  if (msgObj?.stickerMessage) return '[figurinha recebida]';
+  return '[mídia recebida]';
+}
+
+function resolveInboundSender(
+  data: Record<string, unknown>,
+  keyObj: Record<string, unknown> | null,
+  msgObj: Record<string, unknown> | null,
+): {
+  isGroupOrBroadcast: boolean;
+  fromPhone: string;
+  senderLid: string;
+  isLidOnly: boolean;
+  quotedMessageId: string;
+} {
+  const candidates = [
+    data.remoteJidAlt,
+    keyObj?.remoteJidAlt,
+    data.senderPn,
+    keyObj?.senderPn,
+    data.sender_pn,
+    data.participantAlt,
+    keyObj?.participantAlt,
+    data.phoneNumber,
+    data.phone_number,
+    data.from,
+    data.sender,
+    data.remoteJid,
+    keyObj?.remoteJid,
+    data.phone,
+    data.participant,
+    keyObj?.participant,
+  ]
+    .map((v) => (typeof v === 'string' ? v.trim() : ''))
+    .filter(Boolean);
+
+  const isGroupOrBroadcast =
+    candidates.length > 0 &&
+    candidates.every((c) => c.includes('@g.us') || c.includes('status@broadcast'));
+
+  const directJidOrPhone = candidates.filter(
+    (c) => !c.includes('@g.us') && !c.includes('status@broadcast'),
+  );
+  const lidCandidate = directJidOrPhone.find((c) => c.toLowerCase().includes('@lid')) || '';
+  const nonLidCandidate =
+    directJidOrPhone.find((c) => !c.toLowerCase().includes('@lid')) || '';
+
+  const senderLid = lidCandidate ? normalizePhoneDigits(lidCandidate) : '';
+  const phoneDigits = nonLidCandidate ? normalizePhoneDigits(nonLidCandidate) : '';
+
+  const getCtxStanzaId = (node: unknown): string => {
+    if (!node || typeof node !== 'object') return '';
+    const ctx = (node as Record<string, unknown>).contextInfo;
+    if (!ctx || typeof ctx !== 'object') return '';
+    const stanza = (ctx as Record<string, unknown>).stanzaId;
+    return typeof stanza === 'string' ? stanza.trim() : '';
+  };
+
+  const quotedMessageId = String(
+    data.quotedMessageId ||
+      data.replyToMessageId ||
+      data.stanzaId ||
+      getCtxStanzaId(msgObj?.extendedTextMessage) ||
+      getCtxStanzaId(msgObj?.imageMessage) ||
+      getCtxStanzaId(msgObj?.videoMessage) ||
+      getCtxStanzaId(msgObj?.documentMessage) ||
+      getCtxStanzaId(msgObj?.audioMessage) ||
+      '',
+  ).trim();
+
+  return {
+    isGroupOrBroadcast,
+    fromPhone: phoneDigits || senderLid,
+    senderLid,
+    isLidOnly: Boolean(!phoneDigits && senderLid),
+    quotedMessageId,
+  };
+}
 
 function mapWhatsappStatus(raw: string): WhatsAppBridge['whatsapp_status'] {
   const s = raw.trim().toLowerCase();
@@ -1547,22 +1697,25 @@ function applyBridgeConnectionFields(
     bridge.status = 'online';
   }
 
-  const userObj = (data.user && typeof data.user === 'object' ? data.user : null) as Record<string, unknown> | null;
-  const meObj = (data.me && typeof data.me === 'object' ? data.me : null) as Record<string, unknown> | null;
-  const phoneCandidate =
-    (typeof data.phoneNumber === 'string' && data.phoneNumber) ||
-    (typeof data.phone_number === 'string' && data.phone_number) ||
-    (typeof data.connectedNumber === 'string' && data.connectedNumber) ||
-    (typeof data.phone === 'string' && data.phone) ||
-    (typeof data.number === 'string' && data.number) ||
-    (typeof data.jid === 'string' && data.jid) ||
-    (typeof userObj?.id === 'string' && userObj.id) ||
-    (typeof meObj?.id === 'string' && meObj.id) ||
-    (typeof rawBodyObj.phoneNumber === 'string' && rawBodyObj.phoneNumber) ||
-    (typeof rawBodyObj.phone === 'string' && rawBodyObj.phone) ||
-    '';
-  if (phoneCandidate) {
-    bridge.phone_number = normalizePhoneDigits(phoneCandidate) || phoneCandidate;
+  // Atualiza o número próprio do Bridge apenas em eventos de status/conexão (nunca em mensagens de clientes)
+  if (STATUS_BRIDGE_EVENTS.has(canonicalEventType)) {
+    const userObj = (data.user && typeof data.user === 'object' ? data.user : null) as Record<string, unknown> | null;
+    const meObj = (data.me && typeof data.me === 'object' ? data.me : null) as Record<string, unknown> | null;
+    const phoneCandidate =
+      (typeof data.phoneNumber === 'string' && data.phoneNumber) ||
+      (typeof data.phone_number === 'string' && data.phone_number) ||
+      (typeof data.connectedNumber === 'string' && data.connectedNumber) ||
+      (typeof data.phone === 'string' && data.phone) ||
+      (typeof data.number === 'string' && data.number) ||
+      (typeof data.jid === 'string' && data.jid) ||
+      (typeof userObj?.id === 'string' && userObj.id) ||
+      (typeof meObj?.id === 'string' && meObj.id) ||
+      (typeof rawBodyObj.phoneNumber === 'string' && rawBodyObj.phoneNumber) ||
+      (typeof rawBodyObj.phone === 'string' && rawBodyObj.phone) ||
+      '';
+    if (phoneCandidate && !phoneCandidate.toLowerCase().includes('@lid')) {
+      bridge.phone_number = normalizePhoneDigits(phoneCandidate) || phoneCandidate;
+    }
   }
 
   const qrCandidate =
@@ -1852,38 +2005,45 @@ export async function processBridgeWebhookEvent(
       }
     } else if (INBOUND_MESSAGE_BRIDGE_EVENTS.has(canonicalEventType)) {
       const keyObj = (data.key && typeof data.key === 'object' ? data.key : null) as Record<string, unknown> | null;
-      const msgObj = (data.message && typeof data.message === 'object' ? data.message : null) as Record<string, unknown> | null;
-      const extTextObj = (msgObj?.extendedTextMessage && typeof msgObj.extendedTextMessage === 'object'
-        ? msgObj.extendedTextMessage
-        : null) as Record<string, unknown> | null;
+      const rawMsgObj = (data.message && typeof data.message === 'object' ? data.message : null) as Record<string, unknown> | null;
+      const msgObj = unwrapInboundMessageObject(rawMsgObj);
       const fromMe = Boolean(data.fromMe ?? keyObj?.fromMe);
-      const rawSender = String(data.from || data.sender || data.remoteJid || keyObj?.remoteJid || data.phone || '');
-      if (!fromMe && rawSender && !rawSender.includes('@g.us') && !rawSender.includes('status@broadcast')) {
-        const fromPhone = normalizePhoneDigits(rawSender);
-        if (!fromPhone) {
-          throw new Error('Número do remetente inválido no evento message.received.');
-        }
-        const messageId = String(data.messageId || data.externalMessageId || keyObj?.id || data.id || rawEventId).trim();
-        const textBody =
-          String(
-            data.text ||
-              data.body ||
-              (typeof data.message === 'string' ? data.message : '') ||
-              msgObj?.conversation ||
-              extTextObj?.text ||
-              '',
-          ).trim() || '[mídia recebida]';
-        const senderName = String(data.senderName || data.pushName || data.contactName || '').trim();
-        const receivedAt = String(data.receivedAt || data.timestamp || now);
+      const senderInfo = resolveInboundSender(data, keyObj, msgObj);
 
-        const resolved = findOrCreateWhatsAppContact({
-          companyId,
-          phone: fromPhone,
-          displayName: senderName || undefined,
-          profileName: senderName || undefined,
-        });
+      if (!fromMe && !senderInfo.isGroupOrBroadcast && senderInfo.fromPhone) {
+        let fromPhone = senderInfo.fromPhone;
+        const { senderLid, quotedMessageId } = senderInfo;
+
+        if (senderLid && !senderInfo.isLidOnly) {
+          bridgeLidToPhoneMap.set(`${companyId}:${senderLid}`, fromPhone);
+        } else if (senderInfo.isLidOnly && senderLid) {
+          const mappedPhone = bridgeLidToPhoneMap.get(`${companyId}:${senderLid}`);
+          if (mappedPhone) {
+            fromPhone = mappedPhone;
+          }
+        }
+
+        const messageId = String(data.messageId || data.externalMessageId || keyObj?.id || data.id || rawEventId).trim();
+        const textBody = extractInboundTextBody(data, msgObj);
+        const senderName = String(data.senderName || data.pushName || data.contactName || '').trim();
+        const receivedAt = normalizeEventTimestamp(data.receivedAt ?? data.timestamp ?? envelope.timestamp, now);
+
+        const quotedConvId = quotedMessageId
+          ? db.messages.find(
+              (m) =>
+                m.external_message_id === quotedMessageId &&
+                isSameCompanyId(m.company_id, companyId),
+            )?.conversation_id
+          : undefined;
 
         let conv =
+          (quotedConvId
+            ? db.conversations.find(
+                (c) =>
+                  isSameCompanyId(c.company_id, companyId) &&
+                  isSameConversationId(c.id, quotedConvId),
+              )
+            : undefined) ||
           db.conversations.find(
             (c) =>
               isSameCompanyId(c.company_id, companyId) &&
@@ -1894,6 +2054,17 @@ export async function processBridgeWebhookEvent(
               isSameCompanyId(c.company_id, companyId) &&
               isSameWhatsAppPhone(c.whatsapp, fromPhone),
           );
+
+        if (conv && senderLid && normalizePhoneDigits(conv.whatsapp) !== senderLid) {
+          bridgeLidToPhoneMap.set(`${companyId}:${senderLid}`, normalizePhoneDigits(conv.whatsapp));
+        }
+
+        const resolved = findOrCreateWhatsAppContact({
+          companyId,
+          phone: conv ? normalizePhoneDigits(conv.whatsapp) || fromPhone : fromPhone,
+          displayName: senderName || undefined,
+          profileName: senderName || undefined,
+        });
 
         if (!conv) {
           conv = {
@@ -1940,7 +2111,7 @@ export async function processBridgeWebhookEvent(
             direction: 'inbound',
             sender_type: 'lead',
             sender: fromPhone,
-            recipient: bridge.phone_number || bridgeId,
+            recipient: bridge.phone_number && bridge.phone_number !== senderLid ? bridge.phone_number : bridgeId,
             message_type:
               data.messageType === 'image' || data.messageType === 'document'
                 ? data.messageType
@@ -1976,17 +2147,19 @@ export async function processBridgeWebhookEvent(
           await persistContactToSupabase(resolved.contact);
           await persistConversationToSupabase(conv);
           if (storedInboundMsg) await persistMessageToSupabase(storedInboundMsg);
+          invalidateWhatsAppInboxCache(companyId);
         } else {
           await persistContactToSupabase(resolved.contact);
           await persistConversationToSupabase(conv);
           if (storedInboundMsg) await persistMessageToSupabase(storedInboundMsg);
+          invalidateWhatsAppInboxCache(companyId);
           if (
             inboundAiCallback &&
             db.ai_agent.is_active &&
             conv.status === 'ia_ativa' &&
             conv.agent_enabled !== false &&
             !conv.auto_messages_paused &&
-            textBody !== '[mídia recebida]' &&
+            !textBody.startsWith('[') &&
             !bridgeConversationLocks.has(conv.id)
           ) {
             bridgeConversationLocks.add(conv.id);
@@ -2096,7 +2269,7 @@ export async function syncBridgesWithAbly(
     // 1. Consulta histórico recente do canal de eventos no Ably REST (idempotente por eventId)
     if (evtChannel && !checkedChannels.has(`msg:${evtChannel}`)) {
       checkedChannels.add(`msg:${evtChannel}`);
-      const hist = await fetchAblyChannelMessages(evtChannel, 20, fetchImpl);
+      const hist = await fetchAblyChannelMessages(evtChannel, 60, fetchImpl);
       if (hist.ok && hist.messages.length > 0) {
         const ordered = [...hist.messages].reverse();
         for (const msg of ordered) {

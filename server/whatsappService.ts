@@ -10,6 +10,7 @@ import {
   invalidateWhatsAppInboxCache,
   isSameCompanyId,
   isSameConversationId,
+  isSameWhatsAppPhone,
   loadConversationByIdFromSupabase,
   loadWhatsAppInboxFromSupabase,
   persistConversationToSupabase,
@@ -963,9 +964,28 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
     const msgId = String(keyObj.id || '');
     const fromMe = Boolean(keyObj.fromMe);
     const remoteJid = String(keyObj.remoteJid || '');
+    const senderCandidates = [
+      keyObj.remoteJidAlt,
+      keyObj.senderPn,
+      keyObj.participantAlt,
+      data.remoteJidAlt,
+      data.senderPn,
+      data.sender_pn,
+      keyObj.remoteJid,
+      keyObj.participant,
+      data.from,
+      data.sender,
+      data.phone,
+    ]
+      .map((v) => (typeof v === 'string' ? v.trim() : ''))
+      .filter(Boolean);
+    const preferredSender =
+      senderCandidates.find((c) => !c.toLowerCase().includes('@lid') && !c.includes('@g.us') && !c.includes('status@broadcast')) ||
+      senderCandidates.find((c) => !c.includes('@g.us') && !c.includes('status@broadcast')) ||
+      remoteJid;
 
     // Ignora mensagens enviadas por nós mesmos e chats de grupo (@g.us)
-    if (fromMe || !remoteJid || remoteJid.includes('@g.us') || remoteJid.includes('status@broadcast')) {
+    if (fromMe || !preferredSender || preferredSender.includes('@g.us') || preferredSender.includes('status@broadcast')) {
       return { event, processedMessages, updatedStatuses, duplicatesSkipped, optOutsDetected, aiRepliesTriggered, connectionUpdated };
     }
 
@@ -979,17 +999,38 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
       return { event, processedMessages, updatedStatuses, duplicatesSkipped, optOutsDetected, aiRepliesTriggered, connectionUpdated };
     }
 
-    const msgContent = (data.message || {}) as Record<string, unknown>;
+    const rawMsgContent = (data.message || {}) as Record<string, unknown>;
+    const msgContent =
+      ((rawMsgContent.ephemeralMessage as Record<string, unknown> | undefined)?.message as Record<string, unknown> | undefined) ||
+      ((rawMsgContent.viewOnceMessage as Record<string, unknown> | undefined)?.message as Record<string, unknown> | undefined) ||
+      ((rawMsgContent.viewOnceMessageV2 as Record<string, unknown> | undefined)?.message as Record<string, unknown> | undefined) ||
+      rawMsgContent;
     const textBody = String(
       msgContent.conversation ||
         (msgContent.extendedTextMessage as Record<string, unknown> | undefined)?.text ||
         (msgContent.imageMessage as Record<string, unknown> | undefined)?.caption ||
+        (msgContent.videoMessage as Record<string, unknown> | undefined)?.caption ||
         (msgContent.documentMessage as Record<string, unknown> | undefined)?.caption ||
+        (msgContent.buttonsResponseMessage as Record<string, unknown> | undefined)?.selectedDisplayText ||
+        (msgContent.listResponseMessage as Record<string, unknown> | undefined)?.title ||
+        (msgContent.templateButtonReplyMessage as Record<string, unknown> | undefined)?.selectedDisplayText ||
         '',
     ).trim();
 
-    const phoneRaw = remoteJid.replace(/@s\.whatsapp\.net$/i, '').replace(/@c\.us$/i, '');
-    const fromPhone = normalizeBrazilianPhone(phoneRaw) || phoneRaw;
+    const quotedStanzaId = String(
+      data.quotedMessageId ||
+        ((msgContent.extendedTextMessage as Record<string, unknown> | undefined)?.contextInfo as Record<string, unknown> | undefined)?.stanzaId ||
+        ((msgContent.imageMessage as Record<string, unknown> | undefined)?.contextInfo as Record<string, unknown> | undefined)?.stanzaId ||
+        ((msgContent.videoMessage as Record<string, unknown> | undefined)?.contextInfo as Record<string, unknown> | undefined)?.stanzaId ||
+        '',
+    ).trim();
+
+    const phoneRaw = preferredSender
+      .replace(/@s\.whatsapp\.net$/i, '')
+      .replace(/@c\.us$/i, '')
+      .replace(/@lid$/i, '')
+      .split(':')[0];
+    const fromPhone = normalizeBrazilianPhone(phoneRaw) || phoneRaw.replace(/\D/g, '') || phoneRaw;
     const contactName = String(data.pushName || '');
 
     if (msgId) {
@@ -1004,16 +1045,27 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
       }
     }
 
-    let conv = db.conversations.find(
-      (c) => isSameCompanyId(c.company_id, companyId) && normalizeBrazilianPhone(c.whatsapp) === fromPhone,
-    );
+    const quotedConvId = quotedStanzaId
+      ? db.messages.find((m) => m.external_message_id === quotedStanzaId && isSameCompanyId(m.company_id, companyId))?.conversation_id
+      : undefined;
+
+    let conv =
+      (quotedConvId ? db.conversations.find((c) => isSameCompanyId(c.company_id, companyId) && isSameConversationId(c.id, quotedConvId)) : undefined) ||
+      db.conversations.find(
+        (c) =>
+          isSameCompanyId(c.company_id, companyId) &&
+          (normalizeBrazilianPhone(c.whatsapp) === fromPhone || isSameWhatsAppPhone(c.whatsapp, fromPhone)),
+      );
 
     if (!conv) {
       const lead = db.leads.find(
         (l) =>
           !l.deleted_at &&
           isSameCompanyId(l.company_id, companyId) &&
-          (normalizeBrazilianPhone(l.whatsapp) === fromPhone || normalizeBrazilianPhone(l.phone) === fromPhone),
+          (normalizeBrazilianPhone(l.whatsapp) === fromPhone ||
+            normalizeBrazilianPhone(l.phone) === fromPhone ||
+            isSameWhatsAppPhone(l.whatsapp, fromPhone) ||
+            isSameWhatsAppPhone(l.phone, fromPhone)),
       );
       conv = {
         id: `conv-${crypto.randomUUID().slice(0, 8)}`,
