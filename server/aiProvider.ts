@@ -401,6 +401,11 @@ export function getProviderEnvStatus() {
       process.env.EVOLUTION_WEBHOOK_SECRET || process.env.EVOLUTION_API_KEY,
     ),
     payment_webhook_configured: Boolean(process.env.PAYMENT_WEBHOOK_SECRET),
+    mercadopago_configured: Boolean((process.env.MERCADOPAGO_ACCESS_TOKEN || '').trim().length >= 10),
+    mercadopago_oauth_configured: Boolean(
+      (process.env.MERCADOPAGO_CLIENT_ID || '').trim().length >= 4 &&
+        (process.env.MERCADOPAGO_CLIENT_SECRET || '').trim().length >= 8,
+    ),
     hostinger_sftp_configured: Boolean(
       process.env.HOSTINGER_SFTP_HOST && process.env.HOSTINGER_SFTP_USER,
     ),

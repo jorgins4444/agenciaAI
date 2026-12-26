@@ -129,6 +129,10 @@ export interface AgencyDatabase {
     default_demo_domain: string;
     whatsapp_business_number: string;
     payment_provider_name: string;
+    pix_key_type?: 'cpf' | 'cnpj' | 'email' | 'telefone' | 'aleatoria' | '';
+    pix_key?: string;
+    pix_receiver_name?: string;
+    pix_instructions?: string;
   };
   runtime_env?: Record<
     string,
@@ -339,7 +343,11 @@ function buildInitialDb(): AgencyDatabase {
       currency: 'BRL',
       default_demo_domain: '',
       whatsapp_business_number: '',
-      payment_provider_name: 'Gateway compatível via webhook HMAC',
+      payment_provider_name: 'Mercado Pago / Pix direto',
+      pix_key_type: '',
+      pix_key: '',
+      pix_receiver_name: 'Agência Digital IA',
+      pix_instructions: 'Após o pagamento via Pix, envie o comprovante por aqui para liberarmos seu pedido.',
     },
     runtime_env: {},
   };
@@ -381,6 +389,17 @@ export function loadDb(): AgencyDatabase {
       if (!parsed.ai_agent_logs) parsed.ai_agent_logs = [];
       if (!parsed.runtime_env) parsed.runtime_env = {};
       if (!parsed.revoked_sessions) parsed.revoked_sessions = [];
+      if (!parsed.system_settings) {
+        parsed.system_settings = buildInitialDb().system_settings;
+      } else {
+        parsed.system_settings.pix_key_type = parsed.system_settings.pix_key_type ?? '';
+        parsed.system_settings.pix_key = parsed.system_settings.pix_key ?? '';
+        parsed.system_settings.pix_receiver_name =
+          parsed.system_settings.pix_receiver_name ?? parsed.system_settings.agency_name ?? 'Agência Digital IA';
+        parsed.system_settings.pix_instructions =
+          parsed.system_settings.pix_instructions ??
+          'Após o pagamento via Pix, envie o comprovante por aqui para liberarmos seu pedido.';
+      }
       // Garante presença de todos os provedores de IA integrados (Gemini, NVIDIA NIM e GLM Z.AI)
       const seedProviders = buildSeedProviders();
       const allowedProviderIds = new Set(['gemini', 'nvidia', 'zai']);

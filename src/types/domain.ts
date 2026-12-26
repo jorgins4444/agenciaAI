@@ -647,9 +647,47 @@ export interface Order {
   amount: number;
   status: 'aguardando_pagamento' | 'pago' | 'cancelado' | 'estornado';
   checkout_url: string;
+  provider?: 'mercadopago' | 'pix_direto' | 'webhook_gateway' | string;
+  external_preference_id?: string | null;
   contract_accepted_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export type PixKeyType = 'cpf' | 'cnpj' | 'email' | 'telefone' | 'aleatoria' | '';
+
+export interface PaymentPixSettings {
+  pix_key_type: PixKeyType;
+  pix_key: string;
+  pix_receiver_name: string;
+  pix_instructions: string;
+  configured: boolean;
+}
+
+export interface MercadoPagoPublicStatus {
+  api_configured: boolean;
+  oauth_configured: boolean;
+  has_access_token: boolean;
+  masked_access_token: string;
+  has_client_id: boolean;
+  masked_client_id: string;
+  has_client_secret: boolean;
+  has_refresh_token: boolean;
+  has_webhook_secret: boolean;
+  sandbox: boolean;
+  base_url: string;
+  oauth_token_url: string;
+  mcp_url: string;
+  mcp_server_config: {
+    mcp: {
+      servers: {
+        'mercadopago-mcp-server': {
+          type: 'http';
+          url: string;
+        };
+      };
+    };
+  };
 }
 
 export interface Payment {

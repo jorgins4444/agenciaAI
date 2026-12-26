@@ -132,6 +132,20 @@ import {
   shouldRenewSessionToken,
   verifyPassword,
 } from './server/store.ts';
+import {
+  applyConfirmedOrderPayment,
+  callMercadoPagoMcpTool,
+  createMercadoPagoCheckout,
+  exchangeOrRefreshMercadoPagoToken,
+  formatPixCustomerMessage,
+  getMercadoPagoPublicStatus,
+  getPixSettings,
+  listMercadoPagoMcpTools,
+  sanitizeMercadoPagoMcpUrl,
+  updatePixSettings,
+  verifyMercadoPagoPayment,
+  verifyMercadoPagoWebhookSignature,
+} from './server/mercadoPagoService.ts';
 import type { LeadStatus, UserProfile, WhatsAppConnection } from './src/types/domain.ts';
 
 registerBaileysInboundHandler(processEvolutionWebhookPayload);
@@ -3333,16 +3347,245 @@ app.post('/api/integrations/whatsapp/events', async (req: Request & { rawBody?: 
 });
 
 // ============================================================================
-// VENDAS, PROPOSTAS, PEDIDOS, PAGAMENTOS (Webhook HMAC) E CLIENTES
+// VENDAS, PROPOSTAS, PEDIDOS, PAGAMENTOS (Pix + Mercado Pago + MCP) E CLIENTES
 // ============================================================================
+function resolveRequestOrigin(req: Request): string {
+  const configured = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (configured) return configured;
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  if (!host || !/^[a-zA-Z0-9._:-]+$/.test(host)) return '';
+  return `${proto === 'http' ? 'http' : 'https'}://${host}`;
+}
+
 app.get('/api/commerce', requireAuth, (_req, res) => {
   const db = loadDb();
+  const pixSettings = getPixSettings();
   res.json({
     proposals: db.proposals,
     orders: db.orders,
     payments: db.payments,
     clients: db.clients,
+    pix_settings: pixSettings,
+    pix_message_preview: formatPixCustomerMessage(pixSettings),
+    mercadopago: getMercadoPagoPublicStatus(),
   });
+});
+
+app.get('/api/payments/settings', requireAuth, (_req, res) => {
+  const pixSettings = getPixSettings();
+  res.json({
+    pix_settings: pixSettings,
+    pix_message_preview: formatPixCustomerMessage(pixSettings),
+    mercadopago: getMercadoPagoPublicStatus(),
+  });
+});
+
+app.put('/api/payments/pix', requireAuth, (req: AuthRequest, res) => {
+  const schema = z.object({
+    pix_key_type: z.enum(['', 'cpf', 'cnpj', 'email', 'telefone', 'aleatoria']).optional(),
+    pix_key: z.string().trim().max(140),
+    pix_receiver_name: z.string().trim().max(120).optional(),
+    pix_instructions: z.string().trim().max(400).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Verifique os dados da Chave Pix informada.');
+    return;
+  }
+  const updated = updatePixSettings(
+    {
+      pix_key_type: parsed.data.pix_key_type,
+      pix_key: parsed.data.pix_key,
+      pix_receiver_name: parsed.data.pix_receiver_name,
+      pix_instructions: parsed.data.pix_instructions,
+    },
+    req.user?.full_name || 'Usuário',
+  );
+  res.json({
+    ok: true,
+    pix_settings: updated,
+    pix_message_preview: formatPixCustomerMessage(updated),
+  });
+});
+
+app.put('/api/payments/mercadopago/config', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    access_token: z.string().trim().max(300).optional(),
+    client_id: z.string().trim().max(120).optional(),
+    client_secret: z.string().trim().max(240).optional(),
+    refresh_token: z.string().trim().max(300).optional(),
+    webhook_secret: z.string().trim().max(240).optional(),
+    mcp_url: z.string().trim().max(240).optional(),
+    sandbox: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Parâmetros de configuração do Mercado Pago inválidos.');
+    return;
+  }
+
+  const values: Record<string, string> = {};
+  if (parsed.data.access_token) values.MERCADOPAGO_ACCESS_TOKEN = parsed.data.access_token;
+  if (parsed.data.client_id) values.MERCADOPAGO_CLIENT_ID = parsed.data.client_id;
+  if (parsed.data.client_secret) values.MERCADOPAGO_CLIENT_SECRET = parsed.data.client_secret;
+  if (parsed.data.refresh_token) values.MERCADOPAGO_REFRESH_TOKEN = parsed.data.refresh_token;
+  if (parsed.data.webhook_secret) values.MERCADOPAGO_WEBHOOK_SECRET = parsed.data.webhook_secret;
+  if (parsed.data.mcp_url !== undefined) {
+    values.MERCADOPAGO_MCP_URL = sanitizeMercadoPagoMcpUrl(parsed.data.mcp_url);
+  }
+  if (parsed.data.sandbox !== undefined) {
+    values.MERCADOPAGO_SANDBOX = parsed.data.sandbox ? 'true' : 'false';
+  }
+
+  if (Object.keys(values).length === 0) {
+    res.json({ ok: true, mercadopago: getMercadoPagoPublicStatus() });
+    return;
+  }
+
+  const saveRes = await saveRuntimeConfigValues(values, req.user?.full_name || 'Administrador');
+  if (!saveRes.ok) {
+    safeError(res, 400, saveRes.error || 'Falha ao salvar configuração do Mercado Pago.');
+    return;
+  }
+
+  logActivity(
+    'payments',
+    'mercadopago',
+    'config_mp',
+    `Configurações do Mercado Pago atualizadas (${saveRes.updatedKeys.join(', ')})`,
+    req.user?.full_name || 'Administrador',
+  );
+
+  res.json({
+    ok: true,
+    supabase_saved: saveRes.supabaseSaved,
+    warning: saveRes.warning || null,
+    mercadopago: getMercadoPagoPublicStatus(),
+  });
+});
+
+app.post('/api/payments/mercadopago/oauth-token', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    grant_type: z.enum(['refresh_token', 'client_credentials', 'authorization_code']).optional(),
+    code: z.string().trim().max(300).optional(),
+    redirect_uri: z.string().trim().max(400).optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    safeError(res, 400, 'Parâmetros OAuth inválidos.');
+    return;
+  }
+  try {
+    const result = await exchangeOrRefreshMercadoPagoToken({
+      grant_type: parsed.data.grant_type,
+      code: parsed.data.code,
+      redirect_uri: parsed.data.redirect_uri,
+      actor: req.user?.full_name || 'Administrador',
+    });
+    res.json({
+      ...result,
+      mercadopago: getMercadoPagoPublicStatus(),
+    });
+  } catch (err: unknown) {
+    safeError(res, 400, err instanceof Error ? err.message : 'Erro ao obter token OAuth no Mercado Pago.');
+  }
+});
+
+app.post('/api/payments/mercadopago/checkout', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    order_id: z.string().trim().max(80).optional(),
+    order_number: z.string().trim().max(80).optional(),
+    proposal_id: z.string().trim().max(80).optional(),
+    lead_id: z.string().trim().max(80).optional(),
+    title: z.string().trim().max(180).optional(),
+    description: z.string().trim().max(240).optional(),
+    amount: z.number().positive().max(500000).optional(),
+    payer_email: z.string().trim().max(160).optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    safeError(res, 400, 'Dados inválidos para gerar checkout externo no Mercado Pago.');
+    return;
+  }
+  try {
+    const result = await createMercadoPagoCheckout({
+      orderIdOrNumber: parsed.data.order_id || parsed.data.order_number,
+      proposalId: parsed.data.proposal_id,
+      leadId: parsed.data.lead_id,
+      title: parsed.data.title,
+      description: parsed.data.description,
+      amount: parsed.data.amount,
+      payerEmail: parsed.data.payer_email,
+      appOrigin: resolveRequestOrigin(req),
+      actor: req.user?.full_name || 'Usuário',
+    });
+    res.status(201).json(result);
+  } catch (err: unknown) {
+    safeError(res, 400, err instanceof Error ? err.message : 'Falha ao criar checkout no Mercado Pago.');
+  }
+});
+
+app.post('/api/payments/mercadopago/check', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    payment_id: z.string().trim().max(80).optional(),
+    order_id: z.string().trim().max(80).optional(),
+    order_number: z.string().trim().max(80).optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    safeError(res, 400, 'Informe payment_id ou pedido para consulta no Mercado Pago.');
+    return;
+  }
+  try {
+    const result = await verifyMercadoPagoPayment({
+      paymentId: parsed.data.payment_id,
+      orderIdOrNumber: parsed.data.order_id || parsed.data.order_number,
+      actor: req.user?.full_name || 'Consulta Mercado Pago',
+    });
+    res.json(result);
+  } catch (err: unknown) {
+    safeError(res, 400, err instanceof Error ? err.message : 'Erro ao consultar pagamento no Mercado Pago.');
+  }
+});
+
+app.get('/api/payments/mercadopago/mcp/tools', requireAuth, async (_req, res) => {
+  try {
+    const result = await listMercadoPagoMcpTools();
+    res.json(result);
+  } catch (err: unknown) {
+    safeError(res, 400, err instanceof Error ? err.message : 'Erro ao conectar no MCP do Mercado Pago.');
+  }
+});
+
+app.post('/api/payments/mercadopago/mcp/call', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    tool_name: z.string().trim().min(1).max(120),
+    arguments: z.record(z.string(), z.unknown()).optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    safeError(res, 400, 'Informe tool_name e arguments válidos para o MCP do Mercado Pago.');
+    return;
+  }
+  try {
+    const result = await callMercadoPagoMcpTool(parsed.data.tool_name, parsed.data.arguments || {});
+    logActivity(
+      'payments',
+      'mercadopago_mcp',
+      'mcp_call',
+      `Ferramenta MCP Mercado Pago executada: ${parsed.data.tool_name}`,
+      req.user?.full_name || 'Usuário',
+    );
+    res.json(result);
+  } catch (err: unknown) {
+    safeError(res, 400, err instanceof Error ? err.message : 'Erro ao executar ferramenta no MCP do Mercado Pago.');
+  }
 });
 
 app.post('/api/proposals', requireAuth, (req: AuthRequest, res) => {
@@ -3397,8 +3640,11 @@ app.post('/api/proposals', requireAuth, (req: AuthRequest, res) => {
   res.status(201).json({ proposal: prop });
 });
 
-app.post('/api/orders/from-proposal', requireAuth, (req: AuthRequest, res) => {
-  const schema = z.object({ proposal_id: z.string().min(1) });
+app.post('/api/orders/from-proposal', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    proposal_id: z.string().min(1),
+    generate_mercadopago_checkout: z.boolean().optional(),
+  });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     safeError(res, 400, 'Proposta inválida.');
@@ -3420,7 +3666,9 @@ app.post('/api/orders/from-proposal', requireAuth, (req: AuthRequest, res) => {
     client_id: null,
     amount: prop.total_initial,
     status: 'aguardando_pagamento' as const,
-    checkout_url: `https://checkout.agenciadigital.exemplo/${num}`,
+    checkout_url: '',
+    provider: 'manual',
+    external_preference_id: null,
     contract_accepted_at: null,
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
@@ -3428,8 +3676,62 @@ app.post('/api/orders/from-proposal', requireAuth, (req: AuthRequest, res) => {
   db.orders.unshift(order);
   prop.status = 'aceita';
   persistDb();
-  logActivity('orders', order.id, 'criacao', `Pedido ${order.order_number} gerado (aguardando confirmação do webhook)`, req.user?.full_name || 'Usuário');
-  res.status(201).json({ order });
+  logActivity('orders', order.id, 'criacao', `Pedido ${order.order_number} gerado (aguardando pagamento)`, req.user?.full_name || 'Usuário');
+
+  let checkoutWarning: string | null = null;
+  const mpStatus = getMercadoPagoPublicStatus();
+  const shouldCreateMpCheckout =
+    parsed.data.generate_mercadopago_checkout === true ||
+    (parsed.data.generate_mercadopago_checkout !== false && (mpStatus.api_configured || mpStatus.oauth_configured));
+
+  if (shouldCreateMpCheckout) {
+    try {
+      await createMercadoPagoCheckout({
+        orderIdOrNumber: order.id,
+        title: prop.title,
+        appOrigin: resolveRequestOrigin(req),
+        actor: req.user?.full_name || 'Usuário',
+      });
+    } catch (err: unknown) {
+      checkoutWarning = err instanceof Error ? err.message : 'Checkout Mercado Pago não gerado automaticamente.';
+    }
+  }
+
+  res.status(201).json({ order, checkout_warning: checkoutWarning });
+});
+
+// Webhook oficial do Mercado Pago (verifica assinatura opcional + confirma diretamente na API /v1/payments/{id})
+app.post('/api/webhooks/mercadopago', async (req: Request & { rawBody?: Buffer }, res) => {
+  if (!verifyMercadoPagoWebhookSignature(req)) {
+    safeError(res, 401, 'Assinatura x-signature do Mercado Pago inválida.');
+    return;
+  }
+
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const dataObj = body.data && typeof body.data === 'object' ? (body.data as Record<string, unknown>) : {};
+  const topic = String(body.type || body.topic || req.query?.topic || req.query?.type || '').toLowerCase();
+  const paymentId = String(req.query?.['data.id'] || dataObj.id || req.query?.id || '').trim();
+
+  if (!paymentId || (topic && !topic.includes('payment'))) {
+    res.json({ ok: true, ignored: true });
+    return;
+  }
+
+  try {
+    const result = await verifyMercadoPagoPayment({
+      paymentId,
+      actor: 'Webhook Mercado Pago',
+    });
+    res.json({
+      ok: true,
+      found: result.found,
+      confirmed: result.confirmed,
+      duplicate: result.duplicate,
+      mp_status: result.mp_status,
+    });
+  } catch (err: unknown) {
+    safeError(res, 502, err instanceof Error ? err.message : 'Erro ao consultar pagamento no Mercado Pago.');
+  }
 });
 
 // Webhook seguro de pagamentos (NÃO marca pedido pago por simples retorno do navegador)
@@ -3465,62 +3767,22 @@ app.post('/api/webhooks/payments', (req: Request & { rawBody?: Buffer }, res) =>
     return;
   }
   const db = loadDb();
-  if (db.payments.some((p) => p.idempotency_key === parsed.data.idempotency_key)) {
-    res.json({ ok: true, duplicate: true });
-    return;
-  }
   const order = db.orders.find((o) => o.order_number === parsed.data.order_number);
   if (!order) {
     safeError(res, 404, 'Pedido não encontrado.');
     return;
   }
-  const now = new Date().toISOString();
-  const confirmed = parsed.data.event === 'payment.confirmed';
-  const payment = {
-    id: `pay-${crypto.randomUUID().slice(0, 8)}`,
-    order_id: order.id,
-    order_number: order.order_number,
+  const applied = applyConfirmedOrderPayment({
+    order,
     provider: 'webhook_gateway',
-    external_payment_id: parsed.data.external_payment_id,
-    idempotency_key: parsed.data.idempotency_key,
+    externalPaymentId: parsed.data.external_payment_id,
+    idempotencyKey: parsed.data.idempotency_key,
     method: parsed.data.method,
     amount: parsed.data.amount,
-    status: confirmed ? ('confirmado' as const) : ('falha' as const),
-    receipt_code: `COMP-${new Date().getFullYear()}-${String(db.payments.length + 1).padStart(4, '0')}`,
-    confirmed_at: confirmed ? now : null,
-    created_at: now,
-  };
-  db.payments.unshift(payment);
-  if (confirmed) {
-    order.status = 'pago';
-    order.updated_at = now;
-    const lead = db.leads.find((l) => l.id === order.lead_id);
-    if (lead) {
-      lead.status = 'venda_concluida';
-      lead.updated_at = now;
-      if (!db.clients.some((c) => c.lead_id === lead.id)) {
-        const client = {
-          id: `cli-${crypto.randomUUID().slice(0, 8)}`,
-          lead_id: lead.id,
-          name: lead.company_name,
-          contact_name: lead.contact_name,
-          email: lead.email,
-          whatsapp: lead.whatsapp,
-          niche: lead.niche,
-          city: lead.city,
-          state: lead.state,
-          monthly_fee: 39.9,
-          status: 'implantacao' as const,
-          created_at: now,
-        };
-        db.clients.unshift(client);
-        order.client_id = client.id;
-      }
-    }
-    logActivity('payments', payment.id, 'confirmado', `Pagamento confirmado via webhook para ${order.order_number}`, 'Webhook HMAC');
-  }
-  persistDb();
-  res.json({ ok: true, payment });
+    status: parsed.data.event === 'payment.confirmed' ? 'confirmado' : 'falha',
+    actor: 'Webhook HMAC',
+  });
+  res.json({ ok: true, duplicate: applied.duplicate, payment: applied.payment });
 });
 
 // ============================================================================

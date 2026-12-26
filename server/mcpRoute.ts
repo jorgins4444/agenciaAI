@@ -57,6 +57,17 @@ import {
   upsertLeadToSupabase,
   upsertLeadsBatchToSupabase,
 } from './supabaseLeads.ts';
+import {
+  callMercadoPagoMcpTool,
+  createMercadoPagoCheckout,
+  exchangeOrRefreshMercadoPagoToken,
+  formatPixCustomerMessage,
+  getMercadoPagoPublicStatus,
+  getPixSettings,
+  listMercadoPagoMcpTools,
+  updatePixSettings,
+  verifyMercadoPagoPayment,
+} from './mercadoPagoService.ts';
 import type { LeadStatus } from '../src/types/domain.ts';
 
 interface JsonRpcRequest {
@@ -1536,14 +1547,26 @@ function buildTools(): ToolDefinition[] {
     },
     {
       name: 'orders_create_from_proposal',
-      description: 'Converte uma proposta comercial em pedido de pagamento.',
+      description:
+        'Converte uma proposta comercial em pedido de pagamento e, se solicitado ou configurado, gera o link de checkout externo no Mercado Pago.',
       inputSchema: {
         type: 'object',
         required: ['proposal_id'],
-        properties: { proposal_id: { type: 'string' } },
+        properties: {
+          proposal_id: { type: 'string' },
+          generate_mercadopago_checkout: {
+            type: 'boolean',
+            description: 'Quando true (ou se Mercado Pago estiver configurado), gera checkout externo automaticamente.',
+          },
+        },
       },
-      execute: (args) => {
-        const { proposal_id } = z.object({ proposal_id: z.string().min(1) }).parse(args);
+      execute: async (args) => {
+        const { proposal_id, generate_mercadopago_checkout } = z
+          .object({
+            proposal_id: z.string().min(1),
+            generate_mercadopago_checkout: z.boolean().optional(),
+          })
+          .parse(args);
         const db = loadDb();
         const proposal = db.proposals.find((p) => p.id === proposal_id);
         if (!proposal) throw new Error('Proposta não encontrada.');
@@ -1558,6 +1581,8 @@ function buildTools(): ToolDefinition[] {
           amount: proposal.total_initial,
           status: 'aguardando_pagamento' as const,
           checkout_url: '',
+          provider: 'manual',
+          external_preference_id: null,
           contract_accepted_at: null,
           created_at: now,
           updated_at: now,
@@ -1565,7 +1590,252 @@ function buildTools(): ToolDefinition[] {
         proposal.status = 'aceita';
         db.orders.unshift(order);
         persistDb();
-        return { order };
+
+        let checkout_warning: string | null = null;
+        const mpStatus = getMercadoPagoPublicStatus();
+        const shouldGenerateMp =
+          generate_mercadopago_checkout === true ||
+          (generate_mercadopago_checkout !== false && (mpStatus.api_configured || mpStatus.oauth_configured));
+
+        if (shouldGenerateMp) {
+          try {
+            await createMercadoPagoCheckout({
+              orderIdOrNumber: order.id,
+              title: proposal.title,
+              appOrigin: process.env.APP_URL || '',
+              actor: 'Integração MCP',
+            });
+          } catch (err: unknown) {
+            checkout_warning = err instanceof Error ? err.message : 'Falha ao gerar checkout no Mercado Pago.';
+          }
+        }
+
+        return { order, checkout_warning };
+      },
+    },
+    {
+      name: 'payment_pix_get',
+      description:
+        'Retorna a Chave Pix configurada (CPF, CNPJ, E-mail, Telefone ou Aleatória), dados do favorecido e uma mensagem pronta para enviar ao cliente no WhatsApp.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          amount: { type: 'number', description: 'Valor opcional em BRL para incluir na mensagem.' },
+          order_number: { type: 'string', description: 'Número do pedido opcional.' },
+          client_name: { type: 'string', description: 'Nome do cliente/empresa opcional.' },
+          checkout_url: { type: 'string', description: 'URL de checkout externo opcional para incluir como alternativa.' },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const input = z
+          .object({
+            amount: z.number().positive().optional(),
+            order_number: z.string().trim().max(80).optional(),
+            client_name: z.string().trim().max(120).optional(),
+            checkout_url: z.string().trim().max(500).optional(),
+          })
+          .parse(args || {});
+        const pix = getPixSettings();
+        const message = formatPixCustomerMessage(pix, {
+          amount: input.amount,
+          orderNumber: input.order_number,
+          clientName: input.client_name,
+          checkoutUrl: input.checkout_url,
+        });
+        return {
+          pix_settings: pix,
+          customer_message: message,
+        };
+      },
+    },
+    {
+      name: 'payment_pix_update',
+      description:
+        'Cadastra ou atualiza a Chave Pix da agência (E-mail, CPF, CNPJ, Telefone ou Aleatória), nome do favorecido e instruções de envio de comprovante.',
+      inputSchema: {
+        type: 'object',
+        required: ['pix_key'],
+        properties: {
+          pix_key_type: {
+            type: 'string',
+            enum: ['', 'cpf', 'cnpj', 'email', 'telefone', 'aleatoria'],
+          },
+          pix_key: { type: 'string' },
+          pix_receiver_name: { type: 'string' },
+          pix_instructions: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const input = z
+          .object({
+            pix_key_type: z.enum(['', 'cpf', 'cnpj', 'email', 'telefone', 'aleatoria']).optional(),
+            pix_key: z.string().trim().max(140),
+            pix_receiver_name: z.string().trim().max(120).optional(),
+            pix_instructions: z.string().trim().max(400).optional(),
+          })
+          .parse(args || {});
+        const updated = updatePixSettings(input, 'Integração MCP');
+        return {
+          ok: true,
+          pix_settings: updated,
+          customer_message: formatPixCustomerMessage(updated),
+        };
+      },
+    },
+    {
+      name: 'mercadopago_status',
+      description:
+        'Consulta o status da integração com Mercado Pago (API, OAuth /oauth/token, modo sandbox/produção e JSON do servidor MCP https://mcp.mercadopago.com/mcp), sem expor segredos.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      execute: () => getMercadoPagoPublicStatus(),
+    },
+    {
+      name: 'mercadopago_oauth_refresh',
+      description:
+        'Obtém ou renova o access_token do Mercado Pago via POST https://api.mercadopago.com/oauth/token usando Client ID / Client Secret / Refresh Token configurados.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          grant_type: {
+            type: 'string',
+            enum: ['refresh_token', 'client_credentials', 'authorization_code'],
+          },
+          code: { type: 'string' },
+          redirect_uri: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const input = z
+          .object({
+            grant_type: z.enum(['refresh_token', 'client_credentials', 'authorization_code']).optional(),
+            code: z.string().trim().max(300).optional(),
+            redirect_uri: z.string().trim().max(400).optional(),
+          })
+          .parse(args || {});
+        return exchangeOrRefreshMercadoPagoToken({
+          grant_type: input.grant_type,
+          code: input.code,
+          redirect_uri: input.redirect_uri,
+          actor: 'Integração MCP',
+        });
+      },
+    },
+    {
+      name: 'mercadopago_create_checkout',
+      description:
+        'Gera um link de checkout externo real no Mercado Pago (Checkout Pro / Checkout Externo) vinculado a um pedido, proposta ou valor avulso em BRL.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          order_id: { type: 'string' },
+          order_number: { type: 'string' },
+          proposal_id: { type: 'string' },
+          lead_id: { type: 'string' },
+          title: { type: 'string' },
+          description: { type: 'string' },
+          amount: { type: 'number' },
+          payer_email: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const input = z
+          .object({
+            order_id: z.string().trim().max(80).optional(),
+            order_number: z.string().trim().max(80).optional(),
+            proposal_id: z.string().trim().max(80).optional(),
+            lead_id: z.string().trim().max(80).optional(),
+            title: z.string().trim().max(180).optional(),
+            description: z.string().trim().max(240).optional(),
+            amount: z.number().positive().max(500000).optional(),
+            payer_email: z.string().trim().max(160).optional(),
+          })
+          .parse(args || {});
+        const res = await createMercadoPagoCheckout({
+          orderIdOrNumber: input.order_id || input.order_number,
+          proposalId: input.proposal_id,
+          leadId: input.lead_id,
+          title: input.title,
+          description: input.description,
+          amount: input.amount,
+          payerEmail: input.payer_email,
+          appOrigin: process.env.APP_URL || '',
+          actor: 'Integração MCP',
+        });
+        const pix = getPixSettings();
+        return {
+          ...res,
+          pix_configured: pix.configured,
+          payment_message_with_pix: pix.configured
+            ? formatPixCustomerMessage(pix, {
+                amount: res.order.amount,
+                orderNumber: res.order.order_number,
+                clientName: res.order.lead_name,
+                checkoutUrl: res.checkout_url,
+              })
+            : `Segue o link oficial de pagamento pelo Mercado Pago para o pedido ${res.order.order_number} (${res.order.amount.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}): ${res.checkout_url}`,
+        };
+      },
+    },
+    {
+      name: 'mercadopago_check_payment',
+      description:
+        'Consulta o status real de um pagamento na API do Mercado Pago (/v1/payments) por payment_id ou pedido/external_reference e confirma automaticamente o pedido se aprovado.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          payment_id: { type: 'string' },
+          order_id: { type: 'string' },
+          order_number: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const input = z
+          .object({
+            payment_id: z.string().trim().max(80).optional(),
+            order_id: z.string().trim().max(80).optional(),
+            order_number: z.string().trim().max(80).optional(),
+          })
+          .parse(args || {});
+        return verifyMercadoPagoPayment({
+          paymentId: input.payment_id,
+          orderIdOrNumber: input.order_id || input.order_number,
+          actor: 'Integração MCP',
+        });
+      },
+    },
+    {
+      name: 'mercadopago_mcp_list_tools',
+      description:
+        'Conecta ao servidor MCP oficial do Mercado Pago (https://mcp.mercadopago.com/mcp) e lista todas as ferramentas disponíveis no mercadopago-mcp-server.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      execute: async () => listMercadoPagoMcpTools(),
+    },
+    {
+      name: 'mercadopago_mcp_call',
+      description:
+        'Executa uma ferramenta remota no servidor MCP do Mercado Pago (https://mcp.mercadopago.com/mcp).',
+      inputSchema: {
+        type: 'object',
+        required: ['tool_name'],
+        properties: {
+          tool_name: { type: 'string' },
+          arguments: { type: 'object' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const input = z
+          .object({
+            tool_name: z.string().trim().min(1).max(120),
+            arguments: z.record(z.string(), z.unknown()).optional(),
+          })
+          .parse(args || {});
+        return callMercadoPagoMcpTool(input.tool_name, input.arguments || {});
       },
     },
 

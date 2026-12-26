@@ -1,0 +1,304 @@
+# Introduction
+
+Introduction
+
+## Base URL
+
+`https://api.mercadopago.com`
+
+## Authentication
+
+Use an Access Token to authenticate requests through the Authorization mechanism.
+
+## APIs
+
+- [Introduction](https://www.mercadopago.com.br/developers/en/reference) — Introduction
+  - [Overview](https://www.mercadopago.com.br/developers/en/reference/authentication/oauth/overview) — Overview
+  - [Create and refresh token](https://www.mercadopago.com.br/developers/en/reference/authentication/oauth/_oauth_token/post) — Create and refresh token
+  - [Overview](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-orders/overview) — Overview
+      - [Create order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro/create-order/post) — Create order
+      - [Search order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro/search-orders/get) — Search order
+      - [Get order by ID](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro/get-order/get) — Get order by ID
+      - [Cancel order by ID](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro/cancel-order/post) — Cancel order by ID
+      - [Refund order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro/refund-order/post) — Refund order
+      - [Get payment methods](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro/payment-methods/get) — Get payment methods
+      - [Get chargeback](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro/chargebacks/get-chargeback/get) — Get chargeback\.
+      - [Search chargebacks](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro/chargebacks/search-chargebacks/get) — Search chargebacks\.
+      - [Upload supporting documentation](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro/chargebacks/upload-supporting-documentation/post) — Upload supporting documentation\.
+      - [Get supporting documentation file](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro/chargebacks/get-supporting-documentation/get) — Get supporting documentation file\.
+      - [Create preference](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/create-preference/post) — Create preference
+      - [Search preferences](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/search-preferences/get) — Search preferences
+      - [Get preference](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/get-preference/get) — Get preference
+      - [Update preference](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/update-preference/put) — Update preference
+      - [Create refund](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/create-refund/post) — Create refund
+      - [Get specific refund](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/get-refund/get) — Get specific refund
+      - [Get refunds list](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/get-refunds/get) — Get refunds list
+      - [Create cancellation](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/create-cancellation/put) — Create cancellation
+      - [Search payments](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/search-payments/get) — Search payments
+      - [Get payment](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/get-payment/get) — Get payment
+      - [Create merchant order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/merchant-orders/create-merchant-order/post) — Create merchant order
+      - [Search merchant orders](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/merchant-orders/search-merchant-order/get) — Search merchant orders
+      - [Get merchant order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/merchant-orders/get-merchant-order/get) — Get merchant order
+      - [Update merchant order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/merchant-orders/update-merchant-order/put) — Update merchant order
+      - [Get payment methods](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/payment-methods/get) — Get payment methods
+      - [Get chargeback](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/chargebacks/get-chargeback/get) — Get chargeback\.
+      - [Search chargebacks](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/chargebacks/search-chargebacks/get) — Search chargebacks\.
+      - [Upload supporting documentation](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/chargebacks/upload-supporting-documentation/post) — Upload supporting documentation\.
+      - [Get supporting documentation file](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-pro-preferences/chargebacks/get-supporting-documentation/get) — Get supporting documentation file\.
+  - [Overview](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/overview) — Overview
+      - [Create order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/create-order/post) — Create order
+      - [Capture order fully](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/capture-order/post) — Capture order fully
+      - [Update a transaction from the order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/update-transaction-order/put) — Update a transaction from the order
+      - [Add transactions to the order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/add-transaction-order/post) — Add transactions to the order
+      - [Process order by ID](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/process-order/post) — Process order by ID
+      - [Get order by ID](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/get-order/get) — Get order by ID
+      - [Delete a transaction from the order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/delete-transaction-order/delete) — Delete a transaction from the order
+      - [Search order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/search-order/get) — Search order\.
+      - [Cancel order by ID](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/cancel-order/post) — Cancel order by ID
+      - [Refund order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/refund-order/post) — Refund order
+      - [Get payment methods](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/payment-methods/get) — Get payment methods
+      - [Get document types](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/identification-types/get) — Get document types
+      - [Save card](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/cards/save-card/post) — Save card
+      - [Get customer cards](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/cards/get-customer-cards/get) — Get customer cards
+      - [Get card](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/cards/get-card/get) — Get card
+      - [Update card](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/cards/update-card/put) — Update card
+      - [Delete card](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/cards/delete-card/delete) — Delete card
+      - [Create customer](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/customers/create-customer/post) — Create customer
+      - [Search customers](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/customers/search-customer/get) — Search customers
+      - [Get customer](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/customers/get-customer/get) — Get customer
+      - [Update customer](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/customers/update-customer/put) — Update customer
+      - [Create address](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/addresses/create-address/post) — Create address
+      - [List addresses](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/addresses/list-addresses/get) — List addresses
+      - [Get address](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/addresses/get-address/get) — Get address
+      - [Update address](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/addresses/update-address/put) — Update address
+      - [Delete an address](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/addresses/delete-address/delete) — Delete an address
+      - [Get chargeback](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/chargebacks/get-chargeback/get) — Get chargeback
+      - [Search chargebacks](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/chargebacks/search-chargebacks/get) — Search chargebacks\.
+      - [Upload supporting documentation](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/chargebacks/upload-supporting-documentation/post) — Upload supporting documentation\.
+      - [Get supporting documentation file](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/chargebacks/get-supporting-documentation/get) — Get supporting documentation file\.
+        - [Create order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/split-payments-1n/create-order/post) — Create order
+        - [Capture order fully](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/split-payments-1n/capture-order/post) — Capture order fully
+        - [Add transactions to the order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/split-payments-1n/add-transaction-order/post) — Add transactions to the order
+        - [Delete a transaction from the order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/split-payments-1n/delete-transaction-order/delete) — Delete a transaction from the order
+        - [Update a transaction from the order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/split-payments-1n/update-transaction-order/put) — Update a transaction from the order
+        - [Process order by ID](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/split-payments-1n/process-order/post) — Process order by ID
+        - [Search order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/split-payments-1n/search-order/get) — Search order\.
+        - [Get order by ID](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/split-payments-1n/get-order/get) — Get order by ID
+        - [Cancel order by ID](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/split-payments-1n/cancel-order/post) — Cancel order by ID
+        - [Refund order](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/split-payments-1n/refund-order/post) — Refund order
+        - [List consents](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/split-payments-1n/consent/list-consents/get) — List consents
+        - [Create split consents](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/split-payments-1n/consent/create-consents/post) — Create split consents
+        - [Update consent status](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/split-payments-1n/consent/update-consent/patch) — Update consent status
+        - [Create a new split](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api/split-payments-1n/create-split/post) — Create a new split
+      - [Create Apple Pay session](https://www.mercadopago.com.br/developers/en/reference/apple-pay/create-session/post) — Create Apple Pay session
+      - [Tokenize Apple Pay payment](https://www.mercadopago.com.br/developers/en/reference/apple-pay/tokenize/post) — Tokenize Apple Pay payment
+      - [Generate certificate CSR](https://www.mercadopago.com.br/developers/en/reference/apple-pay/generate-csr/post) — Generate certificate CSR
+      - [Upload Apple Pay certificate](https://www.mercadopago.com.br/developers/en/reference/apple-pay/upload-certificate/post) — Upload Apple Pay certificate
+      - [Create card token \(detached model\)](https://www.mercadopago.com.br/developers/en/reference/apple-pay/create-card-token/post) — Create card token \(detached model\)
+      - [Create payment](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/create-payment/post) — Create payment
+      - [Search payments](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/search-payments/get) — Search payments
+      - [Get payment](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/get-payment/get) — Get payment
+      - [Update payment](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/update-payment/put) — Update payment
+      - [Create refund](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/create-refund/post) — Create refund
+      - [Get specific refund](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/get-refund/get) — Get specific refund
+      - [Get refunds list](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/get-refunds/get) — Get refunds list
+      - [Create cancellation](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/create-cancellation/put) — Create cancellation
+      - [Get payment methods](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/payment-methods/get) — Get payment methods
+      - [Get document types](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/identification-types/get) — Get document types
+      - [Save card](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/cards/save-card/post) — Save card
+      - [Get customer cards](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/cards/get-customer-cards/get) — Get customer cards
+      - [Get card](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/cards/get-card/get) — Get card
+      - [Update card](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/cards/update-card/put) — Update card
+      - [Delete card](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/cards/delete-card/delete) — Delete card
+      - [Create customer](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/customers/create-customer/post) — Create customer
+      - [Search customers](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/customers/search-customer/get) — Search customers
+      - [Get customer](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/customers/get-customer/get) — Get customer
+      - [Update customer](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/customers/update-customer/put) — Update customer
+      - [Create address](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/addresses/create-address/post) — Create address
+      - [List addresses](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/addresses/list-addresses/get) — List addresses
+      - [Get address](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/addresses/get-address/get) — Get address
+      - [Update address](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/addresses/update-address/put) — Update address
+      - [Delete an address](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/addresses/delete-address/delete) — Delete an address
+      - [Get chargeback](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/chargebacks/get-chargeback/get) — Get chargeback
+      - [Search chargebacks](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/chargebacks/search-chargebacks/get) — Search chargebacks\.
+      - [Upload supporting documentation](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/chargebacks/upload-supporting-documentation/post) — Upload supporting documentation\.
+      - [Get supporting documentation file](https://www.mercadopago.com.br/developers/en/reference/online-payments/checkout-api-payments/chargebacks/get-supporting-documentation/get) — Get supporting documentation file\.
+  - [Overview](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/overview) — Overview
+    - [Create subscription](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/create-preapproval/post) — Create subscription
+    - [Search in subscriptions](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/search-preapproval/get) — Description
+    - [Get subscription](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/get-preapproval/get) — Get subscription
+    - [Update subscription ](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/update-preapproval/put) — Update subscription
+    - [Export subscriptions](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/export-preapproval/get) — Export subscriptions
+    - [Create subscription plan](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/create-preapproval-plan/post) — Create subscription plan
+    - [Search in subscription plan](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/search-preapproval-plan/get) — Search in subscription plan
+    - [Get subscription plan](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/get-preapproval-plan/get) — Get subscription plan
+    - [Update subscription plan](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/update-preapproval-plan/put) — Update subscription plan
+    - [Get invoice data](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/get-authorized-payment/get) — Get invoice data
+    - [Search in invoices](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/authorized-payment-search/get) — Search in invoices
+    - [Create payment](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/create-payment/post) — Create payment
+    - [Search payments](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/search-payments/get) — Search payments
+    - [Get payment](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/get-payment/get) — Get payment
+  - [Overview](https://www.mercadopago.com.br/developers/en/reference/online-payments/payouts/overview) — Overview\.
+  - [Create a batch of transactions for bank accounts](https://www.mercadopago.com.br/developers/en/reference/online-payments/payouts/create-bank-transaction/post) — Create a batch of transactions for bank accounts\.
+  - [Get batch information](https://www.mercadopago.com.br/developers/en/reference/online-payments/payouts/get-payout-information/get) — Get batch information\.
+  - [Get transaction information](https://www.mercadopago.com.br/developers/en/reference/online-payments/payouts/get-transaction-information/get) — Get information about a transaction\.
+  - [Get transaction list from a batch](https://www.mercadopago.com.br/developers/en/reference/online-payments/payouts/get-transaction-list/get) — Get transaction list from a batch\.
+  - [Cancel a transaction](https://www.mercadopago.com.br/developers/en/reference/online-payments/payouts/cancel-transaction/put) — Cancel a transaction\.
+    - [Create customer](https://www.mercadopago.com.br/developers/en/reference/online-payments/automatic-payments/customers/create-customer/post) — Create customer
+    - [Search customers](https://www.mercadopago.com.br/developers/en/reference/online-payments/automatic-payments/customers/search-customer/get) — Search customers
+    - [Get customer](https://www.mercadopago.com.br/developers/en/reference/online-payments/automatic-payments/customers/get-customer/get) — Get customer
+    - [Update customer](https://www.mercadopago.com.br/developers/en/reference/online-payments/automatic-payments/customers/update-customer/put) — Update customer
+    - [Get customer cards](https://www.mercadopago.com.br/developers/en/reference/online-payments/automatic-payments/cards/get-customer-cards/get) — Get customer cards
+    - [Get card](https://www.mercadopago.com.br/developers/en/reference/online-payments/automatic-payments/cards/get-card/get) — Get card
+    - [Save card](https://www.mercadopago.com.br/developers/en/reference/online-payments/automatic-payments/cards/save-card/post) — Save card
+    - [Update card](https://www.mercadopago.com.br/developers/en/reference/online-payments/automatic-payments/cards/update-card/put) — Update card
+    - [Delete card](https://www.mercadopago.com.br/developers/en/reference/online-payments/automatic-payments/cards/delete-card/delete) — Delete card
+    - [Create payment profile](https://www.mercadopago.com.br/developers/en/reference/automatic-payments/payment-profiles/post) — Creates a payment profile for a customer to reuse that information for automatic or recurring payments\.
+    - [Query list of payment profiles](https://www.mercadopago.com.br/developers/en/reference/automatic-payments/payment-profiles/get) — Queries the list of payment profiles associated with a specific customer from their ID\.
+    - [Query a specific payment profile](https://www.mercadopago.com.br/developers/en/reference/automatic-payments/payment-profiles/retrieve-profile/get) — Queries a payment profile associated with a specific customer using both IDs\.
+    - [Cancel payment profile](https://www.mercadopago.com.br/developers/en/reference/automatic-payments/payment-profiles/cancel-profile/post) — Cancels a payment profile associated with a customer using the IDs\.
+    - [Add payment method to a profile](https://www.mercadopago.com.br/developers/en/reference/automatic-payments/payment-profiles/add-payment-method/post) — Adds a payment method to a payment profile associated with a customer\.
+    - [Delete payment method from profile](https://www.mercadopago.com.br/developers/en/reference/automatic-payments/payment-profiles/delete-payment-method/delete) — Deletes a payment method from a payment profile\.
+    - [Update payment profile](https://www.mercadopago.com.br/developers/en/reference/automatic-payments/payment-profiles/update-profile/patch)
+  - [Overview](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect/overview) — Overview\.
+      - [Create agreement](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect/create-agreement/post) — Create agreement
+      - [Generate payer token](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect/generate-payer-token/post) — Generate payer token\.
+      - [Get agreement](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect/get-agreement/get) — Get agreement\.
+      - [Cancel agreement](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect/cancel-agreement/delete) — Cancel agreement\.
+      - [Create order](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect/create-order/post) — Create order
+      - [Capture order fully](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect/capture-order/post) — Capture order fully
+      - [Get order by ID](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect/get-order/get) — Get order by ID
+      - [Refund order](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect/refund-order/post) — Refund order
+      - [Cancel order by ID](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect/cancel-order/post) — Cancel order by ID
+      - [Create agreement](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect-legacy/advanced-payments/create-agreement/post) — Create agreement\.
+      - [Generate payer token](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect-legacy/generate-payer-token/post) — Generate payer token\.
+      - [Get agreement](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect-legacy/get-agreement/get)
+      - [Cancel agreement](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect-legacy/cancel-agreement/delete) — Cancel agreement
+      - [Create payment](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect-legacy/create-payment/post) — Particular payments for Wallet Connect where the integrator obtains a payer token\.
+      - [Capture payment](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect-legacy/capture-payment/put) — This endpoint allows to perform one two actions\: capture or cancel a payment\.
+      - [Get payment](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect-legacy/get-payment/get) — This endpoint is used to get a payment data from its ID\.
+      - [Refund payment](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect-legacy/refund-payment/post) — Check the endpoint required to make a total or partial refund of a payment\.
+      - [Create discount promise](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect-legacy/create-discount-promise/post) — The discount promise is subsequently utilized during the creation of a payment\, allowing to add a discount\.
+      - [Validate coupon](https://www.mercadopago.com.br/developers/en/reference/online-payments/wallet-connect-legacy/validate-coupon/post) — This endpoint enables the validation of a Wallet Connect coupon\, returning the applicable discount amount\.
+  - [Create test user](https://www.mercadopago.com.br/developers/en/reference/test_user/_users_test/post) — Create test user
+  - [Search test user](https://www.mercadopago.com.br/developers/en/reference/test_user/_test_user_search/get) — Search test user
+  - [Update test user password](https://www.mercadopago.com.br/developers/en/reference/test_user/_test_user_id_password/put) — Update test user password
+  - [Add amount \(account\_money\) to test user account](https://www.mercadopago.com.br/developers/en/reference/test_user/_test_user_id_account_money/put) — Add amount \(account\_money\) to test user account
+  - [Overview](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/overview) — Overview
+    - [Create store](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/stores/create-store/post) — Create store
+    - [Search stores](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/stores/search-store/get) — Search stores
+    - [Get store](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/stores/get-store/get) — Get store
+    - [Update store](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/stores/update-store/put) — Update store
+    - [Delete store](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/stores/delete-store/delete) — Delete store
+    - [Create point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/pos/create-pos/post) — Create point of sale
+    - [Search point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/pos/search-pos/get) — Search point of sale
+    - [Get point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/pos/get-pos/get) — Get point of sale
+    - [Update point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/pos/update-pos/patch) — Update point of sale
+    - [Delete point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/pos/delete-pos/delete) — Delete point of sale
+    - [Get list of terminals](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/terminals/get-terminals/get) — Get list of terminals
+    - [Update terminal operation mode](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/terminals/update-operation-mode/patch) — Update terminal operation mode
+    - [Create order](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/orders/create-order/post) — Create order
+    - [Get order by ID](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/orders/get-order/get) — Get order by ID\.
+    - [Cancel order by ID](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/orders/cancel-order/post) — Cancel order by ID\.
+    - [Refund order](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/orders/refund-order/post) — Refund order\.
+    - [Simulate order status](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/orders/simulate-order/post) — Simulate order state
+    - [Create terminal action](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/impressions/create-terminal/post) — Create terminal action\.
+    - [Get action by ID](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/impressions/get-action/get) — Get action by ID\.
+    - [Cancel action by ID](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/impressions/cancel-action/post) — Cancel action by ID\.
+    - [Get chargeback](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/chargebacks/get-chargeback/get) — Get chargeback
+    - [Search chargebacks](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/chargebacks/search-chargebacks/get) — Search chargebacks\.
+    - [Upload supporting documentation](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/chargebacks/upload-supporting-documentation/post) — Upload supporting documentation\.
+    - [Get supporting documentation file](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/chargebacks/get-supporting-documentation/get) — Get supporting documentation file\.
+      - [Get devices](https://www.mercadopago.com.br/developers/en/reference/integrations_api/_point_integration-api_devices/get) — Get devices
+      - [Change operation mode](https://www.mercadopago.com.br/developers/en/reference/integrations_api/_point_integration-api_devices_device-id/patch) — Change operation mode
+      - [Create payment intent](https://www.mercadopago.com.br/developers/en/reference/integrations_api_paymentintent_mlb/_point_integration-api_devices_deviceid_payment-intents/post) — Create payment intent
+      - [Cancel payment intent](https://www.mercadopago.com.br/developers/en/reference/integrations_api/_point_integration-api_devices_deviceid_payment-intents_paymentintentid/delete) — Cancel payment intent
+      - [Search payment intent](https://www.mercadopago.com.br/developers/en/reference/integrations_api/_point_integration-api_payment-intents_paymentintentid/get) — Search payment intent
+      - [Create point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/pos-legacy/create-pos/post) — Create point of sale
+      - [Search point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/pos-legacy/search-pos/get) — Search point of sale
+      - [Get point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/pos-legacy/get-pos/get) — Get point of sale
+      - [Update point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/pos-legacy/update-pos/put) — Update point of sale
+      - [Delete point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/point/pos-legacy/delete-pos/delete) — Delete point of sale
+      - [Update integrator configuration](https://www.mercadopago.com.br/developers/en/reference/integrations_api/_point_integration-api_integrator/patch) — Check the necessary information to update the integrator settings\.
+      - [Get integrator configuration](https://www.mercadopago.com.br/developers/en/reference/integrations_api/_point_integration-api_integrator/get) — Learn how to get integrator notification information and settings
+  - [Overview](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/overview) — Overview
+    - [Create store](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/stores/create-store/post) — Create store
+    - [Get store](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/stores/get-store/get) — Get store
+    - [Search stores](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/stores/search-store/get) — Search stores
+    - [Update store](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/stores/update-store/put) — Update store
+    - [Delete store](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/stores/delete-store/delete) — Delete store
+    - [Create point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/pos/create-pos/post) — Create point of sale
+    - [Search point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/pos/search-pos/get) — Search point of sale
+    - [Get point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/pos/get-pos/get) — Get point of sale
+    - [Update point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/pos/update-pos/patch) — Update point of sale
+    - [Delete point of sale](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/pos/delete-pos/delete) — Delete point of sale
+    - [Create order](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/orders/create-order/post) — Create order
+    - [Get order by ID](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/orders/get-order/get) — Get order by ID
+    - [Refund order](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/orders/refund-order/post) — Refund order
+    - [Cancel order by ID](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/orders/cancel-order/post) — Cancel order by ID
+    - [Get chargeback](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/chargebacks/get-chargeback/get) — Get chargeback
+    - [Search chargebacks](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/chargebacks/search-chargebacks/get) — Search chargebacks\.
+    - [Upload supporting documentation](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/chargebacks/upload-supporting-documentation/post) — Upload supporting documentation\.
+    - [Get supporting documentation file](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/chargebacks/get-supporting-documentation/get) — Get supporting documentation file\.
+      - [Create order](https://www.mercadopago.com.br/developers/en/reference/instore_orders/_mpmobile_instore_qr_user_id_external_id/post) — Create order
+      - [Delete order](https://www.mercadopago.com.br/developers/en/reference/instore_orders/_mpmobile_instore_qr_user_id_external_id/delete) — Delete order
+      - [Create order](https://www.mercadopago.com.br/developers/en/reference/instore_orders/_instore_qr_seller_collectors_user_id_stores_external_store_id_pos_external_pos_id_orders/put) — Create order
+      - [Get order](https://www.mercadopago.com.br/developers/en/reference/instore_orders/_instore_qr_seller_collectors_user_id_pos_external_pos_id_orders/get) — Get order
+      - [Delete order](https://www.mercadopago.com.br/developers/en/reference/instore_orders/_instore_qr_seller_collectors_user_id_pos_external_pos_id_orders/delete) — Delete order
+      - [Create QR tramma](https://www.mercadopago.com.br/developers/en/reference/qr-dynamic/_instore_orders_qr_seller_collectors_user_id_pos_external_pos_id_qrs/post) — Create QR tramma
+      - [Create order](https://www.mercadopago.com.br/developers/en/reference/qr-dynamic/_instore_orders_qr_seller_collectors_user_id_pos_external_pos_id_qrs/put) — Create order
+      - [Confirm cashout status](https://www.mercadopago.com.br/developers/en/reference/cashout-qr/_instore_orders_merchant_order_id_confirmation/post) — Confirm cashout status
+      - [Create refund](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/create-refund/post) — Create refund
+      - [Get refunds list](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/search-refund/get) — Get refunds list
+      - [Get specific refund](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code/get-refund/get) — Get specific refund
+      - [Update integrator configuration](https://www.mercadopago.com.br/developers/en/reference/integrations_api/_point_integration-api_integrator/patch) — Check the necessary information to update the integrator settings\.
+      - [Get integrator configuration](https://www.mercadopago.com.br/developers/en/reference/integrations_api/_point_integration-api_integrator/get) — Learn how to get integrator notification information and settings
+  - [Create order \(CA\)](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code-ca/orders/create-order/post) — Create order
+  - [Get order by ID \(CA\)](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code-ca/orders/get-order/get) — Get order by ID
+  - [Refund order \(CA\)](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code-ca/orders/refund-order/post) — Refund order
+  - [Cancel order by ID \(CA\)](https://www.mercadopago.com.br/developers/en/reference/in-person-payments/qr-code-ca/orders/cancel-order/post) — Cancel order by ID
+  - [Overview](https://www.mercadopago.com.br/developers/en/reference/claims/overview) — Overview
+    - [Get claim details](https://www.mercadopago.com.br/developers/en/reference/claims/get-claim-details/get) — Get claim details
+    - [Search claims](https://www.mercadopago.com.br/developers/en/reference/claims/search-claims/get) — Search claims
+    - [Get the reason for the claim](https://www.mercadopago.com.br/developers/en/reference/claims/get-reason-for-claim/get) — Get the reason for the claim
+    - [Get claim history](https://www.mercadopago.com.br/developers/en/reference/claims/get-claim-history/get) — Get claim history
+    - [Get claim evidence](https://www.mercadopago.com.br/developers/en/reference/claims/get-claim-evidence/get) — Get claim evidence
+    - [Get claim notifications](https://www.mercadopago.com.br/developers/en/reference/claims/get-claim-notifications/get) — Get claim notifications
+    - [Get claim messages](https://www.mercadopago.com.br/developers/en/reference/claims/get-claim-messages/get) — Get claim messages
+    - [Get file data](https://www.mercadopago.com.br/developers/en/reference/claims/get-file-data/get) — Get file data
+    - [Download attached files](https://www.mercadopago.com.br/developers/en/reference/claims/download-attached-files/get) — Download attached files
+    - [Attach files to the message](https://www.mercadopago.com.br/developers/en/reference/claims/attach-files-to-message/post) — Attach files to the message
+    - [Send message with file](https://www.mercadopago.com.br/developers/en/reference/claims/send-message-with-file/post) — Send message with file
+    - [Request claim mediation](https://www.mercadopago.com.br/developers/en/reference/claims/request-mediation-claim/post) — Request claim mediation
+    - [See expected resolutions at mediation](https://www.mercadopago.com.br/developers/en/reference/claims/see-expected-resolutions-mediation/get) — See expected resolutions at mediation
+    - [Upload shipping evidence](https://www.mercadopago.com.br/developers/en/reference/claims/upload-shipping-evidence/post) — Upload shipping evidence
+  - [Overview](https://www.mercadopago.com.br/developers/en/reference/reports/overview) — Overview
+    - [Create new configuration](https://www.mercadopago.com.br/developers/en/reference/releases-report/create-new-configuration/post)
+    - [Update configurations](https://www.mercadopago.com.br/developers/en/reference/releases-report/update-configurations/put)
+    - [Consult configurations](https://www.mercadopago.com.br/developers/en/reference/releases-report/consult-configurations/get)
+    - [Get report generation task](https://www.mercadopago.com.br/developers/en/reference/releases-report/search-task/get) — Get report generation task
+    - [Create report](https://www.mercadopago.com.br/developers/en/reference/releases-report/create-report/post)
+    - [Consult report list](https://www.mercadopago.com.br/developers/en/reference/releases-report/consult-report/get)
+    - [Search specific report](https://www.mercadopago.com.br/developers/en/reference/releases-report/search-report/get) — Search specific report
+    - [Enable automatic generation](https://www.mercadopago.com.br/developers/en/reference/releases-report/enable-automatic-generation/post)
+    - [Disable automatic generation](https://www.mercadopago.com.br/developers/en/reference/releases-report/disable-automatic-generation/delete)
+    - [Download report](https://www.mercadopago.com.br/developers/en/reference/releases-report/download-report/get)
+    - [Create a new configuration](https://www.mercadopago.com.br/developers/en/reference/settlements-report/create-new-configuration/post) — Create a new configuration
+    - [Update configurations](https://www.mercadopago.com.br/developers/en/reference/settlements-report/update-configurations/put) — Update configurations
+    - [Query configurations](https://www.mercadopago.com.br/developers/en/reference/settlements-report/query-configurations/get) — Query configurations
+    - [Create report](https://www.mercadopago.com.br/developers/en/reference/settlements-report/create-report/post) — Create report
+    - [Query report generation task](https://www.mercadopago.com.br/developers/en/reference/settlements-report/query-task-status/get) — Query report generation task
+    - [Query reports list](https://www.mercadopago.com.br/developers/en/reference/settlements-report/query-report/get) — Query reports
+    - [Search specific report](https://www.mercadopago.com.br/developers/en/reference/settlements-report/search-report/get) — Search report
+    - [Enable automatic generation](https://www.mercadopago.com.br/developers/en/reference/settlements-report/enable-automatic-generation/post) — Enable automatic generation
+    - [Disable automatic generation](https://www.mercadopago.com.br/developers/en/reference/settlements-report/disable-automatic-generation/delete) — Disable automatic generation
+    - [Download report](https://www.mercadopago.com.br/developers/en/reference/settlements-report/download-report/get) — Download report
+    - [Create new configuration](https://www.mercadopago.com.br/developers/en/reference/activities-report/create-new-configuration/post) — Create new configuration
+    - [Update configurations](https://www.mercadopago.com.br/developers/en/reference/activities-report/update-configurations/put) — Update configurations
+    - [Query configurations](https://www.mercadopago.com.br/developers/en/reference/activities-report/query-configurations/get) — Query configurations
+    - [Query report generation task](https://www.mercadopago.com.br/developers/en/reference/activities-report/query-task-status/get) — Query report generation task
+    - [Create report](https://www.mercadopago.com.br/developers/en/reference/activities-report/create-report/post) — Create report
+    - [Query reports list](https://www.mercadopago.com.br/developers/en/reference/activities-report/query-report/get) — Query reports list
+    - [Enable automatic generation](https://www.mercadopago.com.br/developers/en/reference/activities-report/enable-automatic-generation/post) — Enable automatic generation
+    - [Disable automatic generation](https://www.mercadopago.com.br/developers/en/reference/activities-report/disable-automatic-generation/delete) — Disable automatic generation
+    - [Download report](https://www.mercadopago.com.br/developers/en/reference/activities-report/download-report/get) — Download report

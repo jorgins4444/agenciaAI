@@ -22,6 +22,12 @@ import {
   listUnifiedWhatsAppContacts,
   sendMessageViaBridge,
 } from './whatsappBridgeService.ts';
+import {
+  createMercadoPagoCheckout,
+  formatPixCustomerMessage,
+  getMercadoPagoPublicStatus,
+  getPixSettings,
+} from './mercadoPagoService.ts';
 
 const DEPRECATED_MODELS = new Set([
   'gemini-1.5-flash',
@@ -283,6 +289,37 @@ export const GEMINI_AGENT_TOOLS = [
         include_maintenance: { type: 'boolean', description: 'Incluir manutenção mensal opcional.' },
       },
       required: ['lead_id'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'get_payment_options',
+    description:
+      'Consulta a Chave Pix configurada (CPF, E-mail, CNPJ, Telefone ou Aleatória), instruções e status do Checkout Externo do Mercado Pago para enviar dados reais ao cliente.',
+    parameters: {
+      type: 'object',
+      properties: {
+        amount: { type: 'number', description: 'Valor opcional em BRL para montar a mensagem de pagamento.' },
+        order_number: { type: 'string', description: 'Número do pedido opcional.' },
+        client_name: { type: 'string', description: 'Nome do cliente opcional.' },
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'create_mercadopago_checkout',
+    description:
+      'Gera um link real de checkout externo do Mercado Pago para um pedido, proposta ou valor negociado com o cliente.',
+    parameters: {
+      type: 'object',
+      properties: {
+        order_id: { type: 'string', description: 'ID ou número do pedido existente.' },
+        proposal_id: { type: 'string', description: 'ID da proposta comercial.' },
+        lead_id: { type: 'string', description: 'ID do lead cliente.' },
+        title: { type: 'string', description: 'Título da cobrança.' },
+        amount: { type: 'number', description: 'Valor em reais (BRL), quando não houver proposta/pedido.' },
+        payer_email: { type: 'string', description: 'E-mail opcional do cliente pagador.' },
+      },
     },
   },
   {
@@ -831,6 +868,69 @@ export async function executeAgentTool(
         };
       }
 
+      case 'get_payment_options': {
+        const pix = getPixSettings();
+        const mp = getMercadoPagoPublicStatus();
+        const amount = typeof args.amount === 'number' && Number.isFinite(args.amount) ? args.amount : undefined;
+        const orderNumber = typeof args.order_number === 'string' ? args.order_number.trim() : undefined;
+        const clientName = typeof args.client_name === 'string' ? args.client_name.trim() : undefined;
+        return {
+          ok: true,
+          result: {
+            pix,
+            pix_customer_message: formatPixCustomerMessage(pix, { amount, orderNumber, clientName }),
+            mercadopago: {
+              api_configured: mp.api_configured,
+              oauth_configured: mp.oauth_configured,
+              sandbox: mp.sandbox,
+              mcp_url: mp.mcp_url,
+            },
+          },
+          summary: pix.configured ? `Pix configurado (${pix.pix_key_type || 'pix'})` : 'Pix não configurado',
+        };
+      }
+
+      case 'create_mercadopago_checkout': {
+        const leadId = typeof args.lead_id === 'string' ? args.lead_id.trim() : '';
+        if (leadId) {
+          const lead = getScopedLead(leadId, ctx.companyId);
+          if (!lead) {
+            return { ok: false, result: { error: 'Lead não encontrado nesta empresa.' }, summary: 'Lead inexistente' };
+          }
+        }
+        const mpRes = await createMercadoPagoCheckout({
+          orderIdOrNumber: typeof args.order_id === 'string' ? args.order_id : undefined,
+          proposalId: typeof args.proposal_id === 'string' ? args.proposal_id : undefined,
+          leadId: leadId || undefined,
+          title: typeof args.title === 'string' ? args.title : undefined,
+          amount: typeof args.amount === 'number' ? args.amount : undefined,
+          payerEmail: typeof args.payer_email === 'string' ? args.payer_email : undefined,
+          appOrigin: process.env.APP_URL || '',
+          actor: ctx.actor,
+        });
+        const pix = getPixSettings();
+        return {
+          ok: true,
+          result: {
+            order_id: mpRes.order.id,
+            order_number: mpRes.order.order_number,
+            amount: mpRes.order.amount,
+            checkout_url: mpRes.checkout_url,
+            preference_id: mpRes.preference_id,
+            sandbox: mpRes.sandbox,
+            pix_customer_message: pix.configured
+              ? formatPixCustomerMessage(pix, {
+                  amount: mpRes.order.amount,
+                  orderNumber: mpRes.order.order_number,
+                  clientName: mpRes.order.lead_name,
+                  checkoutUrl: mpRes.checkout_url,
+                })
+              : null,
+          },
+          summary: `Checkout MP ${mpRes.order.order_number}: ${mpRes.checkout_url}`,
+        };
+      }
+
       case 'get_whatsapp_connection_status': {
         const bridges = listBridges(ctx.companyId);
         const targetId = String(args.bridge_id || '').trim();
@@ -1143,6 +1243,7 @@ export const GeminiService = {
       `Regras inegociáveis: ${agent.rules.join(' | ')}`,
       '- Nunca invente links de demonstração: consulte sempre get_demonstration_url ou crie/personalize uma demonstração real.',
       '- Autonomia total em demonstrações: sempre que estiver abordando, apresentando ou vendendo para uma empresa (lead) que ainda não tenha prévia — ou quando o cliente pedir ajustes — você tem autonomia total para criar, personalizar com os dados reais da empresa e salvar a demonstração no sistema usando create_demonstration ou update_demonstration, sem precisar pedir permissão interna. Depois envie exatamente o public_url retornado.',
+      '- Pagamentos reais (Pix e Mercado Pago): quando o cliente pedir dados para pagar, consulte get_payment_options para enviar exatamente a Chave Pix cadastrada (nunca invente chave Pix) e, quando o cliente quiser pagar por link/cartão/boleto ou checkout online, gere um link oficial com create_mercadopago_checkout.',
       '- Nunca confirme pagamento sem validação do sistema financeiro.',
       '- Nunca prometa descontos ou recursos não autorizados.',
       '- Respeite opt-out imediato (SAIR, PARAR, CANCELAR ou pedido explícito para não receber mensagens) encerrando sem insistir; em negativas leves ou "sem interesse agora", faça no máximo uma tentativa educada agregando valor, proponha retorno em 30 dias se fizer sentido ou agradeça de forma cordial mantendo as portas abertas.',
