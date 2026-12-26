@@ -674,6 +674,194 @@ export async function retryBridgeCommand(
   return { ok: pubRes.ok, command: cmd, error: pubRes.error };
 }
 
+export async function startOrFindConversation(params: {
+  companyId: string;
+  bridgeId?: string;
+  contactId?: string;
+  leadId?: string;
+  toPhone?: string;
+  actor?: string;
+  authorizeContact?: boolean;
+}): Promise<{
+  ok: boolean;
+  statusCode?: number;
+  created?: boolean;
+  conversation?: Conversation;
+  error?: string;
+}> {
+  const db = loadDb();
+
+  let contactRecord: WhatsAppContact | undefined;
+  if (params.contactId) {
+    contactRecord = (db.whatsapp_contacts || []).find(
+      (c) =>
+        isSameCompanyId(c.company_id, params.companyId) &&
+        isSameConversationId(c.id, params.contactId),
+    );
+    if (!contactRecord) {
+      await loadWhatsAppInboxFromSupabase(params.companyId, true);
+      contactRecord = (db.whatsapp_contacts || []).find(
+        (c) =>
+          isSameCompanyId(c.company_id, params.companyId) &&
+          isSameConversationId(c.id, params.contactId),
+      );
+    }
+    if (!contactRecord) {
+      return { ok: false, statusCode: 404, error: 'Contato não encontrado.' };
+    }
+  }
+
+  let leadRecord: Lead | undefined;
+  const targetLeadId = params.leadId || contactRecord?.lead_id || '';
+  if (targetLeadId) {
+    leadRecord = db.leads.find(
+      (l) =>
+        isSameConversationId(l.id, targetLeadId) &&
+        !l.deleted_at &&
+        isSameCompanyId(l.company_id, params.companyId),
+    );
+  }
+
+  const rawPhone =
+    contactRecord?.phone_e164 ||
+    params.toPhone ||
+    leadRecord?.whatsapp ||
+    leadRecord?.phone ||
+    '';
+
+  const normalizedPhone = normalizePhoneDigits(rawPhone);
+  if (!normalizedPhone || !isValidWhatsAppPhone(normalizedPhone)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'Número de telefone WhatsApp inválido. Informe DDI + DDD + número (ex.: 5599981234567).',
+    };
+  }
+
+  if (isBridgePhoneSuppressed(normalizedPhone)) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'Não é permitido iniciar conversa: número presente na lista de supressão (opt-out).',
+    };
+  }
+
+  if (leadRecord?.consent_status === 'revogado') {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'Não é permitido iniciar conversa: consentimento revogado para este lead.',
+    };
+  }
+
+  let existing =
+    db.conversations.find(
+      (c) =>
+        isSameCompanyId(c.company_id, params.companyId) &&
+        normalizePhoneDigits(c.whatsapp) === normalizedPhone,
+    ) ||
+    db.conversations.find(
+      (c) =>
+        isSameCompanyId(c.company_id, params.companyId) &&
+        isSameWhatsAppPhone(c.whatsapp, normalizedPhone),
+    );
+
+  if (!existing) {
+    await loadWhatsAppInboxFromSupabase(params.companyId, true);
+    existing =
+      db.conversations.find(
+        (c) =>
+          isSameCompanyId(c.company_id, params.companyId) &&
+          normalizePhoneDigits(c.whatsapp) === normalizedPhone,
+      ) ||
+      db.conversations.find(
+        (c) =>
+          isSameCompanyId(c.company_id, params.companyId) &&
+          isSameWhatsAppPhone(c.whatsapp, normalizedPhone),
+      );
+  }
+
+  if (existing) {
+    if (existing.status === 'opt_out' || existing.consent_status === 'revogado') {
+      return {
+        ok: false,
+        statusCode: 403,
+        error: 'Não é permitido reabrir conversa: contato em opt-out ou consentimento revogado.',
+      };
+    }
+    return { ok: true, statusCode: 200, created: false, conversation: existing };
+  }
+
+  const now = new Date().toISOString();
+  const resolvedContact = findOrCreateWhatsAppContact({
+    companyId: params.companyId,
+    phone: normalizedPhone,
+    displayName: contactRecord?.display_name || leadRecord?.company_name,
+    leadId: leadRecord?.id || null,
+  });
+
+  const initialConsent: Conversation['consent_status'] =
+    params.authorizeContact
+      ? 'autorizado'
+      : leadRecord?.consent_status || (!leadRecord ? 'autorizado' : 'pendente');
+
+  if (params.authorizeContact && leadRecord && leadRecord.consent_status !== 'autorizado') {
+    leadRecord.consent_status = 'autorizado';
+    leadRecord.consent_origin = 'Autorização confirmada ao iniciar conversa';
+    leadRecord.consent_date = now;
+    leadRecord.updated_at = now;
+    db.consents.unshift({
+      id: `cns-${crypto.randomUUID().slice(0, 8)}`,
+      lead_id: leadRecord.id,
+      channel: 'whatsapp',
+      status: 'autorizado',
+      origin: 'Painel Conversas / WhatsApp',
+      evidence_note: `Autorizado por ${params.actor || 'Operador'} ao iniciar nova conversa`,
+      recorded_at: now,
+      recorded_by: params.actor || 'Operador',
+    });
+  }
+
+  const conv: Conversation = {
+    id: `conv-${crypto.randomUUID().slice(0, 8)}`,
+    company_id: params.companyId,
+    connection_id: null,
+    contact_id: resolvedContact.contact.id,
+    bridge_id: params.bridgeId || getAblyBridgeEnvConfig().defaultBridgeId,
+    lead_id: leadRecord?.id || '',
+    lead_name: leadRecord?.company_name || resolvedContact.contact.display_name || `+${normalizedPhone}`,
+    niche: leadRecord?.niche || 'Atendimento direto',
+    city: leadRecord?.city || '',
+    whatsapp: normalizedPhone,
+    status: initialConsent === 'autorizado' ? 'humano' : 'aguardando_autorizacao',
+    consent_status: initialConsent,
+    agent_enabled: false,
+    auto_messages_paused: false,
+    sales_stage: 'Primeiro atendimento',
+    window_expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+    last_message_preview: '',
+    last_message_at: null,
+    unread_count: 0,
+    updated_at: now,
+  };
+
+  db.conversations.unshift(conv);
+  persistDb();
+  await persistContactToSupabase(resolvedContact.contact);
+  await persistConversationToSupabase(conv);
+  invalidateWhatsAppInboxCache(params.companyId);
+
+  logActivity(
+    'conversations',
+    conv.id,
+    'nova_conversa',
+    `Nova conversa iniciada com ${conv.lead_name} (${normalizedPhone})`,
+    params.actor || 'Operador',
+  );
+
+  return { ok: true, statusCode: 201, created: true, conversation: conv };
+}
+
 export async function sendMessageViaBridge(
   params: {
     companyId: string;
@@ -806,64 +994,17 @@ export async function sendMessageViaBridge(
   }
 
   const now = new Date().toISOString();
-  const resolvedContact = findOrCreateWhatsAppContact({
-    companyId: params.companyId,
-    phone: normalizedPhone,
-    displayName: contactRecord?.display_name || leadRecord?.company_name,
-    leadId: leadRecord?.id || null,
-  });
 
-  if (!conv) {
-    const initialConsent =
-      leadRecord?.consent_status === 'revogado'
-        ? 'revogado'
-        : params.authorizeContact && params.senderType === 'human'
-        ? 'autorizado'
-        : leadRecord?.consent_status || (params.senderType === 'human' && !leadRecord ? 'autorizado' : 'pendente');
+  // Valida TODAS as regras de permissão ANTES de criar/persistir conversa ou contato
+  const candidateConsent: Conversation['consent_status'] = conv
+    ? conv.consent_status
+    : leadRecord?.consent_status === 'revogado'
+    ? 'revogado'
+    : params.authorizeContact && params.senderType === 'human'
+    ? 'autorizado'
+    : leadRecord?.consent_status || (params.senderType === 'human' && !leadRecord ? 'autorizado' : 'pendente');
 
-    if (params.authorizeContact && params.senderType === 'human' && leadRecord && leadRecord.consent_status !== 'autorizado') {
-      leadRecord.consent_status = 'autorizado';
-      leadRecord.consent_origin = 'Autorização confirmada no envio direto WhatsApp';
-      leadRecord.consent_date = now;
-      leadRecord.updated_at = now;
-      db.consents.unshift({
-        id: `cns-${crypto.randomUUID().slice(0, 8)}`,
-        lead_id: leadRecord.id,
-        channel: 'whatsapp',
-        status: 'autorizado',
-        origin: 'Painel WhatsApp (Bridge)',
-        evidence_note: `Autorizado por ${params.actor || 'Operador'} antes do disparo via Bridge`,
-        recorded_at: now,
-        recorded_by: params.actor || 'Operador',
-      });
-    }
-
-    conv = {
-      id: `conv-${crypto.randomUUID().slice(0, 8)}`,
-      company_id: params.companyId,
-      connection_id: null,
-      contact_id: resolvedContact.contact.id,
-      bridge_id: params.bridgeId || getAblyBridgeEnvConfig().defaultBridgeId,
-      lead_id: leadRecord?.id || '',
-      lead_name: leadRecord?.company_name || resolvedContact.contact.display_name || `+${normalizedPhone}`,
-      niche: leadRecord?.niche || 'Atendimento direto',
-      city: leadRecord?.city || '',
-      whatsapp: normalizedPhone,
-      status: initialConsent === 'revogado' ? 'opt_out' : params.senderType === 'human' ? 'humano' : 'ia_ativa',
-      consent_status: initialConsent,
-      agent_enabled: params.senderType === 'ai_agent',
-      auto_messages_paused: false,
-      sales_stage: 'Primeiro atendimento',
-      window_expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-      last_message_preview: '',
-      last_message_at: null,
-      unread_count: 0,
-      updated_at: now,
-    };
-    db.conversations.unshift(conv);
-  }
-
-  if (conv.status === 'opt_out' || conv.consent_status === 'revogado') {
+  if (conv?.status === 'opt_out' || candidateConsent === 'revogado') {
     return {
       ok: false,
       statusCode: 403,
@@ -872,7 +1013,7 @@ export async function sendMessageViaBridge(
     };
   }
 
-  if (params.senderType === 'ai_agent' && conv.auto_messages_paused) {
+  if (params.senderType === 'ai_agent' && conv?.auto_messages_paused) {
     return {
       ok: false,
       statusCode: 403,
@@ -881,56 +1022,39 @@ export async function sendMessageViaBridge(
     };
   }
 
-  if (conv.consent_status !== 'autorizado') {
-    if (params.authorizeContact && params.senderType === 'human') {
-      conv.consent_status = 'autorizado';
-      if (leadRecord) {
-        leadRecord.consent_status = 'autorizado';
-        leadRecord.consent_origin = 'Autorização confirmada no envio direto WhatsApp';
-        leadRecord.consent_date = now;
-        leadRecord.updated_at = now;
-        db.consents.unshift({
-          id: `cns-${crypto.randomUUID().slice(0, 8)}`,
-          lead_id: leadRecord.id,
-          channel: 'whatsapp',
-          status: 'autorizado',
-          origin: 'Painel WhatsApp (Bridge)',
-          evidence_note: `Autorizado por ${params.actor || 'Operador'} no envio manual`,
-          recorded_at: now,
-          recorded_by: params.actor || 'Operador',
-        });
-      }
-    } else {
+  const willAuthorizeNow = candidateConsent !== 'autorizado' && Boolean(params.authorizeContact && params.senderType === 'human');
+  if (candidateConsent !== 'autorizado' && !willAuthorizeNow) {
+    return {
+      ok: false,
+      statusCode: 403,
+      delivery_status: 'bloqueada',
+      error: 'Telefone público não equivale a autorização comercial. Marque a autorização ou registre consentimento antes de enviar.',
+    };
+  }
+
+  if (conv) {
+    // Limite diário de segurança (25 mensagens/conversa)
+    const today = now.slice(0, 10);
+    const sentToday = db.messages.filter(
+      (m) =>
+        isSameConversationId(m.conversation_id, conv!.id) &&
+        m.direction === 'outbound' &&
+        m.created_at.slice(0, 10) === today &&
+        m.delivery_status !== 'bloqueada',
+    ).length;
+    if (sentToday >= 25) {
       return {
         ok: false,
-        statusCode: 403,
+        statusCode: 429,
         delivery_status: 'bloqueada',
-        error: 'Telefone público não equivale a autorização comercial. Registre consentimento antes de iniciar envio.',
+        error: 'Limite diário de segurança (25 mensagens/conversa) atingido.',
       };
     }
   }
 
-  // Limite diário de segurança (25 mensagens/conversa)
-  const today = now.slice(0, 10);
-  const sentToday = db.messages.filter(
-    (m) =>
-      isSameConversationId(m.conversation_id, conv!.id) &&
-      m.direction === 'outbound' &&
-      m.created_at.slice(0, 10) === today &&
-      m.delivery_status !== 'bloqueada',
-  ).length;
-  if (sentToday >= 25) {
-    return {
-      ok: false,
-      statusCode: 429,
-      delivery_status: 'bloqueada',
-      error: 'Limite diário de segurança (25 mensagens/conversa) atingido.',
-    };
-  }
-
   const targetBridgeId =
     params.bridgeId ||
-    conv.bridge_id ||
+    conv?.bridge_id ||
     getActiveOnlineBridge(params.companyId)?.bridge_id ||
     getAblyBridgeEnvConfig().defaultBridgeId;
 
@@ -940,6 +1064,7 @@ export async function sendMessageViaBridge(
     preCheckBridge = listBridges(params.companyId).find((b) => b.bridge_id === targetBridgeId);
   }
 
+  const targetConvId = conv?.id || `conv-${crypto.randomUUID().slice(0, 8)}`;
   const msgId = `msg-${crypto.randomUUID().slice(0, 8)}`;
   const msgType = params.messageType || 'text';
   const defaultSendIdemKey = crypto
@@ -955,7 +1080,7 @@ export async function sendMessageViaBridge(
       companyId: params.companyId,
       bridgeId: targetBridgeId,
       action: 'send_message',
-      conversationId: conv.id,
+      conversationId: targetConvId,
       messageId: msgId,
       idempotencyKey: params.idempotencyKey || defaultSendIdemKey,
       actor: params.actor || (params.senderType === 'ai_agent' ? 'Agente IA' : 'Operador'),
@@ -968,7 +1093,7 @@ export async function sendMessageViaBridge(
         messageType: msgType,
         ...(params.mediaUrl ? { mediaUrl: params.mediaUrl } : {}),
         ...(params.templateName ? { templateName: params.templateName } : {}),
-        conversationId: conv.id,
+        conversationId: targetConvId,
         localMessageId: msgId,
       },
     },
@@ -984,6 +1109,62 @@ export async function sendMessageViaBridge(
       delivery_status: 'bloqueada',
       error: cmdRes.error || 'Envio duplicado evitado.',
     };
+  }
+
+  // Só agora persiste contato, autorização e nova conversa (zero conversas fantasma)
+  const resolvedContact = findOrCreateWhatsAppContact({
+    companyId: params.companyId,
+    phone: normalizedPhone,
+    displayName: contactRecord?.display_name || leadRecord?.company_name,
+    leadId: leadRecord?.id || null,
+  });
+
+  if (willAuthorizeNow && leadRecord && leadRecord.consent_status !== 'autorizado') {
+    leadRecord.consent_status = 'autorizado';
+    leadRecord.consent_origin = 'Autorização confirmada no envio direto WhatsApp';
+    leadRecord.consent_date = now;
+    leadRecord.updated_at = now;
+    db.consents.unshift({
+      id: `cns-${crypto.randomUUID().slice(0, 8)}`,
+      lead_id: leadRecord.id,
+      channel: 'whatsapp',
+      status: 'autorizado',
+      origin: 'Painel WhatsApp (Bridge)',
+      evidence_note: `Autorizado por ${params.actor || 'Operador'} antes do disparo via Bridge`,
+      recorded_at: now,
+      recorded_by: params.actor || 'Operador',
+    });
+  }
+
+  if (!conv) {
+    conv = {
+      id: targetConvId,
+      company_id: params.companyId,
+      connection_id: null,
+      contact_id: resolvedContact.contact.id,
+      bridge_id: targetBridgeId,
+      lead_id: leadRecord?.id || '',
+      lead_name: leadRecord?.company_name || resolvedContact.contact.display_name || `+${normalizedPhone}`,
+      niche: leadRecord?.niche || 'Atendimento direto',
+      city: leadRecord?.city || '',
+      whatsapp: normalizedPhone,
+      status: params.senderType === 'human' ? 'humano' : 'ia_ativa',
+      consent_status: 'autorizado',
+      agent_enabled: params.senderType === 'ai_agent',
+      auto_messages_paused: false,
+      sales_stage: 'Primeiro atendimento',
+      window_expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      last_message_preview: '',
+      last_message_at: null,
+      unread_count: 0,
+      updated_at: now,
+    };
+    db.conversations.unshift(conv);
+  } else if (willAuthorizeNow) {
+    conv.consent_status = 'autorizado';
+    if (conv.status === 'aguardando_autorizacao') {
+      conv.status = params.senderType === 'human' ? 'humano' : 'ia_ativa';
+    }
   }
 
   const deliveryStatus: Message['delivery_status'] = cmdRes.ok ? 'pendente' : 'falha';

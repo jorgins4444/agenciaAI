@@ -30,7 +30,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { ApiError, apiRequest, getAuthToken } from '../lib/api';
 import { LEAD_STATUS_LABELS, formatBRL, formatDateBR } from '../lib/formatters';
 import type {
   Conversation,
@@ -618,9 +618,31 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
     }
   };
 
-  const handleDirectSend = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!directForm.text.trim()) return;
+  const applyCreatedConversation = (conv: Conversation, msg?: Message) => {
+    const targetConvId = conv.id;
+    setLoadedConversation(conv);
+    setConversations((prev) => {
+      const updated = [conv, ...prev.filter((c) => c.id !== targetConvId)];
+      conversationsRef.current = updated;
+      return updated;
+    });
+    if (msg) {
+      rememberLocalMessage(targetConvId, msg);
+      setMessages((prev) =>
+        activeId === targetConvId ? upsertMessageInList(prev, msg) : [msg],
+      );
+    }
+    if (activeId !== targetConvId) {
+      skipNextThreadLoadIdRef.current = targetConvId;
+      setActiveId(targetConvId);
+    }
+    if (mode === 'conversations') {
+      setTab('inbox');
+      loadThread(targetConvId, true);
+    }
+  };
+
+  const handleStartConversationOnly = async () => {
     const chosenContact =
       directForm.targetMode === 'contact'
         ? contacts.find((c) => c.phone === directForm.selectedPhoneKey)
@@ -639,11 +661,75 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
     try {
       const res = await apiRequest<{
         ok: boolean;
-        message?: Message;
-        conversation?: Conversation;
-        error?: string | null;
-      }>('/api/integrations/whatsapp/send', {
+        created?: boolean;
+        conversation: Conversation;
+      }>('/api/conversations', {
         method: 'POST',
+        body: JSON.stringify({
+          ...(directForm.bridge_id ? { bridge_id: directForm.bridge_id } : {}),
+          ...(chosenContact?.contact_id
+            ? { contact_id: chosenContact.contact_id }
+            : chosenContact?.lead_id
+            ? { lead_id: chosenContact.lead_id }
+            : { to_phone: directForm.to_phone.trim() }),
+          authorize_contact: directForm.authorize_contact,
+        }),
+      });
+      setDirectForm({ ...directForm, to_phone: '', text: '' });
+      setShowNewDirectMsg(false);
+      applyCreatedConversation(res.conversation);
+      loadList(filter, searchTerm, true);
+      loadContacts(contactSearch);
+      setFeedback(
+        res.created
+          ? res.conversation.consent_status === 'autorizado'
+            ? `Conversa iniciada e salva com ${res.conversation.lead_name}.`
+            : `Conversa salva como "Aguardando autorização" para ${res.conversation.lead_name}. Registre consentimento antes de enviar.`
+          : `Conversa já existente aberta para ${res.conversation.lead_name}.`,
+      );
+      if (mode === 'whatsapp' && res.conversation.id) {
+        openConversationInModule(res.conversation.id);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Não foi possível iniciar a conversa.');
+    } finally {
+      setSendingDirect(false);
+    }
+  };
+
+  const handleDirectSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!directForm.text.trim()) {
+      await handleStartConversationOnly();
+      return;
+    }
+    const chosenContact =
+      directForm.targetMode === 'contact'
+        ? contacts.find((c) => c.phone === directForm.selectedPhoneKey)
+        : undefined;
+    if (directForm.targetMode === 'phone' && !directForm.to_phone.trim()) {
+      setError('Informe o número com DDI + DDD (ex.: 5599999999999).');
+      return;
+    }
+    if (directForm.targetMode === 'contact' && !chosenContact) {
+      setError('Selecione um contato cadastrado no ERP.');
+      return;
+    }
+    setError(null);
+    setFeedback(null);
+    setSendingDirect(true);
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'AgenciaDigitalIA',
+      };
+      const tok = getAuthToken();
+      if (tok) headers.Authorization = `Bearer ${tok}`;
+
+      const response = await fetch('/api/integrations/whatsapp/send', {
+        method: 'POST',
+        headers,
+        credentials: 'same-origin',
         body: JSON.stringify({
           ...(directForm.bridge_id ? { bridge_id: directForm.bridge_id } : {}),
           ...(chosenContact?.conversation_id
@@ -658,40 +744,38 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
           authorize_contact: directForm.authorize_contact,
         }),
       });
+      const res = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: Message;
+        conversation?: Conversation;
+        error?: string | null;
+      };
+
+      if (!response.ok && response.status !== 502) {
+        throw new ApiError(res.error || `Envio bloqueado (HTTP ${response.status}).`, response.status);
+      }
+
       setDirectForm({ ...directForm, text: '', to_phone: '' });
       setShowNewDirectMsg(false);
-      setFeedback(
-        res.ok
-          ? 'Comando de envio publicado no Bridge com sucesso.'
-          : res.error || 'Mensagem registrada com alerta de entrega.',
-      );
       loadBridges();
+
       if (res.conversation?.id) {
-        const targetConvId = res.conversation.id;
-        setLoadedConversation(res.conversation);
-        setConversations((prev) => {
-          const updated = [res.conversation!, ...prev.filter((c) => c.id !== targetConvId)];
-          conversationsRef.current = updated;
-          return updated;
-        });
-        if (res.message) {
-          rememberLocalMessage(targetConvId, res.message);
-          setMessages((prev) =>
-            activeId === targetConvId ? upsertMessageInList(prev, res.message!) : [res.message!],
-          );
-        }
-        if (activeId !== targetConvId) {
-          skipNextThreadLoadIdRef.current = targetConvId;
-          setActiveId(targetConvId);
-        }
-        loadThread(targetConvId, true);
+        applyCreatedConversation(res.conversation, res.message);
       }
       loadList(filter, searchTerm, true);
       if (mode === 'whatsapp' && res.conversation?.id) {
         loadContacts(contactSearch);
       }
+
+      if (response.ok && res.ok) {
+        setFeedback('Conversa salva e comando de envio publicado no Bridge com sucesso.');
+      } else {
+        setFeedback(
+          `Conversa e mensagem salvas no histórico, mas o envio no Bridge falhou: ${res.error || 'verifique se o Bridge está online.'}`,
+        );
+      }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Falha ao enviar mensagem pelo Bridge.');
+      setError(err instanceof Error ? err.message : 'Falha ao iniciar conversa ou enviar mensagem.');
     } finally {
       setSendingDirect(false);
     }
@@ -1486,29 +1570,41 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
           </div>
           <div className="flex flex-col sm:flex-row gap-2">
             <input
-              required
               value={directForm.text}
               onChange={(e) => setDirectForm({ ...directForm, text: e.target.value })}
-              placeholder="Escreva a mensagem a ser enviada pelo WhatsApp..."
+              placeholder="Mensagem opcional (deixe em branco para apenas iniciar e salvar a conversa)..."
               className="flex-1 h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-xs text-white"
             />
             <button
+              type="button"
+              disabled={sendingDirect}
+              onClick={handleStartConversationOnly}
+              className="px-3.5 h-10 rounded-lg bg-white/[0.06] hover:bg-white/[0.10] border border-white/[0.10] disabled:opacity-50 text-slate-100 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              Apenas iniciar
+            </button>
+            <button
               type="submit"
               disabled={sendingDirect}
-              className="px-4 h-10 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              className="px-4 h-10 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               {sendingDirect ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
               Enviar pelo Bridge
             </button>
           </div>
-          <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={directForm.authorize_contact}
-              onChange={(e) => setDirectForm({ ...directForm, authorize_contact: e.target.checked })}
-            />
-            Registrar autorização comercial para este contato manual (respeitando bloqueio de opt-out/supressão).
-          </label>
+          <div className="space-y-1.5">
+            <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={directForm.authorize_contact}
+                onChange={(e) => setDirectForm({ ...directForm, authorize_contact: e.target.checked })}
+              />
+              Registrar autorização comercial para este contato manual (respeitando bloqueio de opt-out/supressão).
+            </label>
+            <p className="text-[11px] text-slate-500">
+              Regras: <strong className="text-slate-300">Permitido</strong> iniciar conversa com novos números e leads autorizados (ou com a autorização marcada acima). <strong className="text-slate-300">Bloqueado</strong> para opt-out, lista de supressão e consentimento revogado. Mesmo se o Bridge estiver offline, a conversa e a mensagem ficam salvas no histórico.
+            </p>
+          </div>
         </form>
       )}
 

@@ -17,6 +17,7 @@ import {
   processBridgeWebhookEvent,
   registerOrUpdateBridge,
   sendMessageViaBridge,
+  startOrFindConversation,
   syncBridgesWithAbly,
   verifyBridgeWebhookAuth,
 } from './whatsappBridgeService.ts';
@@ -731,7 +732,115 @@ async function runTests(): Promise<void> {
     const msgsByUuid = filterMessagesByConversation(loadDb().messages, convUuid);
     assert.ok(msgsByUuid.some((m) => m.body === 'Mensagem persistida em nova conversa'), 'Teste 17g: Mensagem enviada deve persistir vinculada à conversa');
 
-    console.log('17/17 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
+    // 18. Regras de iniciar nova conversa (permitido / aguardando autorização / bloqueado sem fantasma)
+    const startedDirect = await startOrFindConversation({
+      companyId,
+      toPhone: '5586988776655',
+      actor: 'Operador Teste',
+    });
+    assert.equal(startedDirect.ok, true, 'Teste 18a: Novo número deve permitir iniciar conversa');
+    assert.equal(startedDirect.created, true);
+    assert.equal(startedDirect.conversation?.status, 'humano');
+    assert.equal(startedDirect.conversation?.consent_status, 'autorizado');
+
+    const startedAgain = await startOrFindConversation({
+      companyId,
+      toPhone: '558688776655',
+      actor: 'Operador Teste',
+    });
+    assert.equal(startedAgain.ok, true, 'Teste 18b: Reabertura por 9º dígito BR deve reaproveitar conversa');
+    assert.equal(startedAgain.created, false);
+    assert.equal(startedAgain.conversation?.id, startedDirect.conversation?.id);
+
+    const dbTest = loadDb();
+    const pendingLeadId = `lead-test-pend-${Date.now()}`;
+    dbTest.leads.unshift({
+      id: pendingLeadId,
+      company_id: companyId,
+      company_name: 'Loja Teste Pendente',
+      contact_name: 'Teste',
+      phone: '5586988112233',
+      whatsapp: '5586988112233',
+      email: '',
+      address: '',
+      neighborhood: '',
+      city: 'Teresina',
+      state: 'PI',
+      niche: 'Roupas e acessórios',
+      category: 'Moda',
+      segment: 'servicos',
+      current_website: '',
+      website_status: 'nao_verificado',
+      has_digital_menu: null,
+      instagram: '',
+      source_name: 'Teste',
+      source_external_id: pendingLeadId,
+      status: 'novo',
+      opportunity_score: 50,
+      score_explanation: [],
+      estimated_value: 250,
+      notes: '',
+      consent_status: 'pendente',
+      consent_origin: '',
+      consent_date: null,
+      history: [],
+      deleted_at: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+    persistDb();
+
+    const blockedPendingSend = await sendMessageViaBridge(
+      {
+        companyId,
+        bridgeId: 'empresa-principal',
+        leadId: pendingLeadId,
+        text: 'Tentativa sem autorização',
+        senderType: 'human',
+        authorizeContact: false,
+      },
+      mockAblyFetchOk,
+    );
+    assert.equal(blockedPendingSend.ok, false, 'Teste 18c: Envio sem autorização para lead pendente deve ser bloqueado');
+    assert.equal(blockedPendingSend.statusCode, 403);
+    assert.equal(
+      loadDb().conversations.some((c) => c.lead_id === pendingLeadId),
+      false,
+      'Teste 18d: Bloqueio 403 não pode deixar conversa fantasma em memória',
+    );
+
+    const startedPendingLead = await startOrFindConversation({
+      companyId,
+      leadId: pendingLeadId,
+      actor: 'Operador Teste',
+      authorizeContact: false,
+    });
+    assert.equal(startedPendingLead.ok, true, 'Teste 18e: Iniciar conversa com lead pendente deve salvar como aguardando_autorizacao');
+    assert.equal(startedPendingLead.conversation?.status, 'aguardando_autorizacao');
+    assert.equal(startedPendingLead.conversation?.consent_status, 'pendente');
+
+    loadDb().suppression_list.unshift({
+      id: `sup-test-${Date.now()}`,
+      identifier: '5586988000011',
+      channel: 'whatsapp',
+      reason: 'Opt-out teste',
+      created_at: new Date().toISOString(),
+    });
+    persistDb();
+    const blockedOptOutStart = await startOrFindConversation({
+      companyId,
+      toPhone: '5586988000011',
+      actor: 'Operador Teste',
+    });
+    assert.equal(blockedOptOutStart.ok, false, 'Teste 18f: Opt-out deve impedir iniciar nova conversa');
+    assert.equal(blockedOptOutStart.statusCode, 403);
+    assert.equal(
+      loadDb().conversations.some((c) => c.whatsapp === '5586988000011'),
+      false,
+      'Teste 18g: Bloqueio por opt-out não deve criar conversa fantasma',
+    );
+
+    console.log('18/18 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
   } finally {
     // Restaura estado original em disco e variáveis de ambiente sem deixar resíduos de teste
     for (const [k, v] of Object.entries(savedEnv)) {

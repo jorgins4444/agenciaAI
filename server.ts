@@ -79,12 +79,14 @@ import {
   registerOrUpdateBridge,
   retryBridgeCommand,
   sendMessageViaBridge,
+  startOrFindConversation,
   syncBridgesWithAbly,
   verifyBridgeWebhookAuth,
 } from './server/whatsappBridgeService.ts';
 import {
   filterMessagesByConversation,
   findConversationById,
+  isSameCompanyId,
   isSameConversationId,
   loadBridgesFromSupabase,
   loadWhatsAppInboxFromSupabase,
@@ -2616,7 +2618,7 @@ app.get('/api/conversations', requireAuth, async (req: AuthRequest, res) => {
   const filter = String(req.query.filter || '');
   const search = String(req.query.search || '').trim().toLowerCase();
   const searchDigits = search.replace(/\D/g, '');
-  let list = db.conversations.filter((c) => (c.company_id || DEFAULT_COMPANY_ID) === companyId);
+  let list = db.conversations.filter((c) => isSameCompanyId(c.company_id, companyId));
   if (filter === 'nao_lidas') list = list.filter((c) => c.unread_count > 0);
   else if (filter === 'em_atendimento') list = list.filter((c) => c.status === 'ia_ativa' || c.status === 'humano');
   else if (filter === 'aguardando_resposta') list = list.filter((c) => c.sales_stage === 'Aguardando resposta' || c.status === 'aguardando_autorizacao');
@@ -2635,6 +2637,41 @@ app.get('/api/conversations', requireAuth, async (req: AuthRequest, res) => {
     sales_stages: ALLOWED_SALES_STAGES,
     env_status: getWhatsAppEnvStatus(),
     bridge_summary: getBridgeIntegrationPublicSummary(companyId),
+  });
+});
+
+app.post('/api/conversations', requireAuth, async (req: AuthRequest, res) => {
+  await ensureRuntimeConfigLoaded();
+  const schema = z.object({
+    bridge_id: z.string().trim().max(64).optional(),
+    contact_id: z.string().trim().max(80).optional(),
+    lead_id: z.string().trim().max(80).optional(),
+    to_phone: z.string().trim().max(32).optional(),
+    authorize_contact: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success || (!parsed.data.contact_id && !parsed.data.lead_id && !parsed.data.to_phone)) {
+    safeError(res, 400, 'Informe um contato, lead ou número WhatsApp válido para iniciar a conversa.');
+    return;
+  }
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const result = await startOrFindConversation({
+    companyId,
+    bridgeId: parsed.data.bridge_id,
+    contactId: parsed.data.contact_id,
+    leadId: parsed.data.lead_id,
+    toPhone: parsed.data.to_phone,
+    actor: req.user?.full_name || 'Usuário',
+    authorizeContact: parsed.data.authorize_contact,
+  });
+  if (!result.ok || !result.conversation) {
+    safeError(res, result.statusCode || 400, result.error || 'Não foi possível iniciar a conversa.');
+    return;
+  }
+  res.status(result.created ? 201 : 200).json({
+    ok: true,
+    created: Boolean(result.created),
+    conversation: result.conversation,
   });
 });
 
@@ -2673,7 +2710,7 @@ app.get('/api/conversations/:id/messages', requireAuth, async (req: AuthRequest,
   );
   const followUps = (db.sales_follow_ups || []).filter(
     (f) =>
-      f.company_id === companyId &&
+      isSameCompanyId(f.company_id, companyId) &&
       (isSameConversationId(f.conversation_id, conv.id) ||
         (conv.lead_id && isSameConversationId(f.lead_id, conv.lead_id))),
   );
@@ -2777,7 +2814,7 @@ app.patch('/api/conversations/:id/status', requireAuth, async (req: AuthRequest,
 app.get('/api/follow-ups', requireAuth, (req: AuthRequest, res) => {
   const db = loadDb();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
-  res.json({ follow_ups: (db.sales_follow_ups || []).filter((f) => f.company_id === companyId) });
+  res.json({ follow_ups: (db.sales_follow_ups || []).filter((f) => isSameCompanyId(f.company_id, companyId)) });
 });
 
 app.post('/api/follow-ups', requireAuth, (req: AuthRequest, res) => {

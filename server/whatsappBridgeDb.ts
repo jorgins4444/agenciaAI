@@ -254,11 +254,11 @@ export async function persistContactToSupabase(contact: WhatsAppContact): Promis
   }
 }
 
-export async function persistConversationToSupabase(conv: Conversation): Promise<void> {
-  if (!isSupabaseMode()) return;
+export async function persistConversationToSupabase(conv: Conversation): Promise<boolean> {
+  if (!isSupabaseMode()) return true;
   const sb = getSupabaseAdmin();
-  if (!sb) return;
-  if (isSeedTestConversationId(conv.id)) return;
+  if (!sb) return false;
+  if (isSeedTestConversationId(conv.id)) return true;
   try {
     const companyUuid = toUuid(conv.company_id || DEFAULT_COMPANY_ID)!;
     await ensureCompanyRow(companyUuid);
@@ -275,7 +275,7 @@ export async function persistConversationToSupabase(conv: Conversation): Promise
       }
     }
 
-    const row = {
+    const fullRow = {
       id: toUuid(conv.id),
       company_id: companyUuid,
       connection_id: conv.connection_id ? toUuid(conv.connection_id) : null,
@@ -294,27 +294,41 @@ export async function persistConversationToSupabase(conv: Conversation): Promise
       updated_at: conv.updated_at,
     };
 
-    const { error } = await sb.from('whatsapp_conversations').upsert([row], { onConflict: 'id' });
-    if (error && error.code === '23503') {
-      // Fallback removendo FKs opcionais que possam estar ausentes no remoto (lead_id/connection_id/contact_id)
-      const { error: retryLeadErr } = await sb
-        .from('whatsapp_conversations')
-        .upsert([{ ...row, lead_id: null, connection_id: null }], { onConflict: 'id' });
-      if (retryLeadErr && retryLeadErr.code === '23503') {
-        const { error: retryMinimalErr } = await sb
-          .from('whatsapp_conversations')
-          .upsert([{ ...row, lead_id: null, connection_id: null, contact_id: null }], { onConflict: 'id' });
-        if (retryMinimalErr) {
-          console.error('Erro ao gravar whatsapp_conversations no Supabase (retry mínimo):', retryMinimalErr.message);
-        }
-      } else if (retryLeadErr) {
-        console.error('Erro ao gravar whatsapp_conversations no Supabase (retry):', retryLeadErr.message);
-      }
-    } else if (error) {
-      console.error('Erro ao gravar whatsapp_conversations no Supabase:', error.message);
+    const tryUpsert = async (rowPayload: Record<string, unknown>) => {
+      const { error } = await sb.from('whatsapp_conversations').upsert([rowPayload], { onConflict: 'id' });
+      return error;
+    };
+
+    let candidate: Record<string, unknown> = fullRow;
+    let error = await tryUpsert(candidate);
+
+    if (error && error.code === 'PGRST204') {
+      // Caso a coluna opcional bridge_id (migration 007) ainda não exista no Supabase
+      const { bridge_id: _ignored, ...withoutBridgeId } = candidate;
+      candidate = withoutBridgeId;
+      error = await tryUpsert(candidate);
     }
+    if (error && error.code === '23503') {
+      // Fallback removendo FKs opcionais ausentes remotamente (lead_id/connection_id)
+      candidate = { ...candidate, lead_id: null, connection_id: null };
+      error = await tryUpsert(candidate);
+      if (error && error.code === '23503') {
+        candidate = { ...candidate, contact_id: null };
+        error = await tryUpsert(candidate);
+      }
+    }
+    if (error && error.code === 'PGRST204' && 'bridge_id' in candidate) {
+      const { bridge_id: _ignored, ...withoutBridgeId } = candidate;
+      error = await tryUpsert(withoutBridgeId);
+    }
+    if (error) {
+      console.error('Erro ao gravar whatsapp_conversations no Supabase:', error.message);
+      return false;
+    }
+    return true;
   } catch (err) {
     console.error('Erro ao gravar whatsapp_conversations no Supabase:', err instanceof Error ? err.message : err);
+    return false;
   }
 }
 
@@ -348,7 +362,23 @@ export async function persistMessageToSupabase(msg: Message): Promise<void> {
       created_at: msg.created_at,
     };
 
-    const { error } = await sb.from('whatsapp_messages').upsert([row], { onConflict: 'id' });
+    const coreRow = {
+      id: row.id,
+      company_id: row.company_id,
+      conversation_id: row.conversation_id,
+      external_message_id: row.external_message_id,
+      direction: row.direction,
+      sender_type: row.sender_type,
+      message_type: row.message_type,
+      body: row.body,
+      media_url: row.media_url,
+      template_name: row.template_name,
+      delivery_status: row.delivery_status,
+      error_reason: row.error_reason,
+      created_at: row.created_at,
+    };
+
+    let { error } = await sb.from('whatsapp_messages').upsert([row], { onConflict: 'id' });
     if (error && error.code === '23503') {
       // Se a conversa ainda não foi gravada no Supabase, grava-a agora e tenta novamente
       const db = loadDb();
@@ -359,12 +389,11 @@ export async function persistMessageToSupabase(msg: Message): Promise<void> {
       );
       if (parentConv) {
         await persistConversationToSupabase(parentConv);
-        const { error: retryErr } = await sb.from('whatsapp_messages').upsert([row], { onConflict: 'id' });
-        if (retryErr) {
-          console.error('Erro ao gravar whatsapp_messages no Supabase (retry):', retryErr.message);
-        }
+        const retry = await sb.from('whatsapp_messages').upsert([row], { onConflict: 'id' });
+        error = retry.error;
       }
-    } else if (error && error.code === '23505') {
+    }
+    if (error && error.code === '23505') {
       // Conflito em command_id ou external_message_id já existente com outro UUID: atualiza o registro existente
       const updateFields = {
         external_message_id: row.external_message_id,
@@ -378,28 +407,17 @@ export async function persistMessageToSupabase(msg: Message): Promise<void> {
       } else if (row.external_message_id) {
         await sb.from('whatsapp_messages').update(updateFields).eq('external_message_id', row.external_message_id);
       }
-    } else if (error && error.code === 'PGRST204') {
+      return;
+    }
+    if (error && error.code === 'PGRST204') {
       // Caso alguma coluna opcional da migration 007 ainda não exista, grava o núcleo obrigatório
-      const coreRow = {
-        id: row.id,
-        company_id: row.company_id,
-        conversation_id: row.conversation_id,
-        external_message_id: row.external_message_id,
-        direction: row.direction,
-        sender_type: row.sender_type,
-        message_type: row.message_type,
-        body: row.body,
-        media_url: row.media_url,
-        template_name: row.template_name,
-        delivery_status: row.delivery_status,
-        error_reason: row.error_reason,
-        created_at: row.created_at,
-      };
       const { error: coreErr } = await sb.from('whatsapp_messages').upsert([coreRow], { onConflict: 'id' });
       if (coreErr) {
         console.error('Erro ao gravar whatsapp_messages no Supabase (core):', coreErr.message);
       }
-    } else if (error) {
+      return;
+    }
+    if (error) {
       console.error('Erro ao gravar whatsapp_messages no Supabase:', error.message);
     }
   } catch (err) {
