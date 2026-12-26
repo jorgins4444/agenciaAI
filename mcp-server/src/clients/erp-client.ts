@@ -141,6 +141,12 @@ export class ErpClient {
   listTemplates() {
     return this.request('/api/templates');
   }
+  createTemplate(data: Record<string, unknown>) {
+    return this.request('/api/templates', { method: 'POST', body: data });
+  }
+  updateTemplate(id: string, data: Record<string, unknown>) {
+    return this.request(`/api/templates/${encodeURIComponent(id)}`, { method: 'PATCH', body: data });
+  }
   listDemos() {
     return this.request('/api/demos');
   }

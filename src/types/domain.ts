@@ -331,6 +331,35 @@ export interface SuppressionEntry {
   created_at: string;
 }
 
+export type NicheInteractiveKind =
+  | 'food_builder'
+  | 'reservation'
+  | 'scheduler'
+  | 'quote_estimator'
+  | 'membership_plans'
+  | 'fashion_fitting';
+
+export interface TemplateNicheBlueprint {
+  interactive_kind: NicheInteractiveKind;
+  catalog_nav_label: string;
+  interactive_nav_label: string;
+  interactive_title: string;
+  interactive_subtitle: string;
+  highlights: Array<{ title: string; detail: string }>;
+  process_steps: Array<{ step: string; title: string; desc: string }>;
+  faqs: Array<{ q: string; a: string }>;
+  builder_config: {
+    primary_step_label: string;
+    primary_options: Array<{ id: string; label: string; meta?: string }>;
+    secondary_step_label: string;
+    secondary_options: string[];
+    slots_or_modes?: string[];
+    extra_field_label?: string;
+    extra_field_placeholder?: string;
+    cta_submit_label: string;
+  };
+}
+
 export interface SiteTemplate {
   id: string;
   name: string;
@@ -346,6 +375,7 @@ export interface SiteTemplate {
   subheadline: string;
   sections: string[];
   offerings: BrandCatalogOffering[];
+  niche_blueprint?: TemplateNicheBlueprint;
   seo_title_pattern: string;
   created_at: string;
   updated_at: string;
@@ -375,6 +405,7 @@ export interface Demonstration {
     banner_urls?: string[];
     palette?: string[];
   };
+  niche_blueprint?: TemplateNicheBlueprint;
   content: {
     headline: string;
     subheadline: string;

@@ -74,7 +74,8 @@ import {
   sanitizePublicImageUrl,
   signMediaProxyUrl,
 } from './brandEnrichmentService.ts';
-import type { DemoStylePreset, LeadStatus } from '../src/types/domain.ts';
+import { getBlueprintForNiche, getRichPresetForNiche } from '../src/data/nicheBlueprints.ts';
+import type { DemoStylePreset, LeadStatus, SiteTemplate } from '../src/types/domain.ts';
 
 interface JsonRpcRequest {
   jsonrpc: string;
@@ -1196,9 +1197,226 @@ function buildTools(): ToolDefinition[] {
     // Templates & Demonstrações
     {
       name: 'templates_list',
-      description: 'Lista os templates de sites disponíveis por nicho.',
-      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-      execute: () => ({ templates: loadDb().templates }),
+      description: 'Lista os templates multipágina disponíveis por nicho, incluindo estilo visual, ofertas e funções interativas.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          segment: { type: 'string', enum: ['food', 'servicos'] },
+          niche: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const input = z
+          .object({
+            segment: z.enum(['food', 'servicos']).optional(),
+            niche: z.string().trim().optional(),
+          })
+          .parse(args || {});
+        let templates = loadDb().templates;
+        if (input.segment) templates = templates.filter((t) => t.segment === input.segment);
+        if (input.niche) {
+          const needle = input.niche.toLowerCase();
+          templates = templates.filter((t) => t.niche.toLowerCase().includes(needle));
+        }
+        return { total: templates.length, templates };
+      },
+    },
+    {
+      name: 'templates_get',
+      description: 'Retorna detalhes completos de um template (incluindo páginas, ofertas e niche_blueprint interativo) por id, slug ou nicho.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          slug: { type: 'string' },
+          niche: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const input = z
+          .object({
+            id: z.string().optional(),
+            slug: z.string().optional(),
+            niche: z.string().optional(),
+          })
+          .parse(args || {});
+        const templates = loadDb().templates;
+        const tpl = input.id
+          ? templates.find((t) => t.id === input.id)
+          : input.slug
+            ? templates.find((t) => t.slug === input.slug)
+            : input.niche
+              ? templates.find((t) => t.niche.toLowerCase() === input.niche!.toLowerCase()) ||
+                templates.find((t) => t.niche.toLowerCase().includes(input.niche!.toLowerCase()))
+              : undefined;
+        if (!tpl) throw new Error('Template não encontrado.');
+        return { template: tpl };
+      },
+    },
+    {
+      name: 'templates_create',
+      description: 'Cria um novo template de site multipágina herdando automaticamente o blueprint interativo e ofertas do nicho caso não sejam informados.',
+      inputSchema: {
+        type: 'object',
+        required: ['name', 'niche', 'segment', 'accent_color', 'headline', 'subheadline'],
+        properties: {
+          name: { type: 'string' },
+          niche: { type: 'string' },
+          segment: { type: 'string', enum: ['food', 'servicos'] },
+          style_preset: {
+            type: 'string',
+            enum: ['editorial_luxury', 'modern_catalog', 'gastronomy_dark', 'clean_boutique', 'tech_services'],
+          },
+          accent_color: { type: 'string' },
+          cover_image_url: { type: 'string' },
+          headline: { type: 'string' },
+          subheadline: { type: 'string' },
+          sections: { type: 'array', items: { type: 'string' } },
+          offerings: { type: 'array', items: { type: 'object' } },
+          niche_blueprint: { type: 'object' },
+          is_default: { type: 'boolean' },
+          is_active: { type: 'boolean' },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const input = z
+          .object({
+            name: z.string().trim().min(2).max(100),
+            niche: z.string().trim().min(2).max(80),
+            segment: z.enum(['food', 'servicos']),
+            style_preset: z
+              .enum(['editorial_luxury', 'modern_catalog', 'gastronomy_dark', 'clean_boutique', 'tech_services'])
+              .optional(),
+            accent_color: z.string().trim().regex(/^#[0-9A-Fa-f]{6}$/),
+            cover_image_url: z.string().trim().max(500).nullable().optional(),
+            headline: z.string().trim().min(4).max(180),
+            subheadline: z.string().trim().min(4).max(280),
+            sections: z.array(z.string().trim().min(2).max(140)).max(16).optional(),
+            offerings: z
+              .array(
+                z.object({
+                  name: z.string().trim().min(1).max(120),
+                  description: z.string().trim().max(260).default(''),
+                  priceLabel: z.string().trim().max(60).default('Consultar'),
+                  category: z.string().trim().max(60).optional(),
+                  badge: z.string().trim().max(40).optional(),
+                  imageUrl: z.string().trim().max(500).optional(),
+                }),
+              )
+              .max(24)
+              .optional(),
+            niche_blueprint: z.record(z.string(), z.unknown()).optional(),
+            is_default: z.boolean().optional().default(false),
+            is_active: z.boolean().optional().default(true),
+          })
+          .parse(args);
+        const db = loadDb();
+        if (input.is_default) {
+          db.templates.forEach((t) => {
+            if (t.niche.toLowerCase() === input.niche.toLowerCase()) t.is_default = false;
+          });
+        }
+        const rich = getRichPresetForNiche(input.niche, input.segment);
+        const now = new Date().toISOString();
+        const tpl: SiteTemplate = {
+          id: `tpl-${crypto.randomUUID().slice(0, 8)}`,
+          slug: `${createSlug(input.name)}-${crypto.randomUUID().slice(0, 4)}`,
+          name: input.name,
+          niche: input.niche,
+          segment: input.segment,
+          style_preset: input.style_preset || rich.style_preset,
+          is_default: input.is_default,
+          is_active: input.is_active,
+          accent_color: input.accent_color,
+          cover_image_url: input.cover_image_url ?? null,
+          headline: input.headline,
+          subheadline: input.subheadline,
+          sections: input.sections && input.sections.length > 0 ? input.sections : rich.sections,
+          offerings: input.offerings && input.offerings.length > 0 ? input.offerings : rich.offerings,
+          niche_blueprint: (input.niche_blueprint as unknown as SiteTemplate['niche_blueprint']) || rich.blueprint,
+          seo_title_pattern: '{empresa} — {nicho} em {cidade}',
+          created_at: now,
+          updated_at: now,
+        };
+        db.templates.unshift(tpl);
+        persistDb();
+        logActivity('templates', tpl.id, 'criacao_mcp', `Template criado via MCP: ${tpl.name} (${tpl.niche})`, 'mcp');
+        return { template: tpl };
+      },
+    },
+    {
+      name: 'templates_update',
+      description: 'Edita um template existente (título, estilo visual, páginas, catálogo base de ofertas e função interativa niche_blueprint).',
+      inputSchema: {
+        type: 'object',
+        required: ['id'],
+        properties: {
+          id: { type: 'string' },
+          name: { type: 'string' },
+          style_preset: {
+            type: 'string',
+            enum: ['editorial_luxury', 'modern_catalog', 'gastronomy_dark', 'clean_boutique', 'tech_services'],
+          },
+          accent_color: { type: 'string' },
+          cover_image_url: { type: 'string' },
+          headline: { type: 'string' },
+          subheadline: { type: 'string' },
+          sections: { type: 'array', items: { type: 'string' } },
+          offerings: { type: 'array', items: { type: 'object' } },
+          niche_blueprint: { type: 'object' },
+          is_default: { type: 'boolean' },
+          is_active: { type: 'boolean' },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const input = z
+          .object({
+            id: z.string().min(1),
+            name: z.string().trim().min(2).max(100).optional(),
+            style_preset: z
+              .enum(['editorial_luxury', 'modern_catalog', 'gastronomy_dark', 'clean_boutique', 'tech_services'])
+              .optional(),
+            accent_color: z.string().trim().regex(/^#[0-9A-Fa-f]{6}$/).optional(),
+            cover_image_url: z.string().trim().max(500).nullable().optional(),
+            headline: z.string().trim().min(4).max(180).optional(),
+            subheadline: z.string().trim().min(4).max(280).optional(),
+            sections: z.array(z.string().trim().min(2).max(140)).max(16).optional(),
+            offerings: z
+              .array(
+                z.object({
+                  name: z.string().trim().min(1).max(120),
+                  description: z.string().trim().max(260).default(''),
+                  priceLabel: z.string().trim().max(60).default('Consultar'),
+                  category: z.string().trim().max(60).optional(),
+                  badge: z.string().trim().max(40).optional(),
+                  imageUrl: z.string().trim().max(500).optional(),
+                }),
+              )
+              .max(24)
+              .optional(),
+            niche_blueprint: z.record(z.string(), z.unknown()).optional(),
+            is_default: z.boolean().optional(),
+            is_active: z.boolean().optional(),
+          })
+          .parse(args);
+        const db = loadDb();
+        const tpl = db.templates.find((t) => t.id === input.id || t.slug === input.id);
+        if (!tpl) throw new Error('Template não encontrado.');
+        if (input.is_default) {
+          db.templates.forEach((t) => {
+            if (t.niche === tpl.niche) t.is_default = false;
+          });
+        }
+        const { id: _ignored, ...updates } = input;
+        Object.assign(tpl, updates, { updated_at: new Date().toISOString() });
+        persistDb();
+        logActivity('templates', tpl.id, 'edicao_mcp', `Template atualizado via MCP: ${tpl.name}`, 'mcp');
+        return { template: tpl };
+      },
     },
     {
       name: 'demos_list',
@@ -1286,6 +1504,7 @@ function buildTools(): ToolDefinition[] {
           accent_color: { type: 'string' },
           cover_image_url: { type: 'string' },
           catalog_categories: { type: 'array', items: { type: 'string' } },
+          niche_blueprint: { type: 'object', description: 'Estrutura multipágina e função interativa opcional para sobrescrever o padrão do nicho.' },
           brand_assets: {
             type: 'object',
             properties: {
@@ -1338,6 +1557,7 @@ function buildTools(): ToolDefinition[] {
             accent_color: z.string().trim().regex(/^#[0-9a-f]{3,8}$/i).optional(),
             cover_image_url: z.string().trim().max(500).optional(),
             catalog_categories: z.array(z.string().trim().max(60)).max(12).optional(),
+            niche_blueprint: z.record(z.string(), z.unknown()).optional(),
             brand_assets: z
               .object({
                 logo_url: z.string().trim().max(500).optional(),
@@ -1382,6 +1602,11 @@ function buildTools(): ToolDefinition[] {
           db.templates.find((t) => t.segment === lead.segment) ||
           db.templates[0];
         if (!template) throw new Error('Nenhum template disponível.');
+        const rich = getRichPresetForNiche(lead.niche, lead.segment);
+        const resolvedBlueprint =
+          (input.niche_blueprint as unknown as SiteTemplate['niche_blueprint']) ||
+          template.niche_blueprint ||
+          rich.blueprint;
         const now = new Date().toISOString();
         const baseSlug = createSlug(lead.company_name) || 'empresa';
         const slug = db.demonstrations.some((d) => d.slug === baseSlug)
@@ -1393,9 +1618,19 @@ function buildTools(): ToolDefinition[] {
                 ...it,
                 ...(it.imageUrl ? { imageUrl: toProxyImg(it.imageUrl) } : {}),
               }))
-            : template.offerings;
+            : template.offerings.length > 0
+              ? template.offerings
+              : rich.offerings;
+        const derivedCategories =
+          input.catalog_categories && input.catalog_categories.length > 0
+            ? input.catalog_categories
+            : Array.from(
+                new Set(normalizedItems.map((it) => (it.category || '').trim()).filter(Boolean)),
+              );
         const coverImage =
           toProxyImg(input.cover_image_url) ?? template.cover_image_url ?? null;
+        const resolvedStyle =
+          input.style_preset || template.style_preset || rich.style_preset;
         const demo = {
           id: `demo-${crypto.randomUUID().slice(0, 8)}`,
           lead_id: lead.id,
@@ -1404,7 +1639,7 @@ function buildTools(): ToolDefinition[] {
           template_name: template.name,
           niche: lead.niche,
           segment: lead.segment,
-          ...(input.style_preset ? { style_preset: input.style_preset } : {}),
+          style_preset: resolvedStyle,
           slug,
           public_url: buildDemoPublicUrl(db.system_settings.default_demo_domain, slug, process.env.APP_URL || ''),
           title: input.title || `${lead.company_name} — Demonstração`,
@@ -1415,6 +1650,7 @@ function buildTools(): ToolDefinition[] {
           cover_image_url: coverImage,
           instagram_url: input.instagram_url || lead.brand_profile?.instagram_url || lead.instagram || '',
           source_website: input.source_website || lead.brand_profile?.website_url || lead.current_website || '',
+          niche_blueprint: resolvedBlueprint,
           ...(input.brand_assets
             ? {
                 brand_assets: {
@@ -1427,20 +1663,20 @@ function buildTools(): ToolDefinition[] {
               }
             : {}),
           content: {
-            headline: input.headline || template.headline.replace('{empresa}', lead.company_name),
+            headline: input.headline || lead.company_name,
             subheadline: input.subheadline || template.subheadline,
-            ...(input.tagline ? { tagline: input.tagline } : {}),
+            tagline: input.tagline || template.headline,
             ...(input.instagram_handle || lead.brand_profile?.instagram_handle
               ? { instagram_handle: input.instagram_handle || lead.brand_profile?.instagram_handle }
               : {}),
             about:
               input.about ||
-              `Prévia demonstrativa desenvolvida para ${lead.company_name} em ${lead.city}/${lead.state}.`,
+              `Prévia multipágina desenvolvida para ${lead.company_name} em ${lead.city}/${lead.state}.`,
             hours: input.hours || lead.brand_profile?.opening_hours || 'A confirmar com o responsável',
             address: input.address || lead.address || `${lead.city}/${lead.state}`,
             whatsapp: input.whatsapp || lead.whatsapp || lead.phone || '',
-            cta_label: input.cta_label || 'Falar no WhatsApp',
-            ...(input.catalog_categories ? { catalog_categories: input.catalog_categories } : {}),
+            cta_label: input.cta_label || resolvedBlueprint.builder_config.cta_submit_label || 'Falar no WhatsApp',
+            ...(derivedCategories.length > 0 ? { catalog_categories: derivedCategories } : {}),
             items: normalizedItems,
           },
           client_feedback: '',
@@ -1490,6 +1726,7 @@ function buildTools(): ToolDefinition[] {
           accent_color: { type: 'string' },
           cover_image_url: { type: 'string' },
           catalog_categories: { type: 'array', items: { type: 'string' } },
+          niche_blueprint: { type: 'object' },
           brand_assets: {
             type: 'object',
             properties: {
@@ -1541,6 +1778,7 @@ function buildTools(): ToolDefinition[] {
             accent_color: z.string().trim().regex(/^#[0-9a-f]{3,8}$/i).optional(),
             cover_image_url: z.string().trim().max(500).optional(),
             catalog_categories: z.array(z.string().trim().max(60)).max(12).optional(),
+            niche_blueprint: z.record(z.string(), z.unknown()).optional(),
             brand_assets: z
               .object({
                 logo_url: z.string().trim().max(500).optional(),
@@ -1588,6 +1826,9 @@ function buildTools(): ToolDefinition[] {
         }
         if (input.instagram_url !== undefined) demo.instagram_url = input.instagram_url;
         if (input.source_website !== undefined) demo.source_website = input.source_website;
+        if (input.niche_blueprint !== undefined) {
+          demo.niche_blueprint = input.niche_blueprint as unknown as SiteTemplate['niche_blueprint'];
+        }
         if (input.brand_assets !== undefined) {
           demo.brand_assets = {
             logo_url:
@@ -1854,6 +2095,7 @@ function buildTools(): ToolDefinition[] {
             banner_urls: catalog.banner_urls,
             palette: catalog.palette,
           },
+          niche_blueprint: tpl.niche_blueprint || getBlueprintForNiche(lead.niche, lead.segment),
           content: {
             headline: catalog.headline,
             subheadline: catalog.subheadline,

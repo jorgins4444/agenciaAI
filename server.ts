@@ -53,7 +53,8 @@ import {
   signMediaProxyUrl,
   verifyMediaProxySignature,
 } from './server/brandEnrichmentService.ts';
-import type { DemoStylePreset } from './src/types/domain.ts';
+import { getBlueprintForNiche, getRichPresetForNiche } from './src/data/nicheBlueprints.ts';
+import type { DemoStylePreset, SiteTemplate } from './src/types/domain.ts';
 import {
   createOrEnsureEvolutionInstance,
   fetchEvolutionQrCode,
@@ -1816,14 +1817,82 @@ app.get('/api/templates', requireAuth, (_req, res) => {
   res.json({ templates: loadDb().templates });
 });
 
+const nicheBlueprintSchema = z.object({
+  interactive_kind: z.enum([
+    'food_builder',
+    'reservation',
+    'scheduler',
+    'quote_estimator',
+    'membership_plans',
+    'fashion_fitting',
+  ]),
+  catalog_nav_label: z.string().trim().min(1).max(40),
+  interactive_nav_label: z.string().trim().min(1).max(40),
+  interactive_title: z.string().trim().min(2).max(160),
+  interactive_subtitle: z.string().trim().max(320).default(''),
+  highlights: z
+    .array(z.object({ title: z.string().trim().min(1).max(80), detail: z.string().trim().max(220) }))
+    .max(8),
+  process_steps: z
+    .array(
+      z.object({
+        step: z.string().trim().min(1).max(10),
+        title: z.string().trim().min(1).max(80),
+        desc: z.string().trim().max(220),
+      }),
+    )
+    .max(6),
+  faqs: z
+    .array(z.object({ q: z.string().trim().min(2).max(200), a: z.string().trim().min(2).max(400) }))
+    .max(12),
+  builder_config: z.object({
+    primary_step_label: z.string().trim().min(1).max(80),
+    primary_options: z
+      .array(
+        z.object({
+          id: z.string().trim().min(1).max(40),
+          label: z.string().trim().min(1).max(80),
+          meta: z.string().trim().max(60).optional(),
+        }),
+      )
+      .min(1)
+      .max(10),
+    secondary_step_label: z.string().trim().min(1).max(80),
+    secondary_options: z.array(z.string().trim().min(1).max(80)).max(16),
+    slots_or_modes: z.array(z.string().trim().min(1).max(60)).max(10).optional(),
+    extra_field_label: z.string().trim().max(120).optional(),
+    extra_field_placeholder: z.string().trim().max(160).optional(),
+    cta_submit_label: z.string().trim().min(1).max(80),
+  }),
+});
+
 app.post('/api/templates', requireAuth, (req: AuthRequest, res) => {
   const schema = z.object({
     name: z.string().trim().min(2).max(100),
     niche: z.string().trim().min(2).max(80),
     segment: z.enum(['food', 'servicos']),
+    style_preset: z
+      .enum(['editorial_luxury', 'modern_catalog', 'gastronomy_dark', 'clean_boutique', 'tech_services'])
+      .optional(),
     accent_color: z.string().trim().regex(/^#[0-9A-Fa-f]{6}$/),
+    cover_image_url: z.string().trim().max(500).nullable().optional(),
     headline: z.string().trim().min(4).max(180),
     subheadline: z.string().trim().min(4).max(280),
+    sections: z.array(z.string().trim().min(2).max(140)).max(16).optional(),
+    offerings: z
+      .array(
+        z.object({
+          name: z.string().trim().min(1).max(120),
+          description: z.string().trim().max(260).default(''),
+          priceLabel: z.string().trim().max(60).default('Consultar'),
+          category: z.string().trim().max(60).optional(),
+          badge: z.string().trim().max(40).optional(),
+          imageUrl: z.string().trim().max(500).optional(),
+        }),
+      )
+      .max(24)
+      .optional(),
+    niche_blueprint: nicheBlueprintSchema.optional(),
     is_default: z.boolean().optional().default(false),
     is_active: z.boolean().optional().default(true),
   });
@@ -1838,24 +1907,24 @@ app.post('/api/templates', requireAuth, (req: AuthRequest, res) => {
       if (t.niche === parsed.data.niche) t.is_default = false;
     });
   }
+  const rich = getRichPresetForNiche(parsed.data.niche, parsed.data.segment);
   const now = new Date().toISOString();
-  const tpl = {
+  const tpl: SiteTemplate = {
     id: `tpl-${crypto.randomUUID().slice(0, 8)}`,
     slug: `${createSlug(parsed.data.name)}-${crypto.randomUUID().slice(0, 4)}`,
-    ...parsed.data,
-    cover_image_url: null,
-    sections: [
-      'Banner principal',
-      'Identidade visual e logotipo',
-      parsed.data.segment === 'food' ? 'Cardápio e destaques' : 'Serviços e diferenciais',
-      'Galeria de imagens',
-      'Localização e horários',
-      'Botão direto de WhatsApp',
-      'SEO local básico',
-    ],
-    offerings: [
-      { name: 'Destaque principal', description: 'Personalize com informações confirmadas da empresa.', priceLabel: 'Consultar' },
-    ],
+    name: parsed.data.name,
+    niche: parsed.data.niche,
+    segment: parsed.data.segment,
+    style_preset: parsed.data.style_preset || rich.style_preset,
+    is_default: parsed.data.is_default,
+    is_active: parsed.data.is_active,
+    accent_color: parsed.data.accent_color,
+    cover_image_url: parsed.data.cover_image_url ?? null,
+    headline: parsed.data.headline,
+    subheadline: parsed.data.subheadline,
+    sections: parsed.data.sections && parsed.data.sections.length > 0 ? parsed.data.sections : rich.sections,
+    offerings: parsed.data.offerings && parsed.data.offerings.length > 0 ? parsed.data.offerings : rich.offerings,
+    niche_blueprint: parsed.data.niche_blueprint || rich.blueprint,
     seo_title_pattern: '{empresa} — {nicho} em {cidade}',
     created_at: now,
     updated_at: now,
@@ -1877,7 +1946,26 @@ app.patch('/api/templates/:id', requireAuth, (req: AuthRequest, res) => {
     name: z.string().trim().min(2).max(100).optional(),
     headline: z.string().trim().min(4).max(180).optional(),
     subheadline: z.string().trim().min(4).max(280).optional(),
+    style_preset: z
+      .enum(['editorial_luxury', 'modern_catalog', 'gastronomy_dark', 'clean_boutique', 'tech_services'])
+      .optional(),
     accent_color: z.string().trim().regex(/^#[0-9A-Fa-f]{6}$/).optional(),
+    cover_image_url: z.string().trim().max(500).nullable().optional(),
+    sections: z.array(z.string().trim().min(2).max(140)).max(16).optional(),
+    offerings: z
+      .array(
+        z.object({
+          name: z.string().trim().min(1).max(120),
+          description: z.string().trim().max(260).default(''),
+          priceLabel: z.string().trim().max(60).default('Consultar'),
+          category: z.string().trim().max(60).optional(),
+          badge: z.string().trim().max(40).optional(),
+          imageUrl: z.string().trim().max(500).optional(),
+        }),
+      )
+      .max(24)
+      .optional(),
+    niche_blueprint: nicheBlueprintSchema.optional(),
     is_active: z.boolean().optional(),
     is_default: z.boolean().optional(),
   });
@@ -1956,6 +2044,13 @@ app.post('/api/demos/generate', requireAuth, (req: AuthRequest, res) => {
   const uniqueSlug = db.demonstrations.some((d) => d.slug === baseSlug)
     ? `${baseSlug}-${crypto.randomUUID().slice(0, 4)}`
     : baseSlug;
+  const rich = getRichPresetForNiche(lead.niche, lead.segment);
+  const resolvedBlueprint = template.niche_blueprint || rich.blueprint;
+  const resolvedItems =
+    template.offerings && template.offerings.length > 0 ? template.offerings : rich.offerings;
+  const derivedCategories = Array.from(
+    new Set(resolvedItems.map((o) => (o.category || '').trim()).filter(Boolean)),
+  );
   const now = new Date().toISOString();
   const demo = {
     id: `demo-${crypto.randomUUID().slice(0, 8)}`,
@@ -1965,6 +2060,7 @@ app.post('/api/demos/generate', requireAuth, (req: AuthRequest, res) => {
     template_name: template.name,
     niche: lead.niche,
     segment: lead.segment,
+    style_preset: template.style_preset || rich.style_preset,
     slug: uniqueSlug,
     public_url: buildDemoPublicUrl(
       db.system_settings.default_demo_domain,
@@ -1981,19 +2077,27 @@ app.post('/api/demos/generate', requireAuth, (req: AuthRequest, res) => {
     unofficial_notice: true,
     accent_color: template.accent_color,
     cover_image_url: template.cover_image_url,
+    instagram_url: lead.instagram || '',
+    source_website: lead.current_website || '',
+    niche_blueprint: resolvedBlueprint,
     content: {
       headline: parsed.data.custom_headline || lead.company_name,
       subheadline: parsed.data.custom_subheadline || template.subheadline,
+      tagline: template.headline,
       about:
-        'Demonstração não oficial criada apenas com dados confirmados do cadastro. Informações de cardápio, preços e horários devem ser validadas pelo responsável.',
+        'Demonstração multipágina criada com os dados comerciais do cadastro e estrutura completa do nicho. Valores, fotos finais e horários serão confirmados com o responsável antes da publicação.',
       hours: 'A confirmar com o responsável',
       address: `${lead.address || lead.neighborhood || ''}${lead.address || lead.neighborhood ? ' — ' : ''}${lead.city}/${lead.state}`,
       whatsapp: lead.whatsapp || lead.phone,
-      cta_label: lead.segment === 'food' ? 'Falar no WhatsApp' : 'Solicitar atendimento',
-      items: template.offerings.map((o) => ({
+      cta_label: resolvedBlueprint.builder_config.cta_submit_label || (lead.segment === 'food' ? 'Falar no WhatsApp' : 'Solicitar atendimento'),
+      catalog_categories: derivedCategories,
+      items: resolvedItems.map((o) => ({
         name: o.name,
-        description: `${o.description} (Ilustrativo — confirmar com a empresa.)`,
-        priceLabel: 'A confirmar',
+        description: o.description,
+        priceLabel: o.priceLabel || 'A confirmar',
+        ...(o.category ? { category: o.category } : {}),
+        ...(o.badge ? { badge: o.badge } : {}),
+        ...(o.imageUrl ? { imageUrl: o.imageUrl } : {}),
       })),
     },
     client_feedback: '',
@@ -2123,6 +2227,7 @@ app.post('/api/demos/generate-ai-catalog', requireAuth, async (req: AuthRequest,
       banner_urls: catalog.banner_urls,
       palette: catalog.palette,
     },
+    niche_blueprint: template.niche_blueprint || getBlueprintForNiche(lead.niche, lead.segment),
     content: {
       headline: catalog.headline,
       subheadline: catalog.subheadline,
@@ -2214,6 +2319,7 @@ app.patch('/api/demos/:id', requireAuth, (req: AuthRequest, res) => {
       )
       .max(30)
       .optional(),
+    niche_blueprint: nicheBlueprintSchema.optional(),
     client_feedback: z.string().trim().max(1000).optional(),
   });
   const parsed = schema.safeParse(req.body);
@@ -2261,6 +2367,7 @@ app.patch('/api/demos/:id', requireAuth, (req: AuthRequest, res) => {
       ...(it.imageUrl ? { imageUrl: toProxyImg(it.imageUrl) } : {}),
     }));
   }
+  if (d.niche_blueprint !== undefined) demo.niche_blueprint = d.niche_blueprint;
   if (d.client_feedback !== undefined) demo.client_feedback = d.client_feedback;
   if (d.status === 'aprovada') demo.approved_at = new Date().toISOString();
   demo.updated_at = new Date().toISOString();

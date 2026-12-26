@@ -52,6 +52,7 @@ import {
   buildSeedProviders,
   buildSeedTemplates,
 } from './seedData.ts';
+import { getBlueprintForNiche, getRichPresetForNiche } from '../src/data/nicheBlueprints.ts';
 import { scheduleSupabaseSync } from './supabaseSync.ts';
 import { buildDefaultCommercialPlaybook } from './whatsappTemplates.ts';
 
@@ -410,12 +411,59 @@ export function loadDb(): AgencyDatabase {
         }
       }
       parsed.ai_providers = existingProviders;
-      // Garante presença do novo template padrão de Roupas e acessórios sem sobrescrever edições existentes
+      // Garante presença e atualização não destrutiva dos 17 templates padrão (multipágina + funções por nicho)
       const seedTemplates = buildSeedTemplates();
-      const fashionTemplate = seedTemplates.find((t) => t.id === 'tpl-roupas-acessorios');
-      if (fashionTemplate && !(parsed.templates || []).some((t) => t.id === fashionTemplate.id)) {
-        parsed.templates = [...(parsed.templates || []), fashionTemplate];
+      const seedById = new Map(seedTemplates.map((st) => [st.id, st]));
+      const existingTemplates = parsed.templates || [];
+      const existingTemplateIds = new Set(existingTemplates.map((t) => t.id));
+      for (const tpl of existingTemplates) {
+        const seedTpl = seedById.get(tpl.id);
+        const rich = getRichPresetForNiche(tpl.niche, tpl.segment);
+        if (!tpl.style_preset) tpl.style_preset = seedTpl?.style_preset || rich.style_preset;
+        if (!tpl.niche_blueprint) tpl.niche_blueprint = seedTpl?.niche_blueprint || rich.blueprint;
+        if (seedTpl && !tpl.cover_image_url && seedTpl.cover_image_url) {
+          tpl.cover_image_url = seedTpl.cover_image_url;
+        }
+        const hasLegacySections =
+          !Array.isArray(tpl.sections) ||
+          tpl.sections.length === 0 ||
+          !tpl.sections.some((s) => s.includes('Página '));
+        if (seedTpl && hasLegacySections) {
+          tpl.sections = seedTpl.sections;
+        }
+        const hasLegacyGenericOfferings =
+          seedTpl &&
+          (!Array.isArray(tpl.offerings) ||
+            tpl.offerings.length <= 3 ||
+            tpl.offerings.every((o) => !o.category));
+        if (seedTpl && hasLegacyGenericOfferings) {
+          tpl.offerings = seedTpl.offerings;
+        }
       }
+      for (const seedTpl of seedTemplates) {
+        if (!existingTemplateIds.has(seedTpl.id)) {
+          existingTemplates.push(seedTpl);
+        }
+      }
+      parsed.templates = existingTemplates;
+      // Backfill não destrutivo de blueprint/estilo nas demonstrações existentes
+      parsed.demonstrations = (parsed.demonstrations || []).map((demo) => {
+        const rich = getRichPresetForNiche(demo.niche, demo.segment);
+        const nextBlueprint = demo.niche_blueprint || getBlueprintForNiche(demo.niche, demo.segment);
+        const nextItems =
+          demo.content.items && demo.content.items.length > 0
+            ? demo.content.items
+            : rich.offerings;
+        return {
+          ...demo,
+          style_preset: demo.style_preset || rich.style_preset,
+          niche_blueprint: nextBlueprint,
+          content: {
+            ...demo.content,
+            items: nextItems,
+          },
+        };
+      });
       // Garante inclusão única das respostas rápidas padrão para negativas, agradecimento e retorno em 30 dias
       const newOutcomeNames = new Set([
         'negativa_reabordagem_consultiva',
