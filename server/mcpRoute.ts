@@ -16,6 +16,7 @@ import {
   getBridgeIntegrationPublicSummary,
   listUnifiedWhatsAppContacts,
   sendMessageViaBridge,
+  startOrFindConversation,
 } from './whatsappBridgeService.ts';
 import {
   WHATSAPP_TEMPLATE_STAGES,
@@ -1569,6 +1570,65 @@ function buildTools(): ToolDefinition[] {
     },
 
     // Conversas, WhatsApp, Follow-ups & Handoffs
+    {
+      name: 'conversations_start',
+      description:
+        'Inicia ou abre uma conversa no módulo Conversas a partir de um lead do CRM (lead_id), contato WhatsApp (contact_id) ou número (phone), respeitando bloqueios de opt-out/supressão.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          lead_id: { type: 'string', description: 'ID do lead salvo no CRM.' },
+          contact_id: { type: 'string', description: 'ID do contato WhatsApp.' },
+          phone: { type: 'string', description: 'Número WhatsApp com DDI + DDD + número (ex.: 5586999443322).' },
+          bridge_id: { type: 'string', description: 'ID opcional do Bridge WhatsApp.' },
+          authorize_contact: {
+            type: 'boolean',
+            description: 'Se true, registra autorização de contato caso o lead ainda esteja pendente.',
+          },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const input = z
+          .object({
+            lead_id: z.string().trim().min(1).optional(),
+            contact_id: z.string().trim().min(1).optional(),
+            phone: z.string().trim().min(8).max(32).optional(),
+            bridge_id: z.string().trim().max(64).optional(),
+            authorize_contact: z.boolean().optional(),
+          })
+          .parse(args || {});
+        if (!input.lead_id && !input.contact_id && !input.phone) {
+          throw new Error('Informe lead_id, contact_id ou phone para iniciar a conversa.');
+        }
+        if (input.lead_id) {
+          await loadLeadsFromSupabase();
+        }
+        const result = await startOrFindConversation({
+          companyId: DEFAULT_COMPANY_ID,
+          bridgeId: input.bridge_id,
+          contactId: input.contact_id,
+          leadId: input.lead_id,
+          toPhone: input.phone,
+          actor: 'Integração MCP',
+          authorizeContact: input.authorize_contact,
+        });
+        if (!result.ok || !result.conversation) {
+          throw new Error(result.error || 'Não foi possível iniciar a conversa.');
+        }
+        if (input.authorize_contact && input.lead_id) {
+          const updatedLead = findLeadById(loadDb().leads, input.lead_id);
+          if (updatedLead && !updatedLead.deleted_at) {
+            await upsertLeadToSupabase(updatedLead);
+          }
+        }
+        return {
+          ok: true,
+          created: Boolean(result.created),
+          conversation: result.conversation,
+        };
+      },
+    },
     {
       name: 'conversations_list',
       description: 'Lista conversas comerciais e atendimentos de WhatsApp.',

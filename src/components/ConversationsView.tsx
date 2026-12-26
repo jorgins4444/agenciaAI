@@ -83,12 +83,19 @@ type WorkspaceTab = 'inbox' | 'queue' | 'connection' | 'contacts' | 'templates';
 interface ConversationsViewProps {
   mode: 'whatsapp' | 'conversations';
   onNavigate?: (section: NavSectionId) => void;
+  initialConversation?: Conversation | null;
+  onInitialConversationConsumed?: () => void;
 }
 
 const WHATSAPP_TABS: WorkspaceTab[] = ['connection', 'contacts', 'templates'];
 const CONVERSATIONS_TABS: WorkspaceTab[] = ['inbox', 'queue'];
 
-export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNavigate }) => {
+export const ConversationsView: React.FC<ConversationsViewProps> = ({
+  mode,
+  onNavigate,
+  initialConversation,
+  onInitialConversationConsumed,
+}) => {
   const allowedTabs = mode === 'whatsapp' ? WHATSAPP_TABS : CONVERSATIONS_TABS;
   const defaultTab: WorkspaceTab = mode === 'whatsapp' ? 'connection' : 'inbox';
 
@@ -599,6 +606,25 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
       loadAllFollowUps();
     }
   }, [mode]);
+
+  useEffect(() => {
+    if (!initialConversation || mode !== 'conversations') return;
+    rememberLocalConversation(initialConversation);
+    setTab('inbox');
+    setFilter('todas');
+    setOwnerFilter('todos');
+    setSearchTerm('');
+    setError(null);
+    setConversations((prev) => {
+      const next = [initialConversation, ...prev.filter((c) => c.id !== initialConversation.id)];
+      conversationsRef.current = next;
+      return next;
+    });
+    setLoadedConversation(initialConversation);
+    setActiveId(initialConversation.id);
+    loadThread(initialConversation.id);
+    onInitialConversationConsumed?.();
+  }, [initialConversation, mode]);
 
   useEffect(() => {
     if (!activeId) return;

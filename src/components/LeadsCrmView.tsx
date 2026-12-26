@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Kanban,
+  Loader2,
+  MessageSquare,
   Plus,
   Search,
   ShieldBan,
@@ -22,18 +24,20 @@ import {
   formatBRL,
   formatDateBR,
 } from '../lib/formatters';
-import type { Lead, LeadStatus, SuppressionEntry } from '../types/domain';
+import type { Conversation, Lead, LeadStatus, SuppressionEntry } from '../types/domain';
 
 interface LeadsCrmViewProps {
   onDataChanged: () => void;
   defaultFilterStatus?: string;
   heading?: string;
+  onOpenConversation?: (conversation: Conversation) => void;
 }
 
 export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   onDataChanged,
   defaultFilterStatus = '',
   heading = 'CRM e gerenciamento de leads',
+  onOpenConversation,
 }) => {
   const [leads, setLeads] = useState<Lead[]>([]);
   const [exampleLeadsCount, setExampleLeadsCount] = useState(0);
@@ -59,6 +63,8 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   const [consentOrigin, setConsentOrigin] = useState('');
   const [supIdentifier, setSupIdentifier] = useState('');
   const [supReason, setSupReason] = useState('');
+  const [startingConversationId, setStartingConversationId] = useState<string | null>(null);
+  const [drawerError, setDrawerError] = useState<string | null>(null);
 
   const [form, setForm] = useState({
     company_name: '',
@@ -376,6 +382,58 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
     }
   };
 
+  const handleStartConversation = async (lead: Lead, authorizeContact = false) => {
+    setError(null);
+    setDrawerError(null);
+    setFeedback(null);
+    const phone = (lead.whatsapp || lead.phone || '').trim();
+    if (!phone) {
+      const msg = 'Este lead não possui WhatsApp ou telefone cadastrado para iniciar conversa.';
+      setError(msg);
+      setDrawerError(msg);
+      return;
+    }
+    if (lead.consent_status === 'revogado') {
+      const msg = 'Não é permitido iniciar conversa: consentimento revogado para este lead.';
+      setError(msg);
+      setDrawerError(msg);
+      return;
+    }
+    setStartingConversationId(lead.id);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        created?: boolean;
+        conversation: Conversation;
+      }>('/api/conversations', {
+        method: 'POST',
+        body: JSON.stringify({
+          lead_id: lead.id,
+          authorize_contact: authorizeContact,
+        }),
+      });
+      if (!res.conversation) {
+        throw new Error('Não foi possível abrir a conversa.');
+      }
+      onDataChanged();
+      if (authorizeContact) {
+        loadLeads();
+      }
+      setSelectedLead(null);
+      if (onOpenConversation) {
+        onOpenConversation(res.conversation);
+      } else {
+        setFeedback(`Conversa iniciada para ${lead.company_name}.`);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Erro ao iniciar conversa.';
+      setError(msg);
+      setDrawerError(msg);
+    } finally {
+      setStartingConversationId(null);
+    }
+  };
+
   const handleAddSuppression = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
@@ -617,72 +675,106 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                   <th className="px-4 py-3 font-medium">Consentimento</th>
                   <th className="px-4 py-3 font-medium text-right">Pontuação</th>
                   <th className="px-4 py-3 font-medium text-right">Estimativa</th>
+                  <th className="px-4 py-3 font-medium text-right">Ações</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.05]">
                 {loading ? (
                   <tr>
-                    <td colSpan={6} className="px-4 py-10 text-center text-xs text-slate-500">
+                    <td colSpan={7} className="px-4 py-10 text-center text-xs text-slate-500">
                       Carregando registros...
                     </td>
                   </tr>
                 ) : filteredLeads.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-4 py-10 text-center text-xs text-slate-500">
+                    <td colSpan={7} className="px-4 py-10 text-center text-xs text-slate-500">
                       Nenhum lead encontrado com os filtros atuais.
                     </td>
                   </tr>
                 ) : (
-                  filteredLeads.map((lead) => (
-                    <tr
-                      key={lead.id}
-                      onClick={() => setSelectedLead(lead)}
-                      className="hover:bg-white/[0.025] cursor-pointer transition-colors"
-                    >
-                      <td className="px-4 py-3">
-                        <div className="font-medium text-slate-100 flex flex-wrap items-center gap-2">
-                          <span>{lead.company_name}</span>
-                          {isExampleLead(lead) && (
-                            <span className="text-[10px] font-medium text-amber-300 bg-amber-500/10 border border-amber-500/25 px-1.5 py-0.5 rounded">
-                              Exemplo fictício
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-slate-500">
-                          {lead.contact_name || 'Responsável não informado'}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 text-xs text-slate-400">
-                        {lead.niche} · {lead.city}/{lead.state}
-                      </td>
-                      <td className={`px-4 py-3 text-xs font-medium ${LEAD_STATUS_TONE[lead.status]}`}>
-                        {LEAD_STATUS_LABELS[lead.status]}
-                      </td>
-                      <td className="px-4 py-3 text-xs">
-                        <span
-                          className={
-                            lead.consent_status === 'autorizado'
-                              ? 'text-emerald-400'
+                  filteredLeads.map((lead) => {
+                    const hasPhone = Boolean((lead.whatsapp || lead.phone || '').trim());
+                    const blocked = lead.consent_status === 'revogado';
+                    const isStarting = startingConversationId === lead.id;
+                    return (
+                      <tr
+                        key={lead.id}
+                        onClick={() => {
+                          setDrawerError(null);
+                          setSelectedLead(lead);
+                        }}
+                        className="hover:bg-white/[0.025] cursor-pointer transition-colors"
+                      >
+                        <td className="px-4 py-3">
+                          <div className="font-medium text-slate-100 flex flex-wrap items-center gap-2">
+                            <span>{lead.company_name}</span>
+                            {isExampleLead(lead) && (
+                              <span className="text-[10px] font-medium text-amber-300 bg-amber-500/10 border border-amber-500/25 px-1.5 py-0.5 rounded">
+                                Exemplo fictício
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {lead.contact_name || 'Responsável não informado'}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 text-xs text-slate-400">
+                          {lead.niche} · {lead.city}/{lead.state}
+                        </td>
+                        <td className={`px-4 py-3 text-xs font-medium ${LEAD_STATUS_TONE[lead.status]}`}>
+                          {LEAD_STATUS_LABELS[lead.status]}
+                        </td>
+                        <td className="px-4 py-3 text-xs">
+                          <span
+                            className={
+                              lead.consent_status === 'autorizado'
+                                ? 'text-emerald-400'
+                                : lead.consent_status === 'revogado'
+                                  ? 'text-rose-400'
+                                  : 'text-amber-300'
+                            }
+                          >
+                            {lead.consent_status === 'autorizado'
+                              ? 'Autorizado'
                               : lead.consent_status === 'revogado'
-                                ? 'text-rose-400'
-                                : 'text-amber-300'
-                          }
+                                ? 'Revogado'
+                                : 'Pendente'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums text-xs text-slate-200">
+                          {lead.opportunity_score}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums text-xs text-slate-200">
+                          {formatBRL(lead.estimated_value)}
+                        </td>
+                        <td
+                          className="px-4 py-3 text-right"
+                          onClick={(e) => e.stopPropagation()}
                         >
-                          {lead.consent_status === 'autorizado'
-                            ? 'Autorizado'
-                            : lead.consent_status === 'revogado'
-                              ? 'Revogado'
-                              : 'Pendente'}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums text-xs text-slate-200">
-                        {lead.opportunity_score}
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums text-xs text-slate-200">
-                        {formatBRL(lead.estimated_value)}
-                      </td>
-                    </tr>
-                  ))
+                          <button
+                            type="button"
+                            disabled={!hasPhone || blocked || isStarting}
+                            onClick={() => handleStartConversation(lead)}
+                            title={
+                              blocked
+                                ? 'Consentimento revogado'
+                                : !hasPhone
+                                  ? 'Lead sem telefone ou WhatsApp'
+                                  : 'Iniciar conversa no módulo Conversas'
+                            }
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#4F6BFF]/15 hover:bg-[#4F6BFF] disabled:opacity-40 disabled:cursor-not-allowed border border-[#4F6BFF]/35 text-[#A5B4FF] hover:text-white text-[11px] font-medium cursor-pointer transition-colors whitespace-nowrap"
+                          >
+                            {isStarting ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <MessageSquare className="w-3.5 h-3.5" />
+                            )}
+                            Iniciar conversa
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -705,24 +797,48 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                   <span className="font-mono tabular-nums text-slate-500">{colLeads.length}</span>
                 </div>
                 <div className="space-y-2.5">
-                  {colLeads.map((lead) => (
-                    <div
-                      key={lead.id}
-                      onClick={() => setSelectedLead(lead)}
-                      className="p-3.5 rounded-lg bg-[#131720] hover:bg-[#181D29] cursor-pointer space-y-2 transition-colors"
-                    >
-                      <div className="text-xs font-medium text-white leading-snug">
-                        {lead.company_name}
+                  {colLeads.map((lead) => {
+                    const hasPhone = Boolean((lead.whatsapp || lead.phone || '').trim());
+                    const blocked = lead.consent_status === 'revogado';
+                    const isStarting = startingConversationId === lead.id;
+                    return (
+                      <div
+                        key={lead.id}
+                        onClick={() => {
+                          setDrawerError(null);
+                          setSelectedLead(lead);
+                        }}
+                        className="p-3.5 rounded-lg bg-[#131720] hover:bg-[#181D29] cursor-pointer space-y-2 transition-colors"
+                      >
+                        <div className="text-xs font-medium text-white leading-snug">
+                          {lead.company_name}
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          {lead.niche} · {lead.city}
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-400 pt-1">
+                          <span>{lead.opportunity_score} pts</span>
+                          <span>{formatBRL(lead.estimated_value)}</span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!hasPhone || blocked || isStarting}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleStartConversation(lead);
+                          }}
+                          className="w-full mt-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#4F6BFF]/15 hover:bg-[#4F6BFF] disabled:opacity-40 disabled:cursor-not-allowed border border-[#4F6BFF]/30 text-[#A5B4FF] hover:text-white text-[11px] font-medium cursor-pointer transition-colors"
+                        >
+                          {isStarting ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <MessageSquare className="w-3 h-3" />
+                          )}
+                          Iniciar conversa
+                        </button>
                       </div>
-                      <div className="text-[11px] text-slate-400">
-                        {lead.niche} · {lead.city}
-                      </div>
-                      <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-400 pt-1">
-                        <span>{lead.opportunity_score} pts</span>
-                        <span>{formatBRL(lead.estimated_value)}</span>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                   {colLeads.length === 0 && (
                     <div className="py-6 text-center text-[11px] text-slate-600">Sem registros</div>
                   )}
@@ -824,12 +940,53 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setSelectedLead(null)}
+                onClick={() => {
+                  setDrawerError(null);
+                  setSelectedLead(null);
+                }}
                 aria-label="Fechar detalhes"
                 className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
+            </div>
+
+            {drawerError && (
+              <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg px-3.5 py-2">
+                {drawerError}
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row gap-2">
+              <button
+                type="button"
+                disabled={
+                  !((selectedLead.whatsapp || selectedLead.phone || '').trim()) ||
+                  selectedLead.consent_status === 'revogado' ||
+                  startingConversationId === selectedLead.id
+                }
+                onClick={() => handleStartConversation(selectedLead, false)}
+                className="flex-1 h-10 inline-flex items-center justify-center gap-2 px-4 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold cursor-pointer transition-colors"
+              >
+                {startingConversationId === selectedLead.id ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <MessageSquare className="w-4 h-4" />
+                )}
+                Iniciar conversa
+              </button>
+              {selectedLead.consent_status === 'pendente' &&
+                Boolean((selectedLead.whatsapp || selectedLead.phone || '').trim()) && (
+                  <button
+                    type="button"
+                    disabled={startingConversationId === selectedLead.id}
+                    onClick={() => handleStartConversation(selectedLead, true)}
+                    className="h-10 inline-flex items-center justify-center gap-1.5 px-3.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600 disabled:opacity-40 border border-emerald-500/40 text-emerald-300 hover:text-white text-xs font-medium cursor-pointer transition-colors whitespace-nowrap"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    Autorizar e abrir
+                  </button>
+                )}
             </div>
 
             <div className="space-y-2">

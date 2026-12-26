@@ -18,7 +18,7 @@ import { PublicDemoView } from './components/PublicDemoView';
 import { ReportsView, SettingsView } from './components/ReportsAndSettingsView';
 import { TemplatesView } from './components/TemplatesView';
 import { apiRequest, setAuthToken } from './lib/api';
-import type { DashboardPayload, NavSectionId, UserProfile } from './types/domain';
+import type { Conversation, DashboardPayload, NavSectionId, UserProfile } from './types/domain';
 
 function detectDemoSlug(): string | null {
   if (typeof window === 'undefined') return null;
@@ -38,6 +38,7 @@ export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authChecking, setAuthChecking] = useState<boolean>(() => !detectDemoSlug());
   const [activeSection, setActiveSection] = useState<NavSectionId>('overview');
+  const [pendingConversation, setPendingConversation] = useState<Conversation | null>(null);
   const [dashboard, setDashboard] = useState<DashboardPayload | null>(null);
   const [dashboardLoading, setDashboardLoading] = useState(false);
   const [dashboardRefreshing, setDashboardRefreshing] = useState(false);
@@ -180,6 +181,17 @@ export default function App() {
     setPublicDemoSlug(null);
   };
 
+  const handleOpenConversation = useCallback((conversation: Conversation) => {
+    try {
+      window.sessionStorage.setItem('agencia_wa_tab_conversations', 'inbox');
+      window.sessionStorage.setItem('agencia_wa_active_conv_conversations', conversation.id);
+    } catch {
+      // ignora sessionStorage indisponível
+    }
+    setPendingConversation(conversation);
+    setActiveSection('conversations');
+  }, []);
+
   if (publicDemoSlug) {
     return <PublicDemoView slug={publicDemoSlug} onExit={handleExitPublicDemo} />;
   }
@@ -236,13 +248,19 @@ export default function App() {
       case 'prospecting':
         return <ProspectingView onDataChanged={loadDashboard} />;
       case 'leads':
-        return <LeadsCrmView onDataChanged={loadDashboard} />;
+        return (
+          <LeadsCrmView
+            onDataChanged={loadDashboard}
+            onOpenConversation={handleOpenConversation}
+          />
+        );
       case 'negotiations':
         return (
           <LeadsCrmView
             onDataChanged={loadDashboard}
             defaultFilterStatus="em_negociacao"
             heading="Negociações em andamento"
+            onOpenConversation={handleOpenConversation}
           />
         );
       case 'demos':
@@ -259,7 +277,15 @@ export default function App() {
       case 'whatsapp':
         return <ConversationsView key="whatsapp" mode="whatsapp" onNavigate={setActiveSection} />;
       case 'conversations':
-        return <ConversationsView key="conversations" mode="conversations" onNavigate={setActiveSection} />;
+        return (
+          <ConversationsView
+            key="conversations"
+            mode="conversations"
+            onNavigate={setActiveSection}
+            initialConversation={pendingConversation}
+            onInitialConversationConsumed={() => setPendingConversation(null)}
+          />
+        );
       case 'clients':
         return <CommerceView section="clients" onDataChanged={loadDashboard} />;
       case 'sales':
