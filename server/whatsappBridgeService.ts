@@ -933,7 +933,10 @@ export async function sendMessageViaBridge(
       idempotencyKey: params.idempotencyKey || defaultSendIdemKey,
       actor: params.actor || (params.senderType === 'ai_agent' ? 'Agente IA' : 'Operador'),
       payload: {
-        to: normalizedPhone,
+        to: normalizedPhone.includes('@') ? normalizedPhone : `${normalizedPhone}@s.whatsapp.net`,
+        jid: normalizedPhone.includes('@') ? normalizedPhone : `${normalizedPhone}@s.whatsapp.net`,
+        number: normalizedPhone,
+        phone: normalizedPhone,
         text: cleanText,
         messageType: msgType,
         ...(params.mediaUrl ? { mediaUrl: params.mediaUrl } : {}),

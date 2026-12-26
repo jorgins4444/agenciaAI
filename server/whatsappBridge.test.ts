@@ -558,7 +558,7 @@ async function runTests(): Promise<void> {
     assert.equal(capturedData.bridgeId, 'empresa-principal');
     assert.equal(capturedData.action, 'send_message');
     assert.equal(capturedData.type, 'send_message');
-    assert.equal((capturedData.payload as Record<string, unknown>).to, '5586988744768');
+    assert.equal((capturedData.payload as Record<string, unknown>).to, '5586988744768@s.whatsapp.net');
     assert.equal((capturedData.payload as Record<string, unknown>).text, 'Teste contrato padronizado ERP -> Bridge');
 
     const cmdResultEvt = await processBridgeWebhookEvent({
