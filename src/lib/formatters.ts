@@ -1,4 +1,12 @@
-import type { LeadStatus, WebsiteStatus } from '../types/domain';
+import type { DemoStylePreset, LeadStatus, WebsiteStatus } from '../types/domain';
+
+export const DEMO_STYLE_PRESET_LABELS: Record<DemoStylePreset, string> = {
+  editorial_luxury: 'Editorial Luxo',
+  modern_catalog: 'Catálogo Moderno',
+  gastronomy_dark: 'Gastronomia Noturna',
+  clean_boutique: 'Boutique Clean',
+  tech_services: 'Serviços Premium',
+};
 
 export const FOOD_NICHES = [
   'Pizzaria',
@@ -105,11 +113,15 @@ export function formatDateBR(iso: string | null | undefined, withTime = false): 
   }).format(date);
 }
 
-export function safeWhatsAppHref(raw: string): string {
+export function safeWhatsAppHref(raw: string, text?: string): string {
   const digits = (raw || '').replace(/\D/g, '');
   if (!digits) return '#';
   const normalized = digits.startsWith('55') ? digits : `55${digits}`;
-  return `https://wa.me/${normalized}`;
+  const base = `https://wa.me/${normalized}`;
+  if (text && text.trim()) {
+    return `${base}?text=${encodeURIComponent(text.trim())}`;
+  }
+  return base;
 }
 
 export function safeExternalUrl(raw: string): string | null {

@@ -45,6 +45,16 @@ import {
 import { REGISTERED_CITY_STATES, getCitiesForState } from './src/data/brazilianCities.ts';
 import { enqueuePersistentTask, runWorkerCycle, type WorkerServiceName } from './server/agentWorkers.ts';
 import {
+  discoverBusinessDigitalPresence,
+  fetchSafePublicMediaImage,
+  generateAiCatalogContent,
+  isImageUrlReferencedInDb,
+  sanitizePublicImageUrl,
+  signMediaProxyUrl,
+  verifyMediaProxySignature,
+} from './server/brandEnrichmentService.ts';
+import type { DemoStylePreset } from './src/types/domain.ts';
+import {
   createOrEnsureEvolutionInstance,
   fetchEvolutionQrCode,
   getEnvBackedConnection,
@@ -624,6 +634,30 @@ app.post('/api/public/demos/:slug/feedback', (req, res) => {
   res.json({ demo });
 });
 
+app.get('/api/public/media-proxy', async (req, res) => {
+  const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  const sig = typeof req.query.sig === 'string' ? req.query.sig.trim() : '';
+  if (!rawUrl || !rawUrl.startsWith('http')) {
+    safeError(res, 400, 'Parâmetro url ausente ou inválido.');
+    return;
+  }
+  const allowedBySig = sig ? verifyMediaProxySignature(rawUrl, sig) : false;
+  const allowedByDb = !allowedBySig && isImageUrlReferencedInDb(rawUrl);
+  if (!allowedBySig && !allowedByDb) {
+    safeError(res, 403, 'Imagem não autorizada para proxy público.');
+    return;
+  }
+  const media = await fetchSafePublicMediaImage(rawUrl);
+  if (media.ok === false) {
+    safeError(res, media.status, media.error);
+    return;
+  }
+  res.setHeader('Content-Type', media.contentType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(media.buffer);
+});
+
 // ============================================================================
 // DASHBOARD OVERVIEW
 // ============================================================================
@@ -1072,6 +1106,94 @@ app.post('/api/leads/:id/consent', requireAuth, async (req: AuthRequest, res) =>
   res.json({ lead, consent });
 });
 
+app.post('/api/leads/:id/enrich-brand', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    website_url: z.string().trim().max(260).optional(),
+    instagram_url: z.string().trim().max(260).optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    safeError(res, 400, 'Parâmetros inválidos para pesquisa digital.');
+    return;
+  }
+
+  await loadLeadsFromSupabase();
+  const db = loadDb();
+  const found = findLeadById(db.leads, String(req.params.id));
+  const lead = found && !found.deleted_at ? found : undefined;
+  if (!lead) {
+    safeError(res, 404, 'Lead não encontrado.');
+    return;
+  }
+
+  const brand = await discoverBusinessDigitalPresence({
+    companyName: lead.company_name,
+    city: lead.city,
+    state: lead.state,
+    niche: lead.niche,
+    segment: lead.segment,
+    websiteUrl: parsed.data.website_url || lead.current_website,
+    instagramUrl: parsed.data.instagram_url || lead.instagram,
+  });
+
+  lead.brand_profile = brand;
+  if (!lead.current_website && brand.website_url) {
+    lead.current_website = brand.website_url;
+    lead.website_status = 'confirmado_ativo';
+  }
+  if (!lead.instagram && brand.instagram_url) {
+    lead.instagram = brand.instagram_url;
+  }
+  const scored = computeOpportunityScore(lead);
+  lead.opportunity_score = scored.score;
+  lead.score_explanation = scored.explanation;
+  lead.updated_at = new Date().toISOString();
+  lead.history.unshift({
+    at: lead.updated_at,
+    event: `Pesquisa digital anônima concluída (${brand.product_photos.length} foto(s), Instagram ${brand.has_instagram ? `@${brand.instagram_handle}` : 'não detectado'})`,
+    actor: req.user?.full_name || 'Usuário',
+  });
+  persistDb();
+  await upsertLeadToSupabase(lead);
+  logActivity('leads', lead.id, 'pesquisa_digital', `Site e Instagram pesquisados anonimamente para ${lead.company_name}`, req.user?.full_name || 'Usuário');
+  res.json({ lead, brand_profile: brand });
+});
+
+app.post('/api/prospecting/inspect-brand', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    company_name: z.string().trim().min(2).max(160),
+    city: z.string().trim().max(100).optional().default(''),
+    state: z.string().trim().max(2).optional().default(''),
+    niche: z.string().trim().min(2).max(80),
+    segment: z.enum(['food', 'servicos']).optional().default('servicos'),
+    website_url: z.string().trim().max(260).optional(),
+    instagram_url: z.string().trim().max(260).optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    safeError(res, 400, 'Parâmetros inválidos para inspeção digital.');
+    return;
+  }
+  const brand = await discoverBusinessDigitalPresence({
+    companyName: parsed.data.company_name,
+    city: parsed.data.city,
+    state: parsed.data.state,
+    niche: parsed.data.niche,
+    segment: parsed.data.segment,
+    websiteUrl: parsed.data.website_url,
+    instagramUrl: parsed.data.instagram_url,
+  });
+  res.json({
+    brand_profile: {
+      ...brand,
+      product_photos: brand.product_photos.map((p) => ({
+        ...p,
+        proxy_url: p.url.startsWith('http') ? signMediaProxyUrl(p.url) : p.url,
+      })),
+    },
+  });
+});
+
 app.post('/api/suppression', requireAuth, (req: AuthRequest, res) => {
   const schema = z.object({
     identifier: z.string().trim().min(4).max(160),
@@ -1433,6 +1555,7 @@ app.post('/api/prospecting/jobs', requireAuth, async (req: AuthRequest, res) => 
     require_phone: z.boolean().optional().default(false),
     require_website: z.boolean().optional().default(false),
     require_instagram: z.boolean().optional().default(false),
+    enrich_digital_presence: z.boolean().optional().default(false),
     engine: z.enum(['keenable', 'parallel', 'hybrid', 'zai']).optional(),
   });
   const parsed = schema.safeParse(req.body);
@@ -1623,6 +1746,12 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
       source_url: item.source_url,
       collected_at: item.collected_at || now,
       field_sources: item.field_sources,
+      brand_profile: (() => {
+        if (!parsed.data.job_id) return null;
+        const srcJob = (db.tavily_jobs || []).find((j) => j.id === parsed.data.job_id);
+        const matchedCand = srcJob?.candidates.find((c) => c.source_external_id === item.source_external_id);
+        return matchedCand?.brand_profile ?? null;
+      })(),
       data_quality: item.data_quality,
       validation_status: 'pendente' as const,
       status: (isSuppressed(normWa || normPhone) ? 'nao_contatar' : 'novo') as LeadStatus,
@@ -1886,6 +2015,158 @@ app.post('/api/demos/generate', requireAuth, (req: AuthRequest, res) => {
   res.status(201).json({ demo });
 });
 
+app.post('/api/demos/generate-ai-catalog', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    lead_id: z.string().min(1),
+    style_preset: z
+      .enum(['editorial_luxury', 'modern_catalog', 'gastronomy_dark', 'clean_boutique', 'tech_services'])
+      .optional(),
+    refresh_brand: z.boolean().optional().default(false),
+    valid_days: z.number().int().min(1).max(90).optional().default(14),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Selecione um lead válido para gerar o Catálogo Digital com IA.');
+    return;
+  }
+
+  await loadLeadsFromSupabase();
+  const db = loadDb();
+  const lead = findLeadById(db.leads, parsed.data.lead_id);
+  if (!lead || lead.deleted_at) {
+    safeError(res, 404, 'Lead não encontrado.');
+    return;
+  }
+
+  let brand = lead.brand_profile || null;
+  if (!brand || parsed.data.refresh_brand) {
+    brand = await discoverBusinessDigitalPresence({
+      companyName: lead.company_name,
+      city: lead.city,
+      state: lead.state,
+      niche: lead.niche,
+      segment: lead.segment,
+      websiteUrl: lead.current_website,
+      instagramUrl: lead.instagram,
+    });
+    lead.brand_profile = brand;
+    if (!lead.current_website && brand.website_url) {
+      lead.current_website = brand.website_url;
+      lead.website_status = 'confirmado_ativo';
+    }
+    if (!lead.instagram && brand.instagram_url) {
+      lead.instagram = brand.instagram_url;
+    }
+    const rescored = computeOpportunityScore(lead);
+    lead.opportunity_score = rescored.score;
+    lead.score_explanation = rescored.explanation;
+  }
+
+  const template =
+    db.templates.find((t) => t.niche.toLowerCase() === lead.niche.toLowerCase()) ||
+    db.templates.find((t) => t.segment === lead.segment) ||
+    db.templates[0];
+  if (!template) {
+    safeError(res, 404, 'Nenhum template base encontrado.');
+    return;
+  }
+
+  const catalog = await generateAiCatalogContent({
+    lead,
+    brandProfile: brand,
+    stylePresetOverride: parsed.data.style_preset as DemoStylePreset | undefined,
+    fallbackCoverUrl: template.cover_image_url,
+  });
+
+  const baseSlug = createSlug(lead.company_name) || 'empresa';
+  const uniqueSlug = db.demonstrations.some((d) => d.slug === baseSlug)
+    ? `${baseSlug}-${crypto.randomUUID().slice(0, 4)}`
+    : baseSlug;
+  const now = new Date().toISOString();
+
+  const toSafeProxyImg = (u?: string) => {
+    if (!u) return undefined;
+    const clean = sanitizePublicImageUrl(u);
+    if (!clean) return undefined;
+    return clean.startsWith('http') ? signMediaProxyUrl(clean) : clean;
+  };
+
+  const demo = {
+    id: `demo-${crypto.randomUUID().slice(0, 8)}`,
+    lead_id: lead.id,
+    lead_name: lead.company_name,
+    template_id: template.id,
+    template_name: `${template.name} · Catálogo IA`,
+    niche: lead.niche,
+    segment: lead.segment,
+    style_preset: catalog.style_preset,
+    slug: uniqueSlug,
+    public_url: buildDemoPublicUrl(
+      db.system_settings.default_demo_domain,
+      uniqueSlug,
+      (() => {
+        const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+        const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+        return host ? `${proto}://${host}` : process.env.APP_URL || '';
+      })(),
+    ),
+    title: catalog.title,
+    status: 'publicada' as const,
+    noindex: true,
+    unofficial_notice: true,
+    accent_color: catalog.accent_color,
+    cover_image_url: catalog.cover_image_url,
+    instagram_url: brand.instagram_url || lead.instagram || '',
+    source_website: brand.website_url || lead.current_website || '',
+    brand_assets: {
+      logo_url: toSafeProxyImg(brand.logo_url),
+      banner_urls: catalog.banner_urls,
+      palette: catalog.palette,
+    },
+    content: {
+      headline: catalog.headline,
+      subheadline: catalog.subheadline,
+      tagline: catalog.tagline,
+      instagram_handle: brand.instagram_handle,
+      about: catalog.about,
+      hours: catalog.hours,
+      address: `${lead.address || lead.neighborhood || ''}${lead.address || lead.neighborhood ? ' — ' : ''}${lead.city}/${lead.state}`,
+      whatsapp: lead.whatsapp || lead.phone,
+      cta_label: catalog.cta_label,
+      catalog_categories: catalog.catalog_categories,
+      items: catalog.items,
+    },
+    client_feedback: '',
+    expires_at: new Date(Date.now() + parsed.data.valid_days * 86_400_000).toISOString(),
+    approved_at: null,
+    created_at: now,
+    updated_at: now,
+  };
+
+  db.demonstrations.unshift(demo);
+  lead.status = 'demo_criada';
+  lead.updated_at = now;
+  lead.history.unshift({
+    at: now,
+    event: `Catálogo Digital IA gerado (${demo.style_preset} · ${demo.public_url})`,
+    actor: req.user?.full_name || 'Usuário',
+  });
+  persistDb();
+  await upsertLeadToSupabase(lead);
+  logActivity(
+    'demonstrations',
+    demo.id,
+    'geracao_catalogo_ia',
+    `Catálogo Digital IA criado para ${lead.company_name} (${demo.style_preset})`,
+    req.user?.full_name || 'Usuário',
+  );
+  res.status(201).json({
+    demo,
+    brand_profile: brand,
+    ai_provider_used: catalog.ai_provider_used,
+  });
+});
+
 app.patch('/api/demos/:id', requireAuth, (req: AuthRequest, res) => {
   const db = loadDb();
   const demo = db.demonstrations.find((d) => d.id === req.params.id);
@@ -1895,9 +2176,44 @@ app.patch('/api/demos/:id', requireAuth, (req: AuthRequest, res) => {
   }
   const schema = z.object({
     status: z.enum(['rascunho', 'publicada', 'aprovada', 'ajustes_solicitados', 'expirada']).optional(),
+    style_preset: z
+      .enum(['editorial_luxury', 'modern_catalog', 'gastronomy_dark', 'clean_boutique', 'tech_services'])
+      .optional(),
+    title: z.string().trim().max(140).optional(),
     headline: z.string().trim().max(180).optional(),
     subheadline: z.string().trim().max(280).optional(),
+    tagline: z.string().trim().max(120).optional(),
+    instagram_handle: z.string().trim().max(80).optional(),
+    instagram_url: z.string().trim().max(260).optional(),
+    source_website: z.string().trim().max(260).optional(),
+    about: z.string().trim().max(600).optional(),
     hours: z.string().trim().max(160).optional(),
+    address: z.string().trim().max(200).optional(),
+    whatsapp: z.string().trim().max(40).optional(),
+    cta_label: z.string().trim().max(60).optional(),
+    accent_color: z.string().trim().regex(/^#[0-9a-f]{3,8}$/i).optional(),
+    cover_image_url: z.string().trim().max(500).optional(),
+    catalog_categories: z.array(z.string().trim().max(60)).max(12).optional(),
+    brand_assets: z
+      .object({
+        logo_url: z.string().trim().max(500).optional(),
+        banner_urls: z.array(z.string().trim().max(500)).max(8).optional(),
+        palette: z.array(z.string().trim().regex(/^#[0-9a-f]{3,8}$/i)).max(6).optional(),
+      })
+      .optional(),
+    items: z
+      .array(
+        z.object({
+          name: z.string().trim().min(1).max(120),
+          description: z.string().trim().max(260).default(''),
+          priceLabel: z.string().trim().max(60).default('A confirmar'),
+          category: z.string().trim().max(60).optional(),
+          badge: z.string().trim().max(40).optional(),
+          imageUrl: z.string().trim().max(500).optional(),
+        }),
+      )
+      .max(30)
+      .optional(),
     client_feedback: z.string().trim().max(1000).optional(),
   });
   const parsed = schema.safeParse(req.body);
@@ -1905,12 +2221,48 @@ app.patch('/api/demos/:id', requireAuth, (req: AuthRequest, res) => {
     safeError(res, 400, 'Dados inválidos.');
     return;
   }
-  if (parsed.data.status) demo.status = parsed.data.status;
-  if (parsed.data.headline) demo.content.headline = parsed.data.headline;
-  if (parsed.data.subheadline) demo.content.subheadline = parsed.data.subheadline;
-  if (parsed.data.hours) demo.content.hours = parsed.data.hours;
-  if (parsed.data.client_feedback !== undefined) demo.client_feedback = parsed.data.client_feedback;
-  if (parsed.data.status === 'aprovada') demo.approved_at = new Date().toISOString();
+  const toProxyImg = (raw?: string | null) => {
+    if (!raw) return undefined;
+    const clean = sanitizePublicImageUrl(raw);
+    if (!clean) return undefined;
+    return clean.startsWith('http') ? signMediaProxyUrl(clean) : clean;
+  };
+  const d = parsed.data;
+  if (d.status) demo.status = d.status;
+  if (d.style_preset) demo.style_preset = d.style_preset;
+  if (d.title) demo.title = d.title;
+  if (d.headline) demo.content.headline = d.headline;
+  if (d.subheadline) demo.content.subheadline = d.subheadline;
+  if (d.tagline !== undefined) demo.content.tagline = d.tagline;
+  if (d.instagram_handle !== undefined) demo.content.instagram_handle = d.instagram_handle;
+  if (d.instagram_url !== undefined) demo.instagram_url = d.instagram_url;
+  if (d.source_website !== undefined) demo.source_website = d.source_website;
+  if (d.about !== undefined) demo.content.about = d.about;
+  if (d.hours) demo.content.hours = d.hours;
+  if (d.address !== undefined) demo.content.address = d.address;
+  if (d.whatsapp !== undefined) demo.content.whatsapp = d.whatsapp;
+  if (d.cta_label !== undefined) demo.content.cta_label = d.cta_label;
+  if (d.accent_color !== undefined) demo.accent_color = d.accent_color;
+  if (d.cover_image_url !== undefined) demo.cover_image_url = toProxyImg(d.cover_image_url) ?? null;
+  if (d.catalog_categories !== undefined) demo.content.catalog_categories = d.catalog_categories;
+  if (d.brand_assets !== undefined) {
+    demo.brand_assets = {
+      logo_url: d.brand_assets.logo_url !== undefined ? toProxyImg(d.brand_assets.logo_url) : demo.brand_assets?.logo_url,
+      banner_urls:
+        d.brand_assets.banner_urls !== undefined
+          ? d.brand_assets.banner_urls.map((u) => toProxyImg(u)).filter((u): u is string => Boolean(u))
+          : demo.brand_assets?.banner_urls || [],
+      palette: d.brand_assets.palette !== undefined ? d.brand_assets.palette : demo.brand_assets?.palette || [],
+    };
+  }
+  if (d.items !== undefined) {
+    demo.content.items = d.items.map((it) => ({
+      ...it,
+      ...(it.imageUrl ? { imageUrl: toProxyImg(it.imageUrl) } : {}),
+    }));
+  }
+  if (d.client_feedback !== undefined) demo.client_feedback = d.client_feedback;
+  if (d.status === 'aprovada') demo.approved_at = new Date().toISOString();
   demo.updated_at = new Date().toISOString();
   persistDb();
   res.json({ demo });

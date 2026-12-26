@@ -68,7 +68,13 @@ import {
   updatePixSettings,
   verifyMercadoPagoPayment,
 } from './mercadoPagoService.ts';
-import type { LeadStatus } from '../src/types/domain.ts';
+import {
+  discoverBusinessDigitalPresence,
+  generateAiCatalogContent,
+  sanitizePublicImageUrl,
+  signMediaProxyUrl,
+} from './brandEnrichmentService.ts';
+import type { DemoStylePreset, LeadStatus } from '../src/types/domain.ts';
 
 interface JsonRpcRequest {
   jsonrpc: string;
@@ -457,7 +463,7 @@ function buildTools(): ToolDefinition[] {
     },
     {
       name: 'leads_create',
-      description: 'Cria um novo lead empresarial no CRM.',
+      description: 'Cria um novo lead empresarial no CRM (com opção de já pesquisar site e Instagram públicos automaticamente).',
       inputSchema: {
         type: 'object',
         required: ['company_name', 'city', 'state', 'niche'],
@@ -472,7 +478,12 @@ function buildTools(): ToolDefinition[] {
           niche: { type: 'string' },
           segment: { type: 'string', enum: ['food', 'servicos'] },
           current_website: { type: 'string' },
+          instagram: { type: 'string' },
           notes: { type: 'string' },
+          auto_enrich_brand: {
+            type: 'boolean',
+            description: 'Se true, pesquisa anonimamente site e Instagram públicos após cadastrar o lead.',
+          },
         },
       },
       execute: async (args) => {
@@ -488,7 +499,9 @@ function buildTools(): ToolDefinition[] {
             niche: z.string().trim().min(2).max(80),
             segment: z.enum(['food', 'servicos']).default('servicos'),
             current_website: z.string().trim().optional().default(''),
+            instagram: z.string().trim().optional().default(''),
             notes: z.string().trim().max(1000).optional().default(''),
+            auto_enrich_brand: z.boolean().optional().default(false),
           })
           .parse(args);
         await loadLeadsFromSupabase();
@@ -500,10 +513,11 @@ function buildTools(): ToolDefinition[] {
           whatsapp: input.whatsapp,
           phone: input.phone,
           email: input.email,
+          instagram: input.instagram,
           segment: input.segment,
           niche: input.niche,
         });
-        const lead = {
+        const lead: (typeof db.leads)[number] = {
           id: `lead-${crypto.randomUUID().slice(0, 8)}`,
           company_id: DEFAULT_COMPANY_ID,
           company_name: input.company_name,
@@ -521,9 +535,11 @@ function buildTools(): ToolDefinition[] {
           current_website: input.current_website,
           website_status: (input.current_website ? 'nao_verificado' : 'confirmado_inexistente') as
             | 'nao_verificado'
-            | 'confirmado_inexistente',
+            | 'confirmado_inexistente'
+            | 'confirmado_ativo'
+            | 'em_analise',
           has_digital_menu: input.segment === 'food' ? false : null,
-          instagram: '',
+          instagram: input.instagram,
           source_name: 'Integração MCP',
           source_external_id: '',
           status: 'novo' as LeadStatus,
@@ -534,11 +550,34 @@ function buildTools(): ToolDefinition[] {
           consent_status: 'pendente' as const,
           consent_origin: '',
           consent_date: null,
+          brand_profile: null,
           history: [{ at: now, event: 'Lead criado via MCP', actor: 'Integração MCP' }],
           deleted_at: null,
           created_at: now,
           updated_at: now,
         };
+        if (input.auto_enrich_brand) {
+          const brand = await discoverBusinessDigitalPresence({
+            companyName: lead.company_name,
+            city: lead.city,
+            state: lead.state,
+            niche: lead.niche,
+            segment: lead.segment,
+            websiteUrl: lead.current_website,
+            instagramUrl: lead.instagram,
+          });
+          lead.brand_profile = brand;
+          if (!lead.current_website && brand.website_url) {
+            lead.current_website = brand.website_url;
+            lead.website_status = 'confirmado_ativo';
+          }
+          if (!lead.instagram && brand.instagram_url) {
+            lead.instagram = brand.instagram_url;
+          }
+          const rescored = computeOpportunityScore(lead);
+          lead.opportunity_score = rescored.score;
+          lead.score_explanation = rescored.explanation;
+        }
         db.leads.unshift(lead);
         persistDb();
         await upsertLeadToSupabase(lead);
@@ -548,7 +587,7 @@ function buildTools(): ToolDefinition[] {
     },
     {
       name: 'leads_update',
-      description: 'Atualiza dados ou status de um lead existente no CRM.',
+      description: 'Atualiza dados, site, Instagram ou status de um lead existente no CRM.',
       inputSchema: {
         type: 'object',
         required: ['id'],
@@ -559,6 +598,12 @@ function buildTools(): ToolDefinition[] {
           phone: { type: 'string' },
           whatsapp: { type: 'string' },
           email: { type: 'string' },
+          current_website: { type: 'string' },
+          website_status: {
+            type: 'string',
+            enum: ['confirmado_ativo', 'confirmado_inexistente', 'nao_verificado', 'em_analise'],
+          },
+          instagram: { type: 'string' },
           status: { type: 'string' },
           notes: { type: 'string' },
         },
@@ -572,6 +617,11 @@ function buildTools(): ToolDefinition[] {
             phone: z.string().trim().optional(),
             whatsapp: z.string().trim().optional(),
             email: z.string().trim().optional(),
+            current_website: z.string().trim().optional(),
+            website_status: z
+              .enum(['confirmado_ativo', 'confirmado_inexistente', 'nao_verificado', 'em_analise'])
+              .optional(),
+            instagram: z.string().trim().optional(),
             status: z.string().trim().optional(),
             notes: z.string().trim().optional(),
           })
@@ -586,8 +636,14 @@ function buildTools(): ToolDefinition[] {
         if (input.phone !== undefined) lead.phone = normalizeBrazilianPhone(input.phone);
         if (input.whatsapp !== undefined) lead.whatsapp = normalizeBrazilianPhone(input.whatsapp);
         if (input.email !== undefined) lead.email = input.email;
+        if (input.current_website !== undefined) lead.current_website = input.current_website;
+        if (input.website_status !== undefined) lead.website_status = input.website_status;
+        if (input.instagram !== undefined) lead.instagram = input.instagram;
         if (input.status !== undefined) lead.status = input.status as LeadStatus;
         if (input.notes !== undefined) lead.notes = input.notes;
+        const rescored = computeOpportunityScore(lead);
+        lead.opportunity_score = rescored.score;
+        lead.score_explanation = rescored.explanation;
         lead.updated_at = new Date().toISOString();
         lead.history.unshift({ at: lead.updated_at, event: 'Lead atualizado via MCP', actor: 'Integração MCP' });
         persistDb();
@@ -779,6 +835,10 @@ function buildTools(): ToolDefinition[] {
           require_phone: { type: 'boolean' },
           require_website: { type: 'boolean' },
           require_instagram: { type: 'boolean' },
+          enrich_digital_presence: {
+            type: 'boolean',
+            description: 'Se true, analisa site e Instagram públicos dos primeiros resultados para extrair fotos, banners e estilo visual.',
+          },
         },
       },
       execute: async (args) => {
@@ -800,6 +860,7 @@ function buildTools(): ToolDefinition[] {
             require_phone: z.boolean().optional().default(false),
             require_website: z.boolean().optional().default(false),
             require_instagram: z.boolean().optional().default(false),
+            enrich_digital_presence: z.boolean().optional().default(false),
           })
           .parse(args);
         const stateUf = input.state.toUpperCase();
@@ -943,6 +1004,7 @@ function buildTools(): ToolDefinition[] {
             source_url: item.source_url,
             collected_at: item.collected_at || now,
             field_sources: item.field_sources,
+            brand_profile: item.brand_profile ?? null,
             data_quality: item.data_quality,
             validation_status: 'pendente' as const,
             status: (isPhoneSuppressed(normWa || normPhone) ? 'nao_contatar' : 'novo') as LeadStatus,
@@ -1198,16 +1260,24 @@ function buildTools(): ToolDefinition[] {
     {
       name: 'demos_generate',
       description:
-        'Cria e salva autonomamente no sistema uma demonstração personalizada completa para um lead existente (no padrão configurado em Domínio padrão das demonstrações).',
+        'Cria e salva autonomamente no sistema uma demonstração ou catálogo personalizado para um lead existente (suporta direção visual style_preset, tagline, categorias, paleta/logo/banners e itens com foto e destaque).',
       inputSchema: {
         type: 'object',
         required: ['lead_id'],
         properties: {
           lead_id: { type: 'string' },
           template_id: { type: 'string' },
+          style_preset: {
+            type: 'string',
+            enum: ['editorial_luxury', 'modern_catalog', 'gastronomy_dark', 'clean_boutique', 'tech_services'],
+          },
           title: { type: 'string' },
           headline: { type: 'string' },
           subheadline: { type: 'string' },
+          tagline: { type: 'string' },
+          instagram_handle: { type: 'string' },
+          instagram_url: { type: 'string' },
+          source_website: { type: 'string' },
           about: { type: 'string' },
           hours: { type: 'string' },
           address: { type: 'string' },
@@ -1215,6 +1285,15 @@ function buildTools(): ToolDefinition[] {
           cta_label: { type: 'string' },
           accent_color: { type: 'string' },
           cover_image_url: { type: 'string' },
+          catalog_categories: { type: 'array', items: { type: 'string' } },
+          brand_assets: {
+            type: 'object',
+            properties: {
+              logo_url: { type: 'string' },
+              banner_urls: { type: 'array', items: { type: 'string' } },
+              palette: { type: 'array', items: { type: 'string' } },
+            },
+          },
           valid_days: { type: 'integer', minimum: 1, maximum: 180 },
           status: { type: 'string', enum: ['rascunho', 'publicada', 'aprovada', 'ajustes_solicitados', 'expirada'] },
           force_new: { type: 'boolean', description: 'Se false, reaproveita demo ativa existente para o lead (padrão true).' },
@@ -1227,6 +1306,9 @@ function buildTools(): ToolDefinition[] {
                 name: { type: 'string' },
                 description: { type: 'string' },
                 priceLabel: { type: 'string' },
+                category: { type: 'string' },
+                badge: { type: 'string' },
+                imageUrl: { type: 'string' },
               },
             },
           },
@@ -1238,16 +1320,31 @@ function buildTools(): ToolDefinition[] {
           .object({
             lead_id: z.string().min(1),
             template_id: z.string().optional(),
+            style_preset: z
+              .enum(['editorial_luxury', 'modern_catalog', 'gastronomy_dark', 'clean_boutique', 'tech_services'])
+              .optional(),
             title: z.string().trim().max(140).optional(),
             headline: z.string().trim().max(180).optional(),
             subheadline: z.string().trim().max(280).optional(),
+            tagline: z.string().trim().max(120).optional(),
+            instagram_handle: z.string().trim().max(80).optional(),
+            instagram_url: z.string().trim().max(260).optional(),
+            source_website: z.string().trim().max(260).optional(),
             about: z.string().trim().max(600).optional(),
             hours: z.string().trim().max(160).optional(),
             address: z.string().trim().max(200).optional(),
             whatsapp: z.string().trim().max(40).optional(),
             cta_label: z.string().trim().max(60).optional(),
             accent_color: z.string().trim().regex(/^#[0-9a-f]{3,8}$/i).optional(),
-            cover_image_url: z.string().url().optional(),
+            cover_image_url: z.string().trim().max(500).optional(),
+            catalog_categories: z.array(z.string().trim().max(60)).max(12).optional(),
+            brand_assets: z
+              .object({
+                logo_url: z.string().trim().max(500).optional(),
+                banner_urls: z.array(z.string().trim().max(500)).max(8).optional(),
+                palette: z.array(z.string().trim().regex(/^#[0-9a-f]{3,8}$/i)).max(6).optional(),
+              })
+              .optional(),
             valid_days: z.number().int().min(1).max(180).default(30),
             status: z.enum(['rascunho', 'publicada', 'aprovada', 'ajustes_solicitados', 'expirada']).default('publicada'),
             force_new: z.boolean().default(true),
@@ -1257,12 +1354,21 @@ function buildTools(): ToolDefinition[] {
                   name: z.string().trim().min(1).max(120),
                   description: z.string().trim().max(260).default(''),
                   priceLabel: z.string().trim().max(60).default('A confirmar'),
+                  category: z.string().trim().max(60).optional(),
+                  badge: z.string().trim().max(40).optional(),
+                  imageUrl: z.string().trim().max(500).optional(),
                 }),
               )
               .max(30)
               .optional(),
           })
           .parse(args);
+        const toProxyImg = (raw?: string | null) => {
+          if (!raw) return undefined;
+          const clean = sanitizePublicImageUrl(raw);
+          if (!clean) return undefined;
+          return clean.startsWith('http') ? signMediaProxyUrl(clean) : clean;
+        };
         const db = loadDb();
         const lead = db.leads.find((l) => l.id === input.lead_id && !l.deleted_at);
         if (!lead) throw new Error('Lead não encontrado.');
@@ -1281,6 +1387,15 @@ function buildTools(): ToolDefinition[] {
         const slug = db.demonstrations.some((d) => d.slug === baseSlug)
           ? `${baseSlug}-${crypto.randomUUID().slice(0, 4)}`
           : baseSlug;
+        const normalizedItems =
+          input.items && input.items.length > 0
+            ? input.items.map((it) => ({
+                ...it,
+                ...(it.imageUrl ? { imageUrl: toProxyImg(it.imageUrl) } : {}),
+              }))
+            : template.offerings;
+        const coverImage =
+          toProxyImg(input.cover_image_url) ?? template.cover_image_url ?? null;
         const demo = {
           id: `demo-${crypto.randomUUID().slice(0, 8)}`,
           lead_id: lead.id,
@@ -1289,25 +1404,44 @@ function buildTools(): ToolDefinition[] {
           template_name: template.name,
           niche: lead.niche,
           segment: lead.segment,
+          ...(input.style_preset ? { style_preset: input.style_preset } : {}),
           slug,
           public_url: buildDemoPublicUrl(db.system_settings.default_demo_domain, slug, process.env.APP_URL || ''),
           title: input.title || `${lead.company_name} — Demonstração`,
           status: input.status,
           noindex: true,
           unofficial_notice: true,
-          accent_color: input.accent_color || template.accent_color,
-          cover_image_url: input.cover_image_url ?? template.cover_image_url ?? null,
+          accent_color: input.accent_color || lead.brand_profile?.dominant_color || template.accent_color,
+          cover_image_url: coverImage,
+          instagram_url: input.instagram_url || lead.brand_profile?.instagram_url || lead.instagram || '',
+          source_website: input.source_website || lead.brand_profile?.website_url || lead.current_website || '',
+          ...(input.brand_assets
+            ? {
+                brand_assets: {
+                  logo_url: toProxyImg(input.brand_assets.logo_url),
+                  banner_urls: (input.brand_assets.banner_urls || [])
+                    .map((u) => toProxyImg(u))
+                    .filter((u): u is string => Boolean(u)),
+                  palette: input.brand_assets.palette || [],
+                },
+              }
+            : {}),
           content: {
             headline: input.headline || template.headline.replace('{empresa}', lead.company_name),
             subheadline: input.subheadline || template.subheadline,
+            ...(input.tagline ? { tagline: input.tagline } : {}),
+            ...(input.instagram_handle || lead.brand_profile?.instagram_handle
+              ? { instagram_handle: input.instagram_handle || lead.brand_profile?.instagram_handle }
+              : {}),
             about:
               input.about ||
               `Prévia demonstrativa desenvolvida para ${lead.company_name} em ${lead.city}/${lead.state}.`,
-            hours: input.hours || 'A confirmar com o responsável',
+            hours: input.hours || lead.brand_profile?.opening_hours || 'A confirmar com o responsável',
             address: input.address || lead.address || `${lead.city}/${lead.state}`,
             whatsapp: input.whatsapp || lead.whatsapp || lead.phone || '',
             cta_label: input.cta_label || 'Falar no WhatsApp',
-            items: input.items && input.items.length > 0 ? input.items : template.offerings,
+            ...(input.catalog_categories ? { catalog_categories: input.catalog_categories } : {}),
+            items: normalizedItems,
           },
           client_feedback: '',
           expires_at: new Date(Date.now() + input.valid_days * 24 * 60 * 60 * 1000).toISOString(),
@@ -1331,15 +1465,23 @@ function buildTools(): ToolDefinition[] {
     {
       name: 'demos_update',
       description:
-        'Edita autonomamente qualquer campo de uma demonstração salva (título, headline, subtítulo, itens, cor, horários, endereço, WhatsApp, CTA, validade, status ou feedback).',
+        'Edita autonomamente qualquer campo de uma demonstração ou Catálogo IA (estilo visual style_preset, tagline, categorias, itens com fotos e badges, paleta/logo/banners, horários, endereço, WhatsApp, CTA, validade ou status).',
       inputSchema: {
         type: 'object',
         required: ['id'],
         properties: {
           id: { type: 'string' },
+          style_preset: {
+            type: 'string',
+            enum: ['editorial_luxury', 'modern_catalog', 'gastronomy_dark', 'clean_boutique', 'tech_services'],
+          },
           title: { type: 'string' },
           headline: { type: 'string' },
           subheadline: { type: 'string' },
+          tagline: { type: 'string' },
+          instagram_handle: { type: 'string' },
+          instagram_url: { type: 'string' },
+          source_website: { type: 'string' },
           about: { type: 'string' },
           hours: { type: 'string' },
           address: { type: 'string' },
@@ -1347,6 +1489,15 @@ function buildTools(): ToolDefinition[] {
           cta_label: { type: 'string' },
           accent_color: { type: 'string' },
           cover_image_url: { type: 'string' },
+          catalog_categories: { type: 'array', items: { type: 'string' } },
+          brand_assets: {
+            type: 'object',
+            properties: {
+              logo_url: { type: 'string' },
+              banner_urls: { type: 'array', items: { type: 'string' } },
+              palette: { type: 'array', items: { type: 'string' } },
+            },
+          },
           status: { type: 'string', enum: ['rascunho', 'publicada', 'aprovada', 'ajustes_solicitados', 'expirada'] },
           client_feedback: { type: 'string' },
           valid_days: { type: 'integer', minimum: 1, maximum: 180 },
@@ -1359,6 +1510,9 @@ function buildTools(): ToolDefinition[] {
                 name: { type: 'string' },
                 description: { type: 'string' },
                 priceLabel: { type: 'string' },
+                category: { type: 'string' },
+                badge: { type: 'string' },
+                imageUrl: { type: 'string' },
               },
             },
           },
@@ -1369,16 +1523,31 @@ function buildTools(): ToolDefinition[] {
         const input = z
           .object({
             id: z.string().min(1),
+            style_preset: z
+              .enum(['editorial_luxury', 'modern_catalog', 'gastronomy_dark', 'clean_boutique', 'tech_services'])
+              .optional(),
             title: z.string().trim().max(140).optional(),
             headline: z.string().trim().max(180).optional(),
             subheadline: z.string().trim().max(280).optional(),
+            tagline: z.string().trim().max(120).optional(),
+            instagram_handle: z.string().trim().max(80).optional(),
+            instagram_url: z.string().trim().max(260).optional(),
+            source_website: z.string().trim().max(260).optional(),
             about: z.string().trim().max(600).optional(),
             hours: z.string().trim().max(160).optional(),
             address: z.string().trim().max(200).optional(),
             whatsapp: z.string().trim().max(40).optional(),
             cta_label: z.string().trim().max(60).optional(),
             accent_color: z.string().trim().regex(/^#[0-9a-f]{3,8}$/i).optional(),
-            cover_image_url: z.string().url().optional(),
+            cover_image_url: z.string().trim().max(500).optional(),
+            catalog_categories: z.array(z.string().trim().max(60)).max(12).optional(),
+            brand_assets: z
+              .object({
+                logo_url: z.string().trim().max(500).optional(),
+                banner_urls: z.array(z.string().trim().max(500)).max(8).optional(),
+                palette: z.array(z.string().trim().regex(/^#[0-9a-f]{3,8}$/i)).max(6).optional(),
+              })
+              .optional(),
             status: z.enum(['rascunho', 'publicada', 'aprovada', 'ajustes_solicitados', 'expirada']).optional(),
             client_feedback: z.string().trim().max(1000).optional(),
             valid_days: z.number().int().min(1).max(180).optional(),
@@ -1388,31 +1557,71 @@ function buildTools(): ToolDefinition[] {
                   name: z.string().trim().min(1).max(120),
                   description: z.string().trim().max(260).default(''),
                   priceLabel: z.string().trim().max(60).default('A confirmar'),
+                  category: z.string().trim().max(60).optional(),
+                  badge: z.string().trim().max(40).optional(),
+                  imageUrl: z.string().trim().max(500).optional(),
                 }),
               )
               .max(30)
               .optional(),
           })
           .parse(args);
+        const toProxyImg = (raw?: string | null) => {
+          if (!raw) return undefined;
+          const clean = sanitizePublicImageUrl(raw);
+          if (!clean) return undefined;
+          return clean.startsWith('http') ? signMediaProxyUrl(clean) : clean;
+        };
         const db = loadDb();
         const demo = db.demonstrations.find((d) => d.id === input.id || d.slug === input.id);
         if (!demo) throw new Error('Demonstração não encontrada.');
         const now = new Date().toISOString();
         if (input.title !== undefined) demo.title = input.title;
+        if (input.style_preset !== undefined) demo.style_preset = input.style_preset;
         if (input.status !== undefined) {
           demo.status = input.status;
           if (input.status === 'aprovada') demo.approved_at = now;
         }
         if (input.accent_color !== undefined) demo.accent_color = input.accent_color;
-        if (input.cover_image_url !== undefined) demo.cover_image_url = input.cover_image_url;
+        if (input.cover_image_url !== undefined) {
+          demo.cover_image_url = toProxyImg(input.cover_image_url) ?? null;
+        }
+        if (input.instagram_url !== undefined) demo.instagram_url = input.instagram_url;
+        if (input.source_website !== undefined) demo.source_website = input.source_website;
+        if (input.brand_assets !== undefined) {
+          demo.brand_assets = {
+            logo_url:
+              input.brand_assets.logo_url !== undefined
+                ? toProxyImg(input.brand_assets.logo_url)
+                : demo.brand_assets?.logo_url,
+            banner_urls:
+              input.brand_assets.banner_urls !== undefined
+                ? input.brand_assets.banner_urls
+                    .map((u) => toProxyImg(u))
+                    .filter((u): u is string => Boolean(u))
+                : demo.brand_assets?.banner_urls || [],
+            palette:
+              input.brand_assets.palette !== undefined
+                ? input.brand_assets.palette
+                : demo.brand_assets?.palette || [],
+          };
+        }
         if (input.headline !== undefined) demo.content.headline = input.headline;
         if (input.subheadline !== undefined) demo.content.subheadline = input.subheadline;
+        if (input.tagline !== undefined) demo.content.tagline = input.tagline;
+        if (input.instagram_handle !== undefined) demo.content.instagram_handle = input.instagram_handle;
         if (input.about !== undefined) demo.content.about = input.about;
         if (input.hours !== undefined) demo.content.hours = input.hours;
         if (input.address !== undefined) demo.content.address = input.address;
         if (input.whatsapp !== undefined) demo.content.whatsapp = input.whatsapp;
         if (input.cta_label !== undefined) demo.content.cta_label = input.cta_label;
-        if (input.items !== undefined) demo.content.items = input.items;
+        if (input.catalog_categories !== undefined) demo.content.catalog_categories = input.catalog_categories;
+        if (input.items !== undefined) {
+          demo.content.items = input.items.map((it) => ({
+            ...it,
+            ...(it.imageUrl ? { imageUrl: toProxyImg(it.imageUrl) } : {}),
+          }));
+        }
         if (input.client_feedback !== undefined) demo.client_feedback = input.client_feedback;
         if (input.valid_days !== undefined) {
           demo.expires_at = new Date(Date.now() + input.valid_days * 24 * 60 * 60 * 1000).toISOString();
@@ -1430,6 +1639,257 @@ function buildTools(): ToolDefinition[] {
         persistDb();
         logActivity('demonstrations', demo.id, 'edicao_mcp', `Demonstração ${demo.slug} atualizada via MCP`, 'mcp');
         return { demonstration: demo };
+      },
+    },
+    {
+      name: 'brand_inspect_site_or_instagram',
+      description:
+        'Consulta anonimamente dados públicos de uma empresa na web (site oficial e/ou Instagram sem login) sem precisar existir um lead cadastrado ainda, retornando fotos, paleta de cores, bio, tagline, ofertas detectadas e sugestão de estilo.',
+      inputSchema: {
+        type: 'object',
+        required: ['company_name', 'niche'],
+        properties: {
+          company_name: { type: 'string' },
+          city: { type: 'string' },
+          state: { type: 'string' },
+          niche: { type: 'string' },
+          segment: { type: 'string', enum: ['food', 'servicos'] },
+          website_url: { type: 'string' },
+          instagram_url: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const input = z
+          .object({
+            company_name: z.string().trim().min(2).max(160),
+            city: z.string().trim().optional().default(''),
+            state: z.string().trim().optional().default(''),
+            niche: z.string().trim().min(2).max(80),
+            segment: z.enum(['food', 'servicos']).default('servicos'),
+            website_url: z.string().trim().optional(),
+            instagram_url: z.string().trim().optional(),
+          })
+          .parse(args);
+        const brand = await discoverBusinessDigitalPresence({
+          companyName: input.company_name,
+          city: input.city,
+          state: input.state,
+          niche: input.niche,
+          segment: input.segment,
+          websiteUrl: input.website_url,
+          instagramUrl: input.instagram_url,
+        });
+        return {
+          brand_profile: {
+            ...brand,
+            product_photos: brand.product_photos.map((p) => ({
+              ...p,
+              proxy_url: p.url.startsWith('http') ? signMediaProxyUrl(p.url) : p.url,
+            })),
+          },
+        };
+      },
+    },
+    {
+      name: 'lead_enrich_digital_presence',
+      description:
+        'Pesquisa anonimamente se um lead possui site oficial ou Instagram público, extraindo fotos de produtos, banners, paleta de cores, bio, tagline e horários para alimentar a criação do catálogo digital.',
+      inputSchema: {
+        type: 'object',
+        required: ['lead_id'],
+        properties: {
+          lead_id: { type: 'string' },
+          website_url: { type: 'string', description: 'URL opcional do site se já conhecida.' },
+          instagram_url: { type: 'string', description: 'Perfil ou URL opcional do Instagram.' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const input = z
+          .object({
+            lead_id: z.string().min(1),
+            website_url: z.string().trim().optional(),
+            instagram_url: z.string().trim().optional(),
+          })
+          .parse(args);
+        await loadLeadsFromSupabase();
+        const db = loadDb();
+        const lead = findLeadById(db.leads, input.lead_id);
+        if (!lead || lead.deleted_at) throw new Error('Lead não encontrado.');
+        const brand = await discoverBusinessDigitalPresence({
+          companyName: lead.company_name,
+          city: lead.city,
+          state: lead.state,
+          niche: lead.niche,
+          segment: lead.segment,
+          websiteUrl: input.website_url || lead.current_website,
+          instagramUrl: input.instagram_url || lead.instagram,
+        });
+        lead.brand_profile = brand;
+        if (!lead.current_website && brand.website_url) {
+          lead.current_website = brand.website_url;
+          lead.website_status = 'confirmado_ativo';
+        }
+        if (!lead.instagram && brand.instagram_url) {
+          lead.instagram = brand.instagram_url;
+        }
+        const scored = computeOpportunityScore(lead);
+        lead.opportunity_score = scored.score;
+        lead.score_explanation = scored.explanation;
+        lead.updated_at = new Date().toISOString();
+        lead.history.unshift({
+          at: lead.updated_at,
+          event: `Presença digital enriquecida via MCP (${brand.product_photos.length} foto(s), estilo sugerido: ${brand.style_suggestion})`,
+          actor: 'Integração MCP',
+        });
+        persistDb();
+        await upsertLeadToSupabase(lead);
+        logActivity('leads', lead.id, 'pesquisa_digital_mcp', `Presença digital extraída via MCP para ${lead.company_name}`, 'Integração MCP');
+        return { lead, brand_profile: brand };
+      },
+    },
+    {
+      name: 'demos_build_ai_catalog',
+      description:
+        'Constrói automaticamente um catálogo digital exclusivo com estilo visual adaptado à marca, usando os dados e fotos extraídos anonimamente do site/Instagram do cliente e síntese por IA.',
+      inputSchema: {
+        type: 'object',
+        required: ['lead_id'],
+        properties: {
+          lead_id: { type: 'string' },
+          style_preset: {
+            type: 'string',
+            enum: ['editorial_luxury', 'modern_catalog', 'gastronomy_dark', 'clean_boutique', 'tech_services'],
+          },
+          refresh_brand: { type: 'boolean', description: 'Se true, refaz a leitura anônima de site e Instagram antes de gerar.' },
+          valid_days: { type: 'integer', minimum: 1, maximum: 180 },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const input = z
+          .object({
+            lead_id: z.string().min(1),
+            style_preset: z
+              .enum(['editorial_luxury', 'modern_catalog', 'gastronomy_dark', 'clean_boutique', 'tech_services'])
+              .optional(),
+            refresh_brand: z.boolean().optional().default(false),
+            valid_days: z.number().int().min(1).max(180).default(30),
+          })
+          .parse(args);
+        await loadLeadsFromSupabase();
+        const db = loadDb();
+        const lead = findLeadById(db.leads, input.lead_id);
+        if (!lead || lead.deleted_at) throw new Error('Lead não encontrado.');
+
+        let brand = lead.brand_profile || null;
+        if (!brand || input.refresh_brand) {
+          brand = await discoverBusinessDigitalPresence({
+            companyName: lead.company_name,
+            city: lead.city,
+            state: lead.state,
+            niche: lead.niche,
+            segment: lead.segment,
+            websiteUrl: lead.current_website,
+            instagramUrl: lead.instagram,
+          });
+          lead.brand_profile = brand;
+          if (!lead.current_website && brand.website_url) {
+            lead.current_website = brand.website_url;
+            lead.website_status = 'confirmado_ativo';
+          }
+          if (!lead.instagram && brand.instagram_url) {
+            lead.instagram = brand.instagram_url;
+          }
+        }
+
+        const tpl =
+          db.templates.find((t) => t.niche.toLowerCase() === lead.niche.toLowerCase()) ||
+          db.templates.find((t) => t.segment === lead.segment) ||
+          db.templates[0];
+        if (!tpl) throw new Error('Nenhum template disponível.');
+
+        const catalog = await generateAiCatalogContent({
+          lead,
+          brandProfile: brand,
+          stylePresetOverride: input.style_preset as DemoStylePreset | undefined,
+          fallbackCoverUrl: tpl.cover_image_url,
+        });
+
+        const now = new Date().toISOString();
+        const baseSlug = createSlug(lead.company_name) || 'empresa';
+        const slug = db.demonstrations.some((d) => d.slug === baseSlug)
+          ? `${baseSlug}-${crypto.randomUUID().slice(0, 4)}`
+          : baseSlug;
+
+        const safeProxyImg = (u?: string) => {
+          if (!u) return undefined;
+          const clean = sanitizePublicImageUrl(u);
+          if (!clean) return undefined;
+          return clean.startsWith('http') ? signMediaProxyUrl(clean) : clean;
+        };
+
+        const demo = {
+          id: `demo-${crypto.randomUUID().slice(0, 8)}`,
+          lead_id: lead.id,
+          lead_name: lead.company_name,
+          template_id: tpl.id,
+          template_name: `${tpl.name} · Catálogo IA`,
+          niche: lead.niche,
+          segment: lead.segment,
+          style_preset: catalog.style_preset,
+          slug,
+          public_url: buildDemoPublicUrl(db.system_settings.default_demo_domain, slug, process.env.APP_URL || ''),
+          title: catalog.title,
+          status: 'publicada' as const,
+          noindex: true,
+          unofficial_notice: true,
+          accent_color: catalog.accent_color,
+          cover_image_url: catalog.cover_image_url,
+          instagram_url: brand.instagram_url || lead.instagram || '',
+          source_website: brand.website_url || lead.current_website || '',
+          brand_assets: {
+            logo_url: safeProxyImg(brand.logo_url),
+            banner_urls: catalog.banner_urls,
+            palette: catalog.palette,
+          },
+          content: {
+            headline: catalog.headline,
+            subheadline: catalog.subheadline,
+            tagline: catalog.tagline,
+            instagram_handle: brand.instagram_handle,
+            about: catalog.about,
+            hours: catalog.hours,
+            address: lead.address || `${lead.city}/${lead.state}`,
+            whatsapp: lead.whatsapp || lead.phone || '',
+            cta_label: catalog.cta_label,
+            catalog_categories: catalog.catalog_categories,
+            items: catalog.items,
+          },
+          client_feedback: '',
+          expires_at: new Date(Date.now() + input.valid_days * 86_400_000).toISOString(),
+          approved_at: null,
+          created_at: now,
+          updated_at: now,
+        };
+
+        db.demonstrations.unshift(demo);
+        lead.status = 'demo_criada';
+        lead.updated_at = now;
+        lead.history.unshift({
+          at: now,
+          event: `Catálogo Digital IA gerado via MCP (${demo.style_preset} · ${demo.public_url})`,
+          actor: 'Integração MCP',
+        });
+        persistDb();
+        await upsertLeadToSupabase(lead);
+        logActivity('demonstrations', demo.id, 'catalogo_ia_mcp', `Catálogo Digital IA criado via MCP para ${lead.company_name}`, 'Integração MCP');
+        return {
+          demonstration: demo,
+          brand_profile: brand,
+          ai_provider_used: catalog.ai_provider_used,
+        };
       },
     },
     {

@@ -14,6 +14,7 @@ import { apiRequest } from '../lib/api';
 import { getCitiesForState, pickRandomCityForState } from '../data/brazilianCities';
 import {
   BRAZIL_STATES,
+  DEMO_STYLE_PRESET_LABELS,
   FOOD_NICHES,
   SERVICE_NICHES,
   formatDateBR,
@@ -69,6 +70,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
   const [requirePhone, setRequirePhone] = useState(false);
   const [requireWebsite, setRequireWebsite] = useState(false);
   const [requireInstagram, setRequireInstagram] = useState(false);
+  const [enrichDigitalPresence, setEnrichDigitalPresence] = useState(true);
 
   const [engine, setEngine] = useState<'keenable' | 'parallel' | 'hybrid' | 'zai'>('keenable');
   const [tab, setTab] = useState<'search' | 'control' | 'keys'>('search');
@@ -200,6 +202,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
           require_phone: requirePhone,
           require_website: requireWebsite,
           require_instagram: requireInstagram,
+          enrich_digital_presence: enrichDigitalPresence,
           engine,
         }),
       });
@@ -643,6 +646,17 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                   <input type="checkbox" checked={requireInstagram} onChange={(e) => setRequireInstagram(e.target.checked)} />
                   Com Instagram
                 </label>
+                <label
+                  className="inline-flex items-center gap-2 cursor-pointer text-[#B4C3FF]"
+                  title="Analisa site oficial e Instagram público de forma anônima para capturar fotos de produtos, banners e paleta da marca."
+                >
+                  <input
+                    type="checkbox"
+                    checked={enrichDigitalPresence}
+                    onChange={(e) => setEnrichDigitalPresence(e.target.checked)}
+                  />
+                  Extrair presença digital (Site, Instagram e fotos p/ Catálogo IA)
+                </label>
               </div>
 
               <button
@@ -781,18 +795,37 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                                 </div>
                               )}
                             </td>
-                            <td className="px-4 py-3 align-top text-xs space-y-0.5">
+                            <td className="px-4 py-3 align-top text-xs space-y-1">
                               {siteHref ? (
-                                <a href={siteHref} target="_blank" rel="noreferrer" className="text-slate-200 hover:text-white block truncate max-w-[180px]">
+                                <a href={siteHref} target="_blank" rel="noreferrer" className="text-slate-200 hover:text-white block truncate max-w-[200px]">
                                   {c.current_website}
                                 </a>
                               ) : (
                                 <span className="text-slate-500 block">Sem site identificado</span>
                               )}
-                              {c.instagram && (
-                                <span className="text-[11px] text-slate-400 block truncate max-w-[180px]">
-                                  IG: {c.instagram}
+                              {(c.instagram || c.brand_profile?.instagram_handle) && (
+                                <span className="text-[11px] text-[#B4C3FF] block truncate max-w-[200px]">
+                                  IG: {c.brand_profile?.instagram_handle || c.instagram}
                                 </span>
+                              )}
+                              {c.brand_profile && (
+                                <div className="pt-0.5 space-y-1">
+                                  <div className="text-[11px] text-emerald-300/90 tabular-nums">
+                                    {c.brand_profile.product_photos.length} foto(s) ·{' '}
+                                    {DEMO_STYLE_PRESET_LABELS[c.brand_profile.style_suggestion]}
+                                  </div>
+                                  {c.brand_profile.palette_colors.length > 0 && (
+                                    <div className="flex items-center gap-1" title="Paleta extraída da marca">
+                                      {c.brand_profile.palette_colors.slice(0, 4).map((hex) => (
+                                        <span
+                                          key={hex}
+                                          className="w-2.5 h-2.5 rounded-sm border border-white/20 inline-block"
+                                          style={{ backgroundColor: hex }}
+                                        />
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
                               )}
                             </td>
                             <td className="px-4 py-3 align-top text-xs">

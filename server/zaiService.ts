@@ -43,6 +43,7 @@ import {
   verifyBusinessWithHalx,
   type EngineSearchResult,
 } from './prospectingEngines.ts';
+import { discoverBusinessDigitalPresence } from './brandEnrichmentService.ts';
 
 const DEFAULT_ZAI_BASE_URL = 'https://api.z.ai/api/paas/v4';
 const DEFAULT_ZAI_MODEL = 'glm-4.5-air';
@@ -676,6 +677,7 @@ export function buildCandidatesFromZai(
       duplicate_reason: dupReason,
       has_phone: Boolean(phone || whatsapp),
       has_website: Boolean(cleanSite),
+      has_instagram: Boolean(instagram),
     });
   }
 
@@ -842,6 +844,7 @@ function buildCandidatesFromDeepExtraction(
       duplicate_reason: dupReason,
       has_phone: Boolean(phone || whatsapp),
       has_website: Boolean(cleanSite),
+      has_instagram: Boolean(instagram),
     });
   }
 
@@ -1416,6 +1419,49 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
       const halx = await runHalxFilter(finalCandidates, params);
       finalCandidates = halx.candidates;
       totalRejected += halx.halxRejected;
+    }
+
+    if (params.enrich_digital_presence && finalCandidates.length > 0) {
+      const targetSlice = finalCandidates.slice(0, 6);
+      job.progress_message = `Pesquisando site, Instagram e fotos públicas de ${targetSlice.length} empresa(s)...`;
+      persistDb();
+      for (const cand of targetSlice) {
+        try {
+          const brand = await discoverBusinessDigitalPresence({
+            companyName: cand.company_name,
+            city: cand.city,
+            state: cand.state,
+            niche: cand.niche,
+            segment: cand.segment,
+            websiteUrl: cand.current_website,
+            instagramUrl: cand.instagram,
+          });
+          cand.brand_profile = brand;
+          if (!cand.current_website && brand.website_url) {
+            cand.current_website = brand.website_url;
+            cand.website_status = 'confirmado_ativo';
+            cand.has_website = true;
+          }
+          if (!cand.instagram && brand.instagram_url) {
+            cand.instagram = brand.instagram_url;
+          }
+          cand.has_instagram = brand.has_instagram || Boolean(cand.instagram);
+          const rescored = computeOpportunityScore({
+            current_website: cand.current_website,
+            website_status: cand.website_status,
+            has_digital_menu: cand.segment === 'food' ? false : null,
+            phone: cand.phone,
+            whatsapp: cand.whatsapp,
+            instagram: cand.instagram,
+            segment: cand.segment,
+            niche: cand.niche,
+          });
+          cand.opportunity_score = rescored.score;
+          cand.score_explanation = rescored.explanation;
+        } catch {
+          // segue para o próximo candidato sem interromper o lote
+        }
+      }
     }
 
     job.queries_used = Array.from(new Set(queriesUsed));

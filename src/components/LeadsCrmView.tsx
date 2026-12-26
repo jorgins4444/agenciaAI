@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ExternalLink,
+  Globe,
+  Instagram,
   Kanban,
   Loader2,
   MessageSquare,
@@ -8,6 +11,7 @@ import {
   Search,
   ShieldBan,
   ShieldCheck,
+  Sparkles,
   Table as TableIcon,
   Trash2,
   X,
@@ -16,6 +20,7 @@ import { apiRequest } from '../lib/api';
 import {
   ALL_NICHES,
   BRAZIL_STATES,
+  DEMO_STYLE_PRESET_LABELS,
   FOOD_NICHES,
   LEAD_STATUS_LABELS,
   LEAD_STATUS_ORDER,
@@ -23,8 +28,16 @@ import {
   WEBSITE_STATUS_LABELS,
   formatBRL,
   formatDateBR,
+  safeExternalUrl,
 } from '../lib/formatters';
-import type { Conversation, Lead, LeadStatus, SuppressionEntry } from '../types/domain';
+import type {
+  BrandEnrichmentProfile,
+  Conversation,
+  Demonstration,
+  Lead,
+  LeadStatus,
+  SuppressionEntry,
+} from '../types/domain';
 
 interface LeadsCrmViewProps {
   onDataChanged: () => void;
@@ -64,6 +77,14 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   const [supIdentifier, setSupIdentifier] = useState('');
   const [supReason, setSupReason] = useState('');
   const [startingConversationId, setStartingConversationId] = useState<string | null>(null);
+  const [enrichingLeadId, setEnrichingLeadId] = useState<string | null>(null);
+  const [generatingCatalogId, setGeneratingCatalogId] = useState<string | null>(null);
+  const [generatedDemoBanner, setGeneratedDemoBanner] = useState<{
+    leadName: string;
+    slug: string;
+    publicUrl: string;
+  } | null>(null);
+  const [brokenThumbs, setBrokenThumbs] = useState<Record<string, boolean>>({});
   const [drawerError, setDrawerError] = useState<string | null>(null);
 
   const [form, setForm] = useState({
@@ -431,6 +452,71 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
       setDrawerError(msg);
     } finally {
       setStartingConversationId(null);
+    }
+  };
+
+  const handleEnrichBrand = async (lead: Lead) => {
+    setDrawerError(null);
+    setError(null);
+    setFeedback(null);
+    setEnrichingLeadId(lead.id);
+    try {
+      const res = await apiRequest<{ lead: Lead; brand_profile: BrandEnrichmentProfile }>(
+        `/api/leads/${lead.id}/enrich-brand`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            website_url: lead.current_website || undefined,
+            instagram_url: lead.instagram || undefined,
+          }),
+        },
+      );
+      setLeads((prev) => prev.map((l) => (l.id === res.lead.id ? res.lead : l)));
+      setSelectedLead(res.lead);
+      setFeedback(
+        `Presença digital pesquisada para ${res.lead.company_name}: ${res.brand_profile.product_photos.length} foto(s) extraída(s).`,
+      );
+      onDataChanged();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Erro ao pesquisar site e Instagram.';
+      setDrawerError(msg);
+      setError(msg);
+    } finally {
+      setEnrichingLeadId(null);
+    }
+  };
+
+  const handleGenerateAiCatalog = async (lead: Lead) => {
+    setDrawerError(null);
+    setError(null);
+    setFeedback(null);
+    setGeneratedDemoBanner(null);
+    setGeneratingCatalogId(lead.id);
+    try {
+      const res = await apiRequest<{
+        demo: Demonstration;
+        brand_profile: BrandEnrichmentProfile;
+      }>('/api/demos/generate-ai-catalog', {
+        method: 'POST',
+        body: JSON.stringify({
+          lead_id: lead.id,
+          refresh_brand: !lead.brand_profile,
+        }),
+      });
+      setGeneratedDemoBanner({
+        leadName: lead.company_name,
+        slug: res.demo.slug,
+        publicUrl: res.demo.public_url,
+      });
+      setFeedback(`Catálogo Digital IA criado para ${lead.company_name}.`);
+      loadLeads();
+      onDataChanged();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Erro ao gerar Catálogo Digital IA.';
+      setDrawerError(msg);
+      setError(msg);
+    } finally {
+      setGeneratingCatalogId(null);
     }
   };
 
@@ -1077,6 +1163,173 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                       </span>
                     )}
                   </div>
+                </div>
+              )}
+            </div>
+
+            {/* Presença Digital & Catálogo Digital IA */}
+            <div className="p-4 rounded-xl bg-[#131720] border border-white/[0.06] space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-[#8EA2FF]" />
+                  Presença Digital &amp; Catálogo IA
+                </span>
+                {selectedLead.brand_profile && (
+                  <span className="text-[11px] text-emerald-300 tabular-nums">
+                    {DEMO_STYLE_PRESET_LABELS[selectedLead.brand_profile.style_suggestion]}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="p-2.5 rounded-lg bg-[#08090C] border border-white/[0.06]">
+                  <div className="text-[11px] text-slate-500 flex items-center gap-1">
+                    <Globe className="w-3 h-3" />
+                    Site oficial
+                  </div>
+                  {safeExternalUrl(
+                    selectedLead.brand_profile?.website_url || selectedLead.current_website,
+                  ) ? (
+                    <a
+                      href={
+                        safeExternalUrl(
+                          selectedLead.brand_profile?.website_url || selectedLead.current_website,
+                        ) || '#'
+                      }
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-emerald-300 hover:text-white truncate block mt-0.5"
+                    >
+                      {selectedLead.brand_profile?.website_url || selectedLead.current_website}
+                    </a>
+                  ) : (
+                    <span className="text-slate-400 block mt-0.5">Não identificado</span>
+                  )}
+                </div>
+
+                <div className="p-2.5 rounded-lg bg-[#08090C] border border-white/[0.06]">
+                  <div className="text-[11px] text-slate-500 flex items-center gap-1">
+                    <Instagram className="w-3 h-3" />
+                    Instagram público
+                  </div>
+                  {selectedLead.brand_profile?.instagram_handle || selectedLead.instagram ? (
+                    <span className="text-[#B4C3FF] truncate block mt-0.5">
+                      {selectedLead.brand_profile?.instagram_handle
+                        ? `@${selectedLead.brand_profile.instagram_handle}`
+                        : selectedLead.instagram}
+                    </span>
+                  ) : (
+                    <span className="text-slate-400 block mt-0.5">Não identificado</span>
+                  )}
+                </div>
+              </div>
+
+              {selectedLead.brand_profile && (
+                <div className="space-y-2.5">
+                  {(selectedLead.brand_profile.tagline || selectedLead.brand_profile.instagram_bio) && (
+                    <p className="text-[11px] text-slate-300 leading-relaxed line-clamp-3">
+                      {selectedLead.brand_profile.instagram_bio || selectedLead.brand_profile.tagline}
+                    </p>
+                  )}
+
+                  {selectedLead.brand_profile.palette_colors.length > 0 && (
+                    <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                      <span>Paleta extraída:</span>
+                      <div className="flex items-center gap-1.5">
+                        {selectedLead.brand_profile.palette_colors.slice(0, 5).map((hex) => (
+                          <span
+                            key={hex}
+                            title={hex}
+                            className="w-4 h-4 rounded border border-white/20 inline-block"
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedLead.brand_profile.product_photos.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-slate-400 tabular-nums">
+                        {selectedLead.brand_profile.product_photos.length} foto(s) pública(s) capturada(s)
+                      </div>
+                      <div className="flex gap-2 overflow-x-auto pb-1">
+                        {selectedLead.brand_profile.product_photos.slice(0, 8).map((photo, idx) => {
+                          const thumbSrc = photo.url.startsWith('http')
+                            ? `/api/public/media-proxy?url=${encodeURIComponent(photo.url)}`
+                            : photo.url;
+                          if (brokenThumbs[photo.url]) return null;
+                          return (
+                            <div
+                              key={`${photo.url}-${idx}`}
+                              className="w-16 h-16 rounded-lg overflow-hidden bg-[#08090C] border border-white/[0.08] shrink-0"
+                              title={photo.caption || photo.source}
+                            >
+                              <img
+                                src={thumbSrc}
+                                alt={photo.caption || selectedLead.company_name}
+                                referrerPolicy="no-referrer"
+                                onError={() =>
+                                  setBrokenThumbs((prev) => ({ ...prev, [photo.url]: true }))
+                                }
+                                className="w-full h-full object-cover"
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedLead.brand_profile.extraction_notes.length > 0 && (
+                    <div className="text-[11px] text-slate-500">
+                      {selectedLead.brand_profile.extraction_notes.slice(0, 2).join(' · ')}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={enrichingLeadId === selectedLead.id}
+                  onClick={() => handleEnrichBrand(selectedLead)}
+                  className="flex-1 h-9 inline-flex items-center justify-center gap-1.5 px-3 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
+                >
+                  {enrichingLeadId === selectedLead.id ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5" />
+                  )}
+                  Pesquisar Site / Instagram
+                </button>
+                <button
+                  type="button"
+                  disabled={generatingCatalogId === selectedLead.id}
+                  onClick={() => handleGenerateAiCatalog(selectedLead)}
+                  className="flex-1 h-9 inline-flex items-center justify-center gap-1.5 px-3 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
+                >
+                  {generatingCatalogId === selectedLead.id ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  Gerar Catálogo IA
+                </button>
+              </div>
+
+              {generatedDemoBanner && generatedDemoBanner.leadName === selectedLead.company_name && (
+                <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200 flex items-center justify-between gap-2">
+                  <span className="truncate">Catálogo criado: /demo/{generatedDemoBanner.slug}</span>
+                  <a
+                    href={`/?demo=${encodeURIComponent(generatedDemoBanner.slug)}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-emerald-300 hover:text-white font-semibold shrink-0"
+                  >
+                    Abrir
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
                 </div>
               )}
             </div>

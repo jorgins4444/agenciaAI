@@ -24,7 +24,7 @@ export function registerLeadsCrmTools(server: McpServer): void {
 
   server.tool(
     'leads_create',
-    'Cria um novo lead empresarial no CRM.',
+    'Cria um novo lead empresarial no CRM (suporta site, Instagram e pesquisa digital automática).',
     {
       company_name: z.string().min(2),
       contact_name: z.string().optional(),
@@ -36,6 +36,7 @@ export function registerLeadsCrmTools(server: McpServer): void {
       niche: z.string().min(2),
       segment: z.enum(['food', 'servicos']).default('servicos'),
       current_website: z.string().optional(),
+      instagram: z.string().optional(),
       notes: z.string().optional(),
     },
     async (args) => {
@@ -49,7 +50,7 @@ export function registerLeadsCrmTools(server: McpServer): void {
 
   server.tool(
     'leads_update',
-    'Atualiza dados ou status de um lead existente no CRM.',
+    'Atualiza dados, site, Instagram ou status de um lead existente no CRM.',
     {
       id: z.string().min(1),
       company_name: z.string().optional(),
@@ -57,6 +58,11 @@ export function registerLeadsCrmTools(server: McpServer): void {
       phone: z.string().optional(),
       whatsapp: z.string().optional(),
       email: z.string().optional(),
+      current_website: z.string().optional(),
+      website_status: z
+        .enum(['confirmado_ativo', 'confirmado_inexistente', 'nao_verificado', 'em_analise'])
+        .optional(),
+      instagram: z.string().optional(),
       status: z.string().optional(),
       notes: z.string().optional(),
     },
@@ -89,20 +95,80 @@ export function registerLeadsCrmTools(server: McpServer): void {
   );
 
   server.tool(
+    'lead_enrich_digital_presence',
+    'Pesquisa anonimamente se um lead possui site oficial ou Instagram público, extraindo fotos, banners, paleta de cores, bio, tagline e sugestão de estilo visual.',
+    {
+      lead_id: z.string().min(1),
+      website_url: z.string().optional(),
+      instagram_url: z.string().optional(),
+    },
+    async ({ lead_id, ...body }) => {
+      try {
+        return okContent(await erpClient.enrichLeadBrand(lead_id, body));
+      } catch (err) {
+        return errContent(err);
+      }
+    },
+  );
+
+  server.tool(
+    'brand_inspect_site_or_instagram',
+    'Pesquisa anonimamente dados públicos de uma empresa na internet (site oficial e Instagram sem login) antes mesmo de cadastrar lead, retornando fotos e estilo sugerido.',
+    {
+      company_name: z.string().min(2),
+      city: z.string().optional(),
+      state: z.string().optional(),
+      niche: z.string().min(2),
+      segment: z.enum(['food', 'servicos']).default('servicos'),
+      website_url: z.string().optional(),
+      instagram_url: z.string().optional(),
+    },
+    async (args) => {
+      try {
+        return okContent(await erpClient.inspectBrandPublic(args));
+      } catch (err) {
+        return errContent(err);
+      }
+    },
+  );
+
+  server.tool(
     'prospecting_start_job',
-    'Inicia uma pesquisa de prospecção de empresas via Tavily.',
+    'Inicia prospecção real de empresas com leitura opcional de presença digital (site, Instagram e fotos para Catálogo IA).',
     {
       state: z.string().min(2),
-      city: z.string().min(2),
+      city: z.string().optional(),
       niche: z.string().min(2),
       subcategory: z.string().optional(),
       keywords: z.string().optional(),
-      max_results: z.number().int().min(1).max(20).default(10),
-      search_depth: z.enum(['basic', 'advanced']).default('basic'),
+      segment: z.enum(['food', 'servicos']).default('servicos'),
+      max_results: z.number().int().min(0).default(30),
+      search_depth: z.enum(['basic', 'advanced']).default('advanced'),
+      engine: z.enum(['keenable', 'parallel', 'hybrid', 'zai']).optional(),
+      require_phone: z.boolean().optional(),
+      require_website: z.boolean().optional(),
+      require_instagram: z.boolean().optional(),
+      enrich_digital_presence: z.boolean().optional(),
     },
     async (args) => {
       try {
         return okContent(await erpClient.createProspectingJob(args));
+      } catch (err) {
+        return errContent(err);
+      }
+    },
+  );
+
+  server.tool(
+    'prospecting_import_candidates',
+    'Importa candidatos de um job de prospecção (incluindo brand_profile extraído) para o CRM.',
+    {
+      job_id: z.string().min(1),
+      candidates: z.array(z.record(z.unknown())).optional(),
+    },
+    async (args) => {
+      try {
+        return okContent(await erpClient.importProspectingCandidates(args));
       } catch (err) {
         return errContent(err);
       }

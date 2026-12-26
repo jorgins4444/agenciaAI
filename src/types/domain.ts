@@ -61,6 +61,51 @@ export interface ScoreFactor {
   note: string;
 }
 
+export type DemoStylePreset =
+  | 'editorial_luxury'
+  | 'modern_catalog'
+  | 'gastronomy_dark'
+  | 'clean_boutique'
+  | 'tech_services';
+
+export interface BrandProductPhoto {
+  url: string;
+  caption?: string;
+  category?: string;
+  source: 'website' | 'instagram';
+}
+
+export interface BrandCatalogOffering {
+  name: string;
+  description: string;
+  priceLabel: string;
+  category?: string;
+  imageUrl?: string;
+  badge?: string;
+}
+
+export interface BrandEnrichmentProfile {
+  has_website: boolean;
+  has_instagram: boolean;
+  website_url: string;
+  instagram_handle: string;
+  instagram_url: string;
+  instagram_bio: string;
+  tagline: string;
+  bio: string;
+  logo_url: string;
+  banner_urls: string[];
+  product_photos: BrandProductPhoto[];
+  palette_colors: string[];
+  dominant_color: string;
+  opening_hours: string;
+  detected_offerings: BrandCatalogOffering[];
+  style_suggestion: DemoStylePreset;
+  sources_checked: string[];
+  extraction_notes: string[];
+  enriched_at: string;
+}
+
 export interface Lead {
   id: string;
   company_id: string;
@@ -99,6 +144,7 @@ export interface Lead {
   source_url?: string;
   collected_at?: string;
   field_sources?: Record<string, string>;
+  brand_profile?: BrandEnrichmentProfile | null;
   deleted_at: string | null;
   created_at: string;
   updated_at: string;
@@ -140,6 +186,8 @@ export interface TavilyCandidate {
   duplicate_reason: string;
   has_phone: boolean;
   has_website: boolean;
+  has_instagram?: boolean;
+  brand_profile?: BrandEnrichmentProfile | null;
 }
 
 export interface TavilySearchParams {
@@ -154,6 +202,7 @@ export interface TavilySearchParams {
   require_phone: boolean;
   require_website: boolean;
   require_instagram: boolean;
+  enrich_digital_presence?: boolean;
   engine?: 'keenable' | 'parallel' | 'hybrid' | 'zai';
 }
 
@@ -288,6 +337,7 @@ export interface SiteTemplate {
   slug: string;
   niche: string;
   segment: 'food' | 'servicos';
+  style_preset?: DemoStylePreset;
   is_default: boolean;
   is_active: boolean;
   accent_color: string;
@@ -295,7 +345,7 @@ export interface SiteTemplate {
   headline: string;
   subheadline: string;
   sections: string[];
-  offerings: Array<{ name: string; description: string; priceLabel: string }>;
+  offerings: BrandCatalogOffering[];
   seo_title_pattern: string;
   created_at: string;
   updated_at: string;
@@ -309,6 +359,7 @@ export interface Demonstration {
   template_name: string;
   niche: string;
   segment: 'food' | 'servicos';
+  style_preset?: DemoStylePreset;
   slug: string;
   public_url: string;
   title: string;
@@ -317,15 +368,25 @@ export interface Demonstration {
   unofficial_notice: boolean;
   accent_color: string;
   cover_image_url: string | null;
+  instagram_url?: string;
+  source_website?: string;
+  brand_assets?: {
+    logo_url?: string;
+    banner_urls?: string[];
+    palette?: string[];
+  };
   content: {
     headline: string;
     subheadline: string;
+    tagline?: string;
+    instagram_handle?: string;
     about: string;
     hours: string;
     address: string;
     whatsapp: string;
     cta_label: string;
-    items: Array<{ name: string; description: string; priceLabel: string }>;
+    catalog_categories?: string[];
+    items: BrandCatalogOffering[];
   };
   client_feedback: string;
   expires_at: string;

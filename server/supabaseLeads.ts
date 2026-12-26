@@ -323,6 +323,7 @@ export async function loadLeadsFromSupabase(force = false): Promise<void> {
             existing?.history && existing.history.length > 0
               ? existing.history
               : [{ at: createdAt, event: 'Lead sincronizado do Supabase', actor: 'Supabase' }],
+          brand_profile: existing?.brand_profile ?? null,
           deleted_at: row.deleted_at ? String(row.deleted_at) : null,
           created_at: createdAt,
           updated_at: updatedAt,

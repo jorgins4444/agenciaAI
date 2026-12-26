@@ -118,6 +118,12 @@ export class ErpClient {
   recordLeadConsent(id: string, data: Record<string, unknown>) {
     return this.request(`/api/leads/${encodeURIComponent(id)}/consent`, { method: 'POST', body: data });
   }
+  enrichLeadBrand(id: string, data: Record<string, unknown> = {}) {
+    return this.request(`/api/leads/${encodeURIComponent(id)}/enrich-brand`, { method: 'POST', body: data });
+  }
+  inspectBrandPublic(data: Record<string, unknown>) {
+    return this.request('/api/prospecting/inspect-brand', { method: 'POST', body: data });
+  }
   getProspectingHistory() {
     return this.request('/api/prospecting/history');
   }
@@ -127,8 +133,11 @@ export class ErpClient {
   getProspectingJob(jobId: string) {
     return this.request(`/api/prospecting/jobs/${encodeURIComponent(jobId)}`);
   }
+  importProspectingCandidates(data: Record<string, unknown>) {
+    return this.request('/api/prospecting/import', { method: 'POST', body: data });
+  }
 
-  // Templates & Demonstrações
+  // Templates & Demonstrações / Catálogos IA
   listTemplates() {
     return this.request('/api/templates');
   }
@@ -137,6 +146,9 @@ export class ErpClient {
   }
   generateDemo(data: Record<string, unknown>) {
     return this.request('/api/demos/generate', { method: 'POST', body: data });
+  }
+  generateAiCatalogDemo(data: Record<string, unknown>) {
+    return this.request('/api/demos/generate-ai-catalog', { method: 'POST', body: data });
   }
   updateDemo(id: string, data: Record<string, unknown>) {
     return this.request(`/api/demos/${encodeURIComponent(id)}`, { method: 'PATCH', body: data });
