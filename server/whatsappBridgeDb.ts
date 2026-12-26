@@ -679,7 +679,7 @@ export async function loadWhatsAppInboxFromSupabase(companyId: string, force = f
     return existingPromise;
   }
 
-  const run = (async () => {
+  const p = (async () => {
     try {
       const sb = getSupabaseAdmin();
       if (!sb) return;
@@ -744,14 +744,12 @@ export async function loadWhatsAppInboxFromSupabase(companyId: string, force = f
       console.error('Exceção ao carregar caixa de entrada WhatsApp do Supabase:', err instanceof Error ? err.message : err);
       lastInboxLoadedAt.set(companyId, Date.now());
     } finally {
-      if (inboxLoadPromises.get(companyId) === run) {
-        inboxLoadPromises.delete(companyId);
-      }
+      inboxLoadPromises.delete(companyId);
     }
   })();
 
-  inboxLoadPromises.set(companyId, run);
-  return run;
+  inboxLoadPromises.set(companyId, p);
+  return p;
 }
 
 /**

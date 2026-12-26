@@ -98,6 +98,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [salesStages, setSalesStages] = useState<string[]>([]);
   const [waConfigured, setWaConfigured] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
   const [activeId, setActiveId] = useState<string | null>(() => {
     try {
       return window.sessionStorage.getItem(`agencia_wa_active_conv_${mode}`) || null;
@@ -144,8 +146,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode }) =>
   const [templateName, setTemplateName] = useState('');
   const [sending, setSending] = useState(false);
   const [aiDrafting, setAiDrafting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<string | null>(null);
 
   const [connections, setConnections] = useState<WhatsAppConnection[]>([]);
   const [webhookUrl, setWebhookUrl] = useState('');
