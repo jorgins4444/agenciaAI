@@ -553,9 +553,11 @@ async function runTests(): Promise<void> {
     assert.equal(contractSendRes.ok, true, 'Teste 16b: Envio com contrato válido deve publicar no Ably');
     assert.ok(capturedSendEnvelope, 'Teste 16b: Envelope JSON publicado capturado');
     const capturedData = (capturedSendEnvelope as Record<string, unknown>).data as Record<string, unknown>;
+    assert.equal(capturedData.id, contractSendRes.command?.command_id);
     assert.equal(capturedData.commandId, contractSendRes.command?.command_id);
     assert.equal(capturedData.bridgeId, 'empresa-principal');
     assert.equal(capturedData.action, 'send_message');
+    assert.equal(capturedData.type, 'send_message');
     assert.equal((capturedData.payload as Record<string, unknown>).to, '5586988744768');
     assert.equal((capturedData.payload as Record<string, unknown>).text, 'Teste contrato padronizado ERP -> Bridge');
 

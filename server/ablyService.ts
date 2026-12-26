@@ -13,9 +13,11 @@ export interface AblyBridgeEnvConfig {
 }
 
 export interface BridgeCommandEnvelope {
+  id?: string;
   commandId: string;
   bridgeId: string;
   action: 'send_message' | 'ping' | 'get_status' | 'reconnect' | 'request_qr';
+  type?: 'send_message' | 'ping' | 'get_status' | 'reconnect' | 'request_qr';
   payload: Record<string, unknown>;
   createdAt: string;
 }
@@ -121,9 +123,11 @@ export async function publishToAblyChannel(
   }
 
   const normalizedEnvelope: BridgeCommandEnvelope = {
+    id: commandId,
     commandId,
     bridgeId,
     action: envelope.action,
+    type: envelope.action,
     payload: envelope.payload || {},
     createdAt: envelope.createdAt || new Date().toISOString(),
   };
