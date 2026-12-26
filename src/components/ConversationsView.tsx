@@ -122,6 +122,47 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [contactFilter, setContactFilter] = useState<'todos' | 'autorizado' | 'com_conversa' | 'opt_out'>('todos');
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [salesStages, setSalesStages] = useState<string[]>([]);
+  const [aiProviders, setAiProviders] = useState<
+    Array<{
+      provider: 'gemini' | 'nvidia' | 'zai';
+      label: string;
+      model: string;
+      is_active: boolean;
+      configured: boolean;
+      model_presets: string[];
+    }>
+  >([
+    {
+      provider: 'gemini',
+      label: 'Google Gemini',
+      model: 'gemini-helium',
+      is_active: true,
+      configured: false,
+      model_presets: ['gemini-helium', 'gemini-2.5-flash', 'gemini-2.5-pro'],
+    },
+    {
+      provider: 'nvidia',
+      label: 'NVIDIA NIM',
+      model: 'meta/llama-3.3-70b-instruct',
+      is_active: true,
+      configured: false,
+      model_presets: [
+        'meta/llama-3.3-70b-instruct',
+        'deepseek-ai/deepseek-r1',
+        'qwen/qwen2.5-72b-instruct',
+        'mistralai/mixtral-8x22b-instruct-v0.1',
+        'nvidia/llama-3.1-nemotron-70b-instruct',
+      ],
+    },
+    {
+      provider: 'zai',
+      label: 'GLM Z.AI',
+      model: 'glm-4.5-air',
+      is_active: true,
+      configured: false,
+      model_presets: ['glm-4.5-air', 'glm-4.5', 'glm-4-plus', 'glm-4-flash'],
+    },
+  ]);
   const [waConfigured, setWaConfigured] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -435,6 +476,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       conversations: Conversation[];
       whatsapp_configured: boolean;
       sales_stages?: string[];
+      ai_providers?: typeof aiProviders;
     }>(`/api/conversations${qs}`)
       .then((res) => {
         if (seq !== listReqSeqRef.current) return;
@@ -447,6 +489,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         setConversations(incoming);
         setWaConfigured(res.whatsapp_configured);
         if (res.sales_stages) setSalesStages(res.sales_stages);
+        if (Array.isArray(res.ai_providers) && res.ai_providers.length > 0) {
+          setAiProviders(res.ai_providers);
+        }
         setLoadedConversation((prev) => {
           if (!prev) return prev;
           const fresh = incoming.find((c) => c.id === prev.id);
@@ -1132,18 +1177,21 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     setError(null);
     setAiDrafting(true);
     try {
-      const res = await apiRequest<{ text: string }>('/api/ai/execute', {
+      const selectedProvider = activeConv.ai_provider || 'auto';
+      const res = await apiRequest<{ text: string; provider?: string; model?: string }>('/api/ai/execute', {
         method: 'POST',
         body: JSON.stringify({
           task_type: 'resposta_agente',
           lead_id: activeConv.lead_id || undefined,
           enable_tools: true,
+          provider: selectedProvider,
+          model: selectedProvider !== 'auto' ? activeConv.ai_model || undefined : undefined,
           prompt: `Sugira a próxima resposta curta, natural e educada para o cliente na etapa "${activeConv.sales_stage}". Última mensagem: "${activeConv.last_message_preview}". Consulte preços ou demo real se necessário.`,
         }),
       });
       setDraft(res.text);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Falha ao gerar resposta com Gemini.');
+      setError(err instanceof Error ? err.message : 'Falha ao gerar resposta com IA.');
     } finally {
       setAiDrafting(false);
     }
@@ -1840,7 +1888,20 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                     <div>
                       <div className="text-sm font-semibold text-white">{activeConv.lead_name}</div>
                       <div className="text-[11px] text-slate-400">
-                        {activeConv.status === 'ia_ativa' ? 'Atendimento por Gemini' : activeConv.status === 'humano' ? 'Atendimento humano' : activeConv.status} · Consentimento: {activeConv.consent_status}
+                        {activeConv.status === 'ia_ativa'
+                          ? `Atendimento por ${
+                              !activeConv.ai_provider || activeConv.ai_provider === 'auto'
+                                ? 'IA (Automático)'
+                                : activeConv.ai_provider === 'gemini'
+                                  ? 'Gemini'
+                                  : activeConv.ai_provider === 'nvidia'
+                                    ? 'NVIDIA NIM'
+                                    : 'GLM Z.AI'
+                            }`
+                          : activeConv.status === 'humano'
+                            ? 'Atendimento humano'
+                            : activeConv.status}{' '}
+                        · Consentimento: {activeConv.consent_status}
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -1876,6 +1937,55 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                       </button>
                     </div>
                   </div>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <div className="inline-flex items-center gap-1.5 text-[11px] text-slate-400">
+                      <Sparkles className="w-3 h-3 text-[#8FA3FF]" />
+                      <span>Modelo IA:</span>
+                    </div>
+                    <select
+                      aria-label="Selecionar provedor de IA"
+                      value={activeConv.ai_provider || 'auto'}
+                      onChange={(e) => {
+                        const nextProvider = e.target.value as 'auto' | 'gemini' | 'nvidia' | 'zai';
+                        const providerMeta = aiProviders.find((p) => p.provider === nextProvider);
+                        updateConv({
+                          ai_provider: nextProvider,
+                          ai_model: nextProvider === 'auto' ? null : providerMeta?.model || null,
+                        });
+                      }}
+                      className="h-7 px-2 rounded-md bg-[#08090C] border border-white/[0.10] text-[11px] text-slate-200 focus:outline-none focus:border-[#4F6BFF]"
+                    >
+                      <option value="auto">Automático (fallback entre IAs)</option>
+                      {aiProviders.map((p) => (
+                        <option key={p.provider} value={p.provider}>
+                          {p.label}
+                          {!p.configured ? ' (sem chave)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                    {activeConv.ai_provider && activeConv.ai_provider !== 'auto' && (() => {
+                      const providerMeta = aiProviders.find((p) => p.provider === activeConv.ai_provider);
+                      const presets = providerMeta?.model_presets || [];
+                      const currentModel = activeConv.ai_model || providerMeta?.model || presets[0] || '';
+                      const modelOptions = currentModel && !presets.includes(currentModel)
+                        ? [currentModel, ...presets]
+                        : presets;
+                      return modelOptions.length > 0 ? (
+                        <select
+                          aria-label="Selecionar modelo de IA"
+                          value={currentModel}
+                          onChange={(e) => updateConv({ ai_model: e.target.value })}
+                          className="h-7 px-2 rounded-md bg-[#08090C] border border-white/[0.10] text-[11px] font-mono text-slate-200 focus:outline-none focus:border-[#4F6BFF] max-w-[230px]"
+                        >
+                          {modelOptions.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      ) : null;
+                    })()}
+                  </div>
                 </div>
 
                 <div className="flex-1 p-4 space-y-3 overflow-y-auto max-h-[380px]">
@@ -1891,7 +2001,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                         {m.body}
                       </div>
                       <span className="text-[10px] text-slate-500 font-mono tabular-nums mt-1">
-                        {m.sender_type === 'ai_agent' ? 'Gemini' : m.sender_type === 'human' ? 'Equipe' : 'Cliente'} · {formatDateBR(m.created_at, true)} ·{' '}
+                        {m.sender_type === 'ai_agent' ? 'Agente IA' : m.sender_type === 'human' ? 'Equipe' : 'Cliente'} · {formatDateBR(m.created_at, true)} ·{' '}
                         <span className={m.delivery_status === 'falha' || m.delivery_status === 'bloqueada' ? 'text-rose-400' : ''}>
                           {m.delivery_status}
                         </span>

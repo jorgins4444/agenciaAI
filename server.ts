@@ -2632,12 +2632,23 @@ app.get('/api/conversations', requireAuth, async (req: AuthRequest, res) => {
         (searchDigits.length >= 3 && c.whatsapp.replace(/\D/g, '').includes(searchDigits)),
     );
   }
+  const aiProviders = db.ai_providers
+    .filter((p) => p.provider === 'gemini' || p.provider === 'nvidia' || p.provider === 'zai')
+    .map((p) => ({
+      provider: p.provider,
+      label: p.label,
+      model: getResolvedProviderModel(p.provider, p.model),
+      is_active: p.is_active,
+      configured: isProviderConfigured(p.provider),
+      model_presets: AI_PROVIDER_PRESET_MODELS[p.provider],
+    }));
   res.json({
     conversations: [...list].sort((a, b) => b.updated_at.localeCompare(a.updated_at)),
     whatsapp_configured: getWhatsAppEnvStatus().whatsapp_configured,
     sales_stages: ALLOWED_SALES_STAGES,
     env_status: getWhatsAppEnvStatus(),
     bridge_summary: getBridgeIntegrationPublicSummary(companyId),
+    ai_providers: aiProviders,
   });
 });
 
@@ -2821,6 +2832,8 @@ app.patch('/api/conversations/:id/status', requireAuth, async (req: AuthRequest,
     sales_stage: z.string().trim().max(80).optional(),
     agent_enabled: z.boolean().optional(),
     auto_messages_paused: z.boolean().optional(),
+    ai_provider: z.enum(['auto', 'gemini', 'nvidia', 'zai']).optional(),
+    ai_model: z.string().trim().max(120).nullable().optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -2845,6 +2858,15 @@ app.patch('/api/conversations/:id/status', requireAuth, async (req: AuthRequest,
   if (parsed.data.sales_stage) conv.sales_stage = parsed.data.sales_stage;
   if (parsed.data.agent_enabled !== undefined) conv.agent_enabled = parsed.data.agent_enabled;
   if (parsed.data.auto_messages_paused !== undefined) conv.auto_messages_paused = parsed.data.auto_messages_paused;
+  if (parsed.data.ai_provider !== undefined) {
+    conv.ai_provider = parsed.data.ai_provider;
+    if (parsed.data.ai_provider === 'auto' && parsed.data.ai_model === undefined) {
+      conv.ai_model = null;
+    }
+  }
+  if (parsed.data.ai_model !== undefined) {
+    conv.ai_model = parsed.data.ai_model || null;
+  }
 
   if (parsed.data.status === 'humano') {
     conv.agent_enabled = false;

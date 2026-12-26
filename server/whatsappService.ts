@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { Conversation, Message, WhatsAppConnection } from '../src/types/domain.ts';
 import { DEFAULT_COMPANY_ID, loadDb, logActivity, persistDb } from './store.ts';
 import { normalizeBrazilianPhone } from './tavilyService.ts';
-import { GeminiService } from './geminiService.ts';
+import { executeAiRequest, hasAnyConfiguredAiProvider } from './aiProvider.ts';
 import { isBaileysSocketConnected, sendBaileysMessage } from './baileysService.ts';
 import { getAblyBridgeEnvConfig } from './ablyService.ts';
 import {
@@ -1138,13 +1138,13 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
     await persistConversationToSupabase(conv);
     await persistMessageToSupabase(inboundMsg);
 
-    // Resposta autônoma pelo agente Gemini (com trava contra concorrência na mesma conversa)
+    // Resposta autônoma pelo provedor/modelo de IA selecionado na conversa (com fallback automático)
     const shouldAutoReply =
       db.ai_agent.is_active &&
       conv.status === 'ia_ativa' &&
       conv.agent_enabled !== false &&
       !conv.auto_messages_paused &&
-      GeminiService.isConfigured() &&
+      hasAnyConfiguredAiProvider() &&
       Boolean(textBody);
 
     if (shouldAutoReply && !conversationLocks.has(conv.id)) {
@@ -1167,19 +1167,17 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
           'Responda de forma natural, educada, consultiva e objetiva em português brasileiro. Se necessário, use as ferramentas (get_product_pricing, get_demonstration_url, create_demonstration, update_demonstration, update_sales_stage, request_human_handoff). Você tem autonomia total para criar, personalizar e salvar uma demonstração real para a empresa quando fizer sentido na venda. Retorne apenas o texto final a enviar ao cliente.',
         ].join('\n\n');
 
-        const aiRes = await GeminiService.run({
+        const aiRes = await executeAiRequest({
           companyId,
+          provider: conv.ai_provider || 'auto',
+          model: conv.ai_model || undefined,
           workerName: 'sales_whatsapp',
           taskType: 'resposta_whatsapp_autonoma',
           prompt,
           leadId: conv.lead_id || null,
           conversationId: conv.id,
           enableTools: true,
-          maxToolTurns: 4,
-          sendWhatsApp: async (cId, t, s) => {
-            const r = await sendWhatsAppMessage({ companyId, conversationId: cId, senderType: s, body: t });
-            return { ok: r.ok, error: r.error, delivery_status: r.delivery_status };
-          },
+          enableFallback: true,
         });
 
         const alreadySentViaTool = aiRes.toolsCalled.some((t) => t.name === 'send_whatsapp_message' && t.ok);
@@ -1193,7 +1191,7 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
         }
         aiRepliesTriggered += 1;
       } catch (err) {
-        console.error('Erro na resposta automática Gemini/Evolution:', err);
+        console.error('Erro na resposta automática IA/Evolution:', err);
       } finally {
         conversationLocks.delete(conv.id);
       }
@@ -1205,7 +1203,7 @@ export async function processEvolutionWebhookPayload(rawPayload: unknown): Promi
 }
 
 registerBridgeInboundAiHandler(async ({ companyId, conversation, messageBody, fetchImpl }) => {
-  if (!GeminiService.isConfigured()) return;
+  if (!hasAnyConfiguredAiProvider()) return;
   const db = loadDb();
   try {
     const recentMsgs = db.messages
@@ -1227,22 +1225,17 @@ registerBridgeInboundAiHandler(async ({ companyId, conversation, messageBody, fe
       'Responda de forma natural, educada, consultiva e objetiva em português brasileiro. Se necessário, use as ferramentas internas disponíveis (get_whatsapp_connection_status, find_whatsapp_contacts, get_product_pricing, get_demonstration_url, create_demonstration, update_demonstration, update_sales_stage, request_human_handoff). Retorne apenas o texto final a enviar ao cliente.',
     ].join('\n\n');
 
-    const aiRes = await GeminiService.run({
+    const aiRes = await executeAiRequest({
       companyId,
+      provider: conversation.ai_provider || 'auto',
+      model: conversation.ai_model || undefined,
       workerName: 'sales_whatsapp',
       taskType: 'resposta_whatsapp_autonoma',
       prompt,
       leadId: conversation.lead_id || null,
       conversationId: conversation.id,
       enableTools: true,
-      maxToolTurns: 4,
-      sendWhatsApp: async (cId, t, s) => {
-        const r = await sendWhatsAppMessage(
-          { companyId, conversationId: cId, senderType: s, body: t },
-          fetchImpl || fetch,
-        );
-        return { ok: r.ok, error: r.error, delivery_status: r.delivery_status };
-      },
+      enableFallback: true,
     });
 
     const alreadySentViaTool = aiRes.toolsCalled.some(
@@ -1260,6 +1253,6 @@ registerBridgeInboundAiHandler(async ({ companyId, conversation, messageBody, fe
       );
     }
   } catch (err) {
-    console.error('Erro na resposta automática Gemini/Bridge:', err);
+    console.error('Erro na resposta automática IA/Bridge:', err);
   }
 });

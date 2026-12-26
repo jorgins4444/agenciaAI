@@ -370,6 +370,8 @@ export interface Conversation {
   consent_status: 'pendente' | 'autorizado' | 'revogado';
   agent_enabled?: boolean;
   auto_messages_paused?: boolean;
+  ai_provider?: 'auto' | 'gemini' | 'nvidia' | 'zai';
+  ai_model?: string | null;
   sales_stage: string;
   window_expires_at: string | null;
   last_message_preview: string;
