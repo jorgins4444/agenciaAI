@@ -2709,9 +2709,60 @@ app.get('/api/conversations/:id/messages', requireAuth, async (req: AuthRequest,
   const proposal = conv.lead_id
     ? db.proposals.find((p) => isSameConversationId(p.lead_id, conv.lead_id)) || null
     : null;
-  const messages = filterMessagesByConversation(db.messages, conv.id).sort((a, b) =>
+  const rawMessages = filterMessagesByConversation(db.messages, conv.id).sort((a, b) =>
     a.created_at.localeCompare(b.created_at),
   );
+  const deliveryRank: Record<string, number> = {
+    pendente: 1,
+    enviada: 2,
+    entregue: 3,
+    lida: 4,
+    bloqueada: 5,
+    falha: 5,
+  };
+  const messages: typeof rawMessages = [];
+  for (const m of rawMessages) {
+    const dupIdx = messages.findIndex((existing) => {
+      if (isSameConversationId(existing.id, m.id)) return true;
+      if (existing.command_id && m.command_id && existing.command_id === m.command_id) return true;
+      if (
+        existing.external_message_id &&
+        m.external_message_id &&
+        existing.external_message_id === m.external_message_id
+      ) {
+        return true;
+      }
+      if (
+        existing.direction === 'outbound' &&
+        m.direction === 'outbound' &&
+        existing.sender_type === m.sender_type &&
+        existing.body.trim() === m.body.trim() &&
+        (existing.media_url || null) === (m.media_url || null)
+      ) {
+        const te = Date.parse(existing.created_at);
+        const tm = Date.parse(m.created_at);
+        if (Number.isFinite(te) && Number.isFinite(tm) && Math.abs(te - tm) <= 20_000) {
+          return true;
+        }
+      }
+      return false;
+    });
+    if (dupIdx === -1) {
+      messages.push(m);
+    } else {
+      const existing = messages[dupIdx];
+      const existingRank = deliveryRank[existing.delivery_status] || 0;
+      const incomingRank = deliveryRank[m.delivery_status] || 0;
+      const preferred = incomingRank >= existingRank ? m : existing;
+      const secondary = preferred === m ? existing : m;
+      messages[dupIdx] = {
+        ...secondary,
+        ...preferred,
+        command_id: preferred.command_id || secondary.command_id || null,
+        external_message_id: preferred.external_message_id || secondary.external_message_id || null,
+      };
+    }
+  }
   const followUps = (db.sales_follow_ups || []).filter(
     (f) =>
       isSameCompanyId(f.company_id, companyId) &&

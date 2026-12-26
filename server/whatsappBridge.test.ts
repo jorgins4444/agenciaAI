@@ -942,7 +942,91 @@ async function runTests(): Promise<void> {
       'Teste 19j: Conversa deve permanecer salva após envios',
     );
 
-    console.log('19/19 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
+    // 20. Prevenção de mensagens duplicadas + janela móvel no Bridge + flags de envio imediato sem abrir o celular
+    const beforeDedupCount = filterMessagesByConversation(loadDb().messages, convLocalId).length;
+    const dupText = `Mensagem única anti-duplicação ${Date.now()}`;
+    const firstSend = await sendWhatsAppMessage(
+      {
+        companyId,
+        conversationId: convLocalId,
+        senderType: 'human',
+        body: dupText,
+      },
+      mockAblyFetchOk,
+    );
+    assert.equal(firstSend.ok, true, 'Teste 20a: Primeiro envio deve ter sucesso');
+    const secondDupSend = await sendWhatsAppMessage(
+      {
+        companyId,
+        conversationId: convLocalId,
+        senderType: 'human',
+        body: `  ${dupText}  `,
+      },
+      mockAblyFetchOk,
+    );
+    assert.equal(secondDupSend.ok, false, 'Teste 20b: Reenvio idêntico em menos de 15s deve ser bloqueado');
+    assert.equal(secondDupSend.statusCode, 409, 'Teste 20c: Reenvio idêntico deve retornar status 409');
+    assert.equal(
+      filterMessagesByConversation(loadDb().messages, convLocalId).length,
+      beforeDedupCount + 1,
+      'Teste 20d: Apenas 1 mensagem deve ser gravada após tentativa duplicada',
+    );
+
+    const distinctSend = await sendWhatsAppMessage(
+      {
+        companyId,
+        conversationId: convLocalId,
+        senderType: 'human',
+        body: `${dupText} (complemento)`,
+      },
+      mockAblyFetchOk,
+    );
+    assert.equal(distinctSend.ok, true, 'Teste 20e: Mensagem com texto diferente logo em seguida deve enviar normalmente');
+    assert.equal(
+      filterMessagesByConversation(loadDb().messages, convLocalId).length,
+      beforeDedupCount + 2,
+      'Teste 20f: Histórico deve conter as 2 mensagens distintas',
+    );
+
+    const lastCmd = (loadDb().whatsapp_commands || []).find(
+      (c) => c.action === 'send_message' && c.payload?.text === `${dupText} (complemento)`,
+    );
+    assert.equal(Boolean(lastCmd), true, 'Teste 20g: Comando send_message deve estar registrado');
+    assert.equal(lastCmd?.payload?.sendImmediate, true, 'Teste 20h: Payload deve sinalizar sendImmediate: true');
+    assert.equal(lastCmd?.payload?.markOnline, true, 'Teste 20i: Payload deve sinalizar markOnline: true');
+    assert.equal(lastCmd?.payload?.resolveJid, true, 'Teste 20j: Payload deve sinalizar resolveJid: true');
+    assert.equal(lastCmd?.payload?.keepAlive, true, 'Teste 20k: Payload deve sinalizar keepAlive: true');
+
+    const rollingDupText = `Comando janela móvel ${Date.now()}`;
+    const cmdFirst = await dispatchBridgeCommand(
+      {
+        companyId,
+        bridgeId: lastCmd?.bridge_id,
+        action: 'send_message',
+        payload: { to: '5586999443322', phone: '5586999443322', text: rollingDupText },
+        idempotencyKey: `bucket-a-${Date.now()}`,
+        actor: 'Operador Teste',
+        allowWhenOffline: true,
+      },
+      mockAblyFetchOk,
+    );
+    assert.equal(cmdFirst.ok, true, `Teste 20l: Primeiro dispatchBridgeCommand deve ter sucesso (${cmdFirst.error || 'ok'})`);
+    const cmdSecond = await dispatchBridgeCommand(
+      {
+        companyId,
+        bridgeId: lastCmd?.bridge_id,
+        action: 'send_message',
+        payload: { to: '5586999443322', phone: '5586999443322', text: rollingDupText },
+        idempotencyKey: `bucket-b-${Date.now()}`,
+        actor: 'Operador Teste',
+        allowWhenOffline: true,
+      },
+      mockAblyFetchOk,
+    );
+    assert.equal(cmdSecond.ok, false, 'Teste 20m: Segundo comando igual na janela móvel de 30s deve ser bloqueado mesmo com outra chave');
+    assert.equal(cmdSecond.duplicate, true, 'Teste 20n: Comando duplicado na janela móvel deve retornar duplicate: true');
+
+    console.log('20/20 cenários obrigatórios da integração WhatsApp Bridge passaram com sucesso.');
   } finally {
     // Restaura estado original em disco e variáveis de ambiente sem deixar resíduos de teste
     for (const [k, v] of Object.entries(savedEnv)) {

@@ -56,6 +56,7 @@ const ABLY_SYNC_THROTTLE_MS = 5_000;
 
 const bridgeBurstBuckets = new Map<string, { count: number; resetAt: number }>();
 const bridgeConversationLocks = new Set<string>();
+const bridgeOutboundSendLocks = new Set<string>();
 const lastAblySyncByCompany = new Map<string, number>();
 
 export type BridgeInboundAiCallback = (params: {
@@ -469,7 +470,7 @@ export async function dispatchBridgeCommand(
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
-  // Proteção contra duplicidade de comando via chave de idempotência
+  // Proteção contra duplicidade de comando via chave de idempotência + janela móvel para send_message
   const computedIdemKey =
     params.idempotencyKey ||
     crypto
@@ -480,13 +481,32 @@ export async function dispatchBridgeCommand(
       .digest('hex')
       .slice(0, 32);
 
-  const duplicateCmd = db.whatsapp_commands.find(
-    (c) =>
-      isSameCompanyId(c.company_id, params.companyId) &&
-      c.idempotency_key === computedIdemKey &&
-      c.status !== 'falha' &&
-      c.status !== 'duplicado',
-  );
+  const payloadText =
+    params.action === 'send_message' && typeof params.payload?.text === 'string'
+      ? params.payload.text.trim()
+      : '';
+  const payloadPhone =
+    params.action === 'send_message'
+      ? normalizePhoneDigits(String(params.payload?.phone || params.payload?.number || params.payload?.to || ''))
+      : '';
+
+  const duplicateCmd = db.whatsapp_commands.find((c) => {
+    if (!isSameCompanyId(c.company_id, params.companyId)) return false;
+    if (c.status === 'falha' || c.status === 'duplicado') return false;
+    if (c.idempotency_key === computedIdemKey) return true;
+    if (params.action === 'send_message' && c.action === 'send_message' && payloadText && payloadPhone) {
+      const ageMs = nowMs - (Date.parse(c.created_at) || 0);
+      if (ageMs >= 0 && ageMs < COMMAND_DEDUP_WINDOW_MS) {
+        const cPayload = (c.payload && typeof c.payload === 'object' ? c.payload : {}) as Record<string, unknown>;
+        const cText = typeof cPayload.text === 'string' ? cPayload.text.trim() : '';
+        const cPhone = normalizePhoneDigits(String(cPayload.phone || cPayload.number || cPayload.to || ''));
+        if (cText === payloadText && cPhone === payloadPhone) {
+          return true;
+        }
+      }
+    }
+    return false;
+  });
   if (duplicateCmd) {
     return {
       ok: false,
@@ -1136,163 +1156,208 @@ export async function sendMessageViaBridge(
   const targetConvId = conv?.id || `conv-${crypto.randomUUID().slice(0, 8)}`;
   const msgId = `msg-${crypto.randomUUID().slice(0, 8)}`;
   const msgType = params.messageType || 'text';
-  const defaultSendIdemKey = crypto
-    .createHash('sha256')
-    .update(
-      `${params.companyId}:${targetBridgeId}:${normalizedPhone}:${msgType}:${cleanText}:${Math.floor(Date.now() / COMMAND_DEDUP_WINDOW_MS)}`,
-    )
-    .digest('hex')
-    .slice(0, 32);
+  const normalizedMsgType = msgType === 'template' ? 'text' : msgType;
+  const dedupLockKey = `${params.companyId}:${normalizedPhone}:${normalizedMsgType}:${cleanText}`;
 
-  const cmdRes = await dispatchBridgeCommand(
-    {
-      companyId: params.companyId,
-      bridgeId: targetBridgeId,
-      action: 'send_message',
-      conversationId: targetConvId,
-      messageId: msgId,
-      idempotencyKey: params.idempotencyKey || defaultSendIdemKey,
-      actor: params.actor || (params.senderType === 'ai_agent' ? 'Agente IA' : 'Operador'),
-      payload: {
-        to: normalizedPhone.includes('@') ? normalizedPhone : `${normalizedPhone}@s.whatsapp.net`,
-        jid: normalizedPhone.includes('@') ? normalizedPhone : `${normalizedPhone}@s.whatsapp.net`,
-        number: normalizedPhone,
-        phone: normalizedPhone,
-        text: cleanText,
-        messageType: msgType,
-        ...(params.mediaUrl ? { mediaUrl: params.mediaUrl } : {}),
-        ...(params.templateName ? { templateName: params.templateName } : {}),
-        conversationId: targetConvId,
-        localMessageId: msgId,
-      },
-    },
-    fetchImpl,
-  );
-
-  if (cmdRes.duplicate) {
+  if (bridgeOutboundSendLocks.has(dedupLockKey)) {
     return {
       ok: false,
       statusCode: 409,
-      command: cmdRes.command,
       conversation: conv,
       delivery_status: 'bloqueada',
-      error: cmdRes.error || 'Envio duplicado evitado.',
+      error: 'Envio duplicado evitado: esta mesma mensagem já está sendo enviada.',
     };
   }
 
-  // Só agora persiste contato, autorização e nova conversa (zero conversas fantasma)
-  const resolvedContact = findOrCreateWhatsAppContact({
-    companyId: params.companyId,
-    phone: normalizedPhone,
-    displayName: contactRecord?.display_name || leadRecord?.company_name,
-    leadId: leadRecord?.id || null,
-  });
+  if (conv) {
+    const nowMs = Date.now();
+    const recentSameMsg = db.messages.find(
+      (m) =>
+        isSameConversationId(m.conversation_id, conv!.id) &&
+        m.direction === 'outbound' &&
+        m.delivery_status !== 'bloqueada' &&
+        m.delivery_status !== 'falha' &&
+        m.message_type === normalizedMsgType &&
+        m.body.trim() === cleanText &&
+        Math.abs(nowMs - (Date.parse(m.created_at) || 0)) < 15_000,
+    );
+    if (recentSameMsg) {
+      return {
+        ok: false,
+        statusCode: 409,
+        conversation: conv,
+        delivery_status: 'bloqueada',
+        error: 'Envio duplicado evitado: aguarde alguns segundos antes de reenviar exatamente o mesmo texto.',
+      };
+    }
+  }
 
-  if (willAuthorizeNow && leadRecord && leadRecord.consent_status !== 'autorizado') {
-    leadRecord.consent_status = 'autorizado';
-    leadRecord.consent_origin = 'Autorização confirmada no envio direto WhatsApp';
-    leadRecord.consent_date = now;
-    leadRecord.updated_at = now;
-    db.consents.unshift({
-      id: `cns-${crypto.randomUUID().slice(0, 8)}`,
-      lead_id: leadRecord.id,
-      channel: 'whatsapp',
-      status: 'autorizado',
-      origin: 'Painel WhatsApp (Bridge)',
-      evidence_note: `Autorizado por ${params.actor || 'Operador'} antes do disparo via Bridge`,
-      recorded_at: now,
-      recorded_by: params.actor || 'Operador',
+  bridgeOutboundSendLocks.add(dedupLockKey);
+  try {
+    const defaultSendIdemKey = crypto
+      .createHash('sha256')
+      .update(
+        `${params.companyId}:${targetBridgeId}:${normalizedPhone}:${msgType}:${cleanText}:${Math.floor(Date.now() / COMMAND_DEDUP_WINDOW_MS)}`,
+      )
+      .digest('hex')
+      .slice(0, 32);
+
+    const cmdRes = await dispatchBridgeCommand(
+      {
+        companyId: params.companyId,
+        bridgeId: targetBridgeId,
+        action: 'send_message',
+        conversationId: targetConvId,
+        messageId: msgId,
+        idempotencyKey: params.idempotencyKey || defaultSendIdemKey,
+        actor: params.actor || (params.senderType === 'ai_agent' ? 'Agente IA' : 'Operador'),
+        payload: {
+          to: normalizedPhone.includes('@') ? normalizedPhone : `${normalizedPhone}@s.whatsapp.net`,
+          jid: normalizedPhone.includes('@') ? normalizedPhone : `${normalizedPhone}@s.whatsapp.net`,
+          number: normalizedPhone,
+          phone: normalizedPhone,
+          text: cleanText,
+          messageType: msgType,
+          sendImmediate: true,
+          markOnline: true,
+          resolveJid: true,
+          keepAlive: true,
+          ...(params.mediaUrl ? { mediaUrl: params.mediaUrl } : {}),
+          ...(params.templateName ? { templateName: params.templateName } : {}),
+          conversationId: targetConvId,
+          localMessageId: msgId,
+        },
+      },
+      fetchImpl,
+    );
+
+    if (cmdRes.duplicate) {
+      return {
+        ok: false,
+        statusCode: 409,
+        command: cmdRes.command,
+        conversation: conv,
+        delivery_status: 'bloqueada',
+        error: cmdRes.error || 'Envio duplicado evitado.',
+      };
+    }
+
+    // Só agora persiste contato, autorização e nova conversa (zero conversas fantasma)
+    const resolvedContact = findOrCreateWhatsAppContact({
+      companyId: params.companyId,
+      phone: normalizedPhone,
+      displayName: contactRecord?.display_name || leadRecord?.company_name,
+      leadId: leadRecord?.id || null,
     });
-  }
 
-  if (!conv) {
-    conv = {
-      id: targetConvId,
+    if (willAuthorizeNow && leadRecord && leadRecord.consent_status !== 'autorizado') {
+      leadRecord.consent_status = 'autorizado';
+      leadRecord.consent_origin = 'Autorização confirmada no envio direto WhatsApp';
+      leadRecord.consent_date = now;
+      leadRecord.updated_at = now;
+      db.consents.unshift({
+        id: `cns-${crypto.randomUUID().slice(0, 8)}`,
+        lead_id: leadRecord.id,
+        channel: 'whatsapp',
+        status: 'autorizado',
+        origin: 'Painel WhatsApp (Bridge)',
+        evidence_note: `Autorizado por ${params.actor || 'Operador'} antes do disparo via Bridge`,
+        recorded_at: now,
+        recorded_by: params.actor || 'Operador',
+      });
+    }
+
+    if (!conv) {
+      conv = {
+        id: targetConvId,
+        company_id: params.companyId,
+        connection_id: null,
+        contact_id: resolvedContact.contact.id,
+        bridge_id: targetBridgeId,
+        lead_id: leadRecord?.id || '',
+        lead_name: leadRecord?.company_name || resolvedContact.contact.display_name || `+${normalizedPhone}`,
+        niche: leadRecord?.niche || 'Atendimento direto',
+        city: leadRecord?.city || '',
+        whatsapp: normalizedPhone,
+        status: params.senderType === 'human' ? 'humano' : 'ia_ativa',
+        consent_status: 'autorizado',
+        agent_enabled: params.senderType === 'ai_agent',
+        auto_messages_paused: false,
+        sales_stage: 'Primeiro atendimento',
+        window_expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+        last_message_preview: '',
+        last_message_at: null,
+        unread_count: 0,
+        updated_at: now,
+      };
+      db.conversations.unshift(conv);
+    } else if (willAuthorizeNow) {
+      conv.consent_status = 'autorizado';
+      if (conv.status === 'aguardando_autorizacao') {
+        conv.status = params.senderType === 'human' ? 'humano' : 'ia_ativa';
+      }
+    }
+
+    const deliveryStatus: Message['delivery_status'] = cmdRes.ok ? 'pendente' : 'falha';
+    const msg: Message = {
+      id: msgId,
+      conversation_id: conv.id,
       company_id: params.companyId,
-      connection_id: null,
-      contact_id: resolvedContact.contact.id,
-      bridge_id: targetBridgeId,
-      lead_id: leadRecord?.id || '',
-      lead_name: leadRecord?.company_name || resolvedContact.contact.display_name || `+${normalizedPhone}`,
-      niche: leadRecord?.niche || 'Atendimento direto',
-      city: leadRecord?.city || '',
-      whatsapp: normalizedPhone,
-      status: params.senderType === 'human' ? 'humano' : 'ia_ativa',
-      consent_status: 'autorizado',
-      agent_enabled: params.senderType === 'ai_agent',
-      auto_messages_paused: false,
-      sales_stage: 'Primeiro atendimento',
-      window_expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-      last_message_preview: '',
-      last_message_at: null,
-      unread_count: 0,
-      updated_at: now,
+      external_message_id: null,
+      command_id: cmdRes.command.command_id,
+      direction: 'outbound',
+      sender_type: params.senderType,
+      sender: targetBridgeId,
+      recipient: normalizedPhone,
+      message_type: normalizedMsgType,
+      media_url: params.mediaUrl || null,
+      body: cleanText,
+      template_name: params.templateName,
+      delivery_status: deliveryStatus,
+      error_reason: cmdRes.ok ? null : cmdRes.error || 'Falha ao despachar para o Bridge.',
+      sent_at: null,
+      created_at: now,
     };
-    db.conversations.unshift(conv);
-  } else if (willAuthorizeNow) {
-    conv.consent_status = 'autorizado';
-    if (conv.status === 'aguardando_autorizacao') {
-      conv.status = params.senderType === 'human' ? 'humano' : 'ia_ativa';
+
+    db.messages.push(msg);
+    if (leadRecord && !conv.lead_id) {
+      conv.lead_id = leadRecord.id;
+      if (!conv.lead_name || conv.lead_name.startsWith('+')) {
+        conv.lead_name = leadRecord.company_name;
+      }
+      if (!conv.niche || conv.niche === 'Atendimento WhatsApp' || conv.niche === 'Atendimento direto') {
+        conv.niche = leadRecord.niche || conv.niche;
+      }
+      if (!conv.city && leadRecord.city) conv.city = leadRecord.city;
     }
-  }
+    conv.bridge_id = targetBridgeId;
+    conv.contact_id = conv.contact_id || resolvedContact.contact.id;
+    conv.last_message_preview = cleanText;
+    conv.last_message_at = now;
+    conv.updated_at = now;
+    persistDb();
 
-  const deliveryStatus: Message['delivery_status'] = cmdRes.ok ? 'pendente' : 'falha';
-  const msg: Message = {
-    id: msgId,
-    conversation_id: conv.id,
-    company_id: params.companyId,
-    external_message_id: null,
-    command_id: cmdRes.command.command_id,
-    direction: 'outbound',
-    sender_type: params.senderType,
-    sender: targetBridgeId,
-    recipient: normalizedPhone,
-    message_type: msgType === 'template' ? 'text' : msgType,
-    media_url: params.mediaUrl || null,
-    body: cleanText,
-    template_name: params.templateName,
-    delivery_status: deliveryStatus,
-    error_reason: cmdRes.ok ? null : cmdRes.error || 'Falha ao despachar para o Bridge.',
-    sent_at: null,
-    created_at: now,
-  };
-
-  db.messages.push(msg);
-  if (leadRecord && !conv.lead_id) {
-    conv.lead_id = leadRecord.id;
-    if (!conv.lead_name || conv.lead_name.startsWith('+')) {
-      conv.lead_name = leadRecord.company_name;
+    await persistContactToSupabase(resolvedContact.contact);
+    const convSaved = await persistConversationToSupabase(conv);
+    if (!convSaved) {
+      await persistConversationToSupabase(conv);
     }
-    if (!conv.niche || conv.niche === 'Atendimento WhatsApp' || conv.niche === 'Atendimento direto') {
-      conv.niche = leadRecord.niche || conv.niche;
-    }
-    if (!conv.city && leadRecord.city) conv.city = leadRecord.city;
-  }
-  conv.bridge_id = targetBridgeId;
-  conv.contact_id = conv.contact_id || resolvedContact.contact.id;
-  conv.last_message_preview = cleanText;
-  conv.last_message_at = now;
-  conv.updated_at = now;
-  persistDb();
+    await persistMessageToSupabase(msg);
+    await persistCommandToSupabase(cmdRes.command);
+    invalidateWhatsAppInboxCache(params.companyId);
 
-  await persistContactToSupabase(resolvedContact.contact);
-  const convSaved = await persistConversationToSupabase(conv);
-  if (!convSaved) {
-    await persistConversationToSupabase(conv);
+    return {
+      ok: cmdRes.ok,
+      statusCode: cmdRes.ok ? 201 : 502,
+      message: msg,
+      conversation: conv,
+      command: cmdRes.command,
+      delivery_status: deliveryStatus,
+      error: cmdRes.ok ? undefined : cmdRes.error,
+    };
+  } finally {
+    bridgeOutboundSendLocks.delete(dedupLockKey);
   }
-  await persistMessageToSupabase(msg);
-  await persistCommandToSupabase(cmdRes.command);
-  invalidateWhatsAppInboxCache(params.companyId);
-
-  return {
-    ok: cmdRes.ok,
-    statusCode: cmdRes.ok ? 201 : 502,
-    message: msg,
-    conversation: conv,
-    command: cmdRes.command,
-    delivery_status: deliveryStatus,
-    error: cmdRes.ok ? undefined : cmdRes.error,
-  };
 }
 
 export interface BridgeWebhookAuthResult {

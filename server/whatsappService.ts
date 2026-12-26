@@ -26,6 +26,7 @@ const OPT_OUT_REGEX = /\b(sair|parar|cancelar|nao quero|não quero|opt[\s-]?out|
 
 // Controle de concorrência por conversa para evitar respostas simultâneas duplicadas
 const conversationLocks = new Set<string>();
+const outboundSendLocks = new Set<string>();
 const reconnectBackoffUntil = new Map<string, number>();
 let keepaliveTimer: NodeJS.Timeout | null = null;
 
@@ -666,9 +667,17 @@ export async function sendWhatsAppMessage(
     getEnvBackedConnection(params.companyId);
 
   const onlineBridge = getActiveOnlineBridge(params.companyId, conv.bridge_id || undefined);
+  const { baseUrl, apiKey, instanceName } = getEffectiveConnConfig(matchedConn);
+  const localBaileysReady = Boolean(
+    matchedConn?.connection_mode === 'baileys' && isBaileysSocketConnected(matchedConn.id),
+  );
+  const evolutionReady = Boolean(
+    matchedConn?.connection_mode === 'evolution_api' && baseUrl && apiKey && instanceName,
+  );
   const preferBridge =
-    (onlineBridge && onlineBridge.status === 'online' && !(matchedConn?.connection_mode === 'baileys' && isBaileysSocketConnected(matchedConn.id))) ||
-    (Boolean(conv.bridge_id) && getAblyBridgeEnvConfig().ablyConfigured);
+    !localBaileysReady &&
+    ((onlineBridge && onlineBridge.status === 'online') ||
+      (!evolutionReady && Boolean(conv.bridge_id) && getAblyBridgeEnvConfig().ablyConfigured));
 
   if (preferBridge) {
     const bridgeRes = await sendMessageViaBridge(
@@ -695,105 +704,144 @@ export async function sendWhatsAppMessage(
     };
   }
 
-  const { baseUrl, apiKey, instanceName } = getEffectiveConnConfig(matchedConn);
-  const toPhone = normalizeBrazilianPhone(conv.whatsapp);
+  const normalizedMsgType = msgType === 'template' ? 'text' : msgType;
+  const cleanBody = params.body.trim();
+  const outboundLockKey = `${params.companyId}:${conv.id}:${normalizedMsgType}:${cleanBody}`;
 
-  let deliveryStatus: Message['delivery_status'] = 'pendente';
-  let externalId: string | null = null;
-  let errorReason: string | null = null;
-
-  if (matchedConn?.connection_mode === 'baileys' && toPhone) {
-    const baileysRes = await sendBaileysMessage(
-      matchedConn,
-      toPhone,
-      msgType,
-      params.body,
-      params.mediaUrl,
-    );
-    externalId = baileysRes.externalId;
-    deliveryStatus = baileysRes.deliveryStatus;
-    errorReason = baileysRes.error || null;
-  } else if (baseUrl && apiKey && instanceName && toPhone) {
-    try {
-      const endpoint =
-        msgType === 'image' || msgType === 'document'
-          ? `${baseUrl}/message/sendMedia/${encodeURIComponent(instanceName)}`
-          : `${baseUrl}/message/sendText/${encodeURIComponent(instanceName)}`;
-
-      const payload =
-        msgType === 'image' || msgType === 'document'
-          ? {
-              number: toPhone,
-              mediatype: msgType,
-              media: params.mediaUrl,
-              caption: params.body.slice(0, 1024),
-            }
-          : {
-              number: toPhone,
-              text: params.body,
-              linkPreview: msgType === 'link',
-            };
-
-      const resp = await fetchImpl(endpoint, {
-        method: 'POST',
-        headers: buildEvolutionHeaders(apiKey),
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(15_000),
-      });
-
-      if (resp.ok) {
-        const data = (await resp.json().catch(() => ({}))) as { key?: { id?: string }; id?: string };
-        externalId = data.key?.id || data.id || null;
-        deliveryStatus = 'enviada';
-      } else {
-        const errText = await resp.text().catch(() => '');
-        deliveryStatus = 'falha';
-        errorReason = `Evolution API HTTP ${resp.status}: ${errText.slice(0, 200)}`;
-      }
-    } catch (err: unknown) {
-      deliveryStatus = 'falha';
-      errorReason = err instanceof Error ? err.message : 'Falha de conexão com a Evolution API.';
-    }
-  } else {
-    deliveryStatus = 'pendente';
-    errorReason =
-      'Conecte uma instância WhatsApp (Baileys ou Evolution API) via QR Code; mensagem registrada internamente.';
+  if (outboundSendLocks.has(outboundLockKey)) {
+    return {
+      ok: false,
+      delivery_status: 'bloqueada',
+      external_api_sent: false,
+      error: 'Envio duplicado evitado: esta mensagem já está sendo enviada.',
+      statusCode: 409,
+    };
   }
 
-  const now = new Date().toISOString();
-  const msg: Message = {
-    id: `msg-${crypto.randomUUID().slice(0, 8)}`,
-    conversation_id: conv.id,
-    company_id: params.companyId,
-    external_message_id: externalId,
-    direction: 'outbound',
-    sender_type: params.senderType,
-    message_type: msgType === 'template' ? 'text' : msgType,
-    media_url: params.mediaUrl || null,
-    body: params.body,
-    template_name: params.templateName,
-    delivery_status: deliveryStatus,
-    error_reason: errorReason,
-    created_at: now,
-  };
+  const recentDupMsg = db.messages.find(
+    (m) =>
+      isSameConversationId(m.conversation_id, conv.id) &&
+      m.direction === 'outbound' &&
+      m.delivery_status !== 'bloqueada' &&
+      m.delivery_status !== 'falha' &&
+      m.message_type === normalizedMsgType &&
+      m.body.trim() === cleanBody &&
+      Math.abs(Date.now() - (Date.parse(m.created_at) || 0)) < 15_000,
+  );
+  if (recentDupMsg) {
+    return {
+      ok: false,
+      delivery_status: 'bloqueada',
+      external_api_sent: false,
+      error: 'Envio duplicado evitado: aguarde alguns segundos antes de reenviar exatamente o mesmo texto.',
+      statusCode: 409,
+    };
+  }
 
-  db.messages.push(msg);
-  conv.last_message_preview = params.body;
-  conv.last_message_at = now;
-  conv.updated_at = now;
-  persistDb();
-  await persistConversationToSupabase(conv);
-  await persistMessageToSupabase(msg);
-  invalidateWhatsAppInboxCache(params.companyId);
+  outboundSendLocks.add(outboundLockKey);
+  try {
+    const toPhone = normalizeBrazilianPhone(conv.whatsapp);
 
-  return {
-    ok: deliveryStatus !== 'falha',
-    message: msg,
-    conversation: conv,
-    delivery_status: deliveryStatus,
-    external_api_sent: deliveryStatus === 'enviada',
-    error: errorReason || undefined,
-  };
+    let deliveryStatus: Message['delivery_status'] = 'pendente';
+    let externalId: string | null = null;
+    let errorReason: string | null = null;
+
+    if (matchedConn?.connection_mode === 'baileys' && toPhone) {
+      const baileysRes = await sendBaileysMessage(
+        matchedConn,
+        toPhone,
+        msgType,
+        params.body,
+        params.mediaUrl,
+      );
+      externalId = baileysRes.externalId;
+      deliveryStatus = baileysRes.deliveryStatus;
+      errorReason = baileysRes.error || null;
+    } else if (baseUrl && apiKey && instanceName && toPhone) {
+      try {
+        const endpoint =
+          msgType === 'image' || msgType === 'document'
+            ? `${baseUrl}/message/sendMedia/${encodeURIComponent(instanceName)}`
+            : `${baseUrl}/message/sendText/${encodeURIComponent(instanceName)}`;
+
+        const payload =
+          msgType === 'image' || msgType === 'document'
+            ? {
+                number: toPhone,
+                mediatype: msgType,
+                media: params.mediaUrl,
+                caption: params.body.slice(0, 1024),
+              }
+            : {
+                number: toPhone,
+                text: params.body,
+                delay: 0,
+                linkPreview: msgType === 'link',
+              };
+
+        const resp = await fetchImpl(endpoint, {
+          method: 'POST',
+          headers: buildEvolutionHeaders(apiKey),
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(15_000),
+        });
+
+        if (resp.ok) {
+          const data = (await resp.json().catch(() => ({}))) as { key?: { id?: string }; id?: string };
+          externalId = data.key?.id || data.id || null;
+          deliveryStatus = 'enviada';
+        } else {
+          const errText = await resp.text().catch(() => '');
+          deliveryStatus = 'falha';
+          errorReason = `Evolution API HTTP ${resp.status}: ${errText.slice(0, 200)}`;
+        }
+      } catch (err: unknown) {
+        deliveryStatus = 'falha';
+        errorReason = err instanceof Error ? err.message : 'Falha de conexão com a Evolution API.';
+      }
+    } else {
+      deliveryStatus = 'pendente';
+      errorReason =
+        'Conecte uma instância WhatsApp (Baileys ou Evolution API) via QR Code; mensagem registrada internamente.';
+    }
+
+    const now = new Date().toISOString();
+    const msg: Message = {
+      id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+      conversation_id: conv.id,
+      company_id: params.companyId,
+      external_message_id: externalId,
+      direction: 'outbound',
+      sender_type: params.senderType,
+      message_type: normalizedMsgType,
+      media_url: params.mediaUrl || null,
+      body: params.body,
+      template_name: params.templateName,
+      delivery_status: deliveryStatus,
+      error_reason: errorReason,
+      created_at: now,
+    };
+
+    db.messages.push(msg);
+    conv.last_message_preview = params.body;
+    conv.last_message_at = now;
+    conv.updated_at = now;
+    persistDb();
+    await persistConversationToSupabase(conv);
+    await persistMessageToSupabase(msg);
+    invalidateWhatsAppInboxCache(params.companyId);
+
+    return {
+      ok: deliveryStatus !== 'falha',
+      message: msg,
+      conversation: conv,
+      delivery_status: deliveryStatus,
+      external_api_sent: deliveryStatus === 'enviada',
+      error: errorReason || undefined,
+    };
+  } finally {
+    outboundSendLocks.delete(outboundLockKey);
+  }
 }
 
 interface EvolutionWebhookPayload {

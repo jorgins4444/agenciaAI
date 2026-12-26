@@ -148,6 +148,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
   const skipNextThreadLoadIdRef = useRef<string | null>(null);
   const listReqSeqRef = useRef(0);
   const threadReqSeqRef = useRef(0);
+  const sendingRef = useRef(false);
+  const sendingDirectRef = useRef(false);
 
   const rememberLocalConversation = (conv: Conversation) => {
     recentLocalConversationsRef.current[conv.id] = {
@@ -172,35 +174,93 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
     return Array.from(map.values()).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   };
 
+  const DELIVERY_RANK: Record<string, number> = {
+    pendente: 1,
+    enviada: 2,
+    entregue: 3,
+    lida: 4,
+    bloqueada: 5,
+    falha: 5,
+  };
+
+  const isSameLogicalMessage = (a: Message, b: Message): boolean => {
+    if (a.id === b.id) return true;
+    if (a.command_id && b.command_id && a.command_id === b.command_id) return true;
+    if (a.external_message_id && b.external_message_id && a.external_message_id === b.external_message_id) {
+      return true;
+    }
+    // Deduplica cópia local (id "msg-...") vs linha persistida no Supabase (id UUID) quando command_id não está presente
+    if (
+      a.direction === 'outbound' &&
+      b.direction === 'outbound' &&
+      a.sender_type === b.sender_type &&
+      a.body.trim() === b.body.trim() &&
+      (a.media_url || null) === (b.media_url || null)
+    ) {
+      const ta = Date.parse(a.created_at);
+      const tb = Date.parse(b.created_at);
+      if (Number.isFinite(ta) && Number.isFinite(tb) && Math.abs(ta - tb) <= 20_000) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const mergeMessagePair = (existing: Message, incoming: Message): Message => {
+    const existingRank = DELIVERY_RANK[existing.delivery_status] || 0;
+    const incomingRank = DELIVERY_RANK[incoming.delivery_status] || 0;
+    const preferred = incomingRank >= existingRank ? incoming : existing;
+    const secondary = preferred === incoming ? existing : incoming;
+    return {
+      ...secondary,
+      ...preferred,
+      command_id: preferred.command_id || secondary.command_id || null,
+      external_message_id: preferred.external_message_id || secondary.external_message_id || null,
+      sent_at: preferred.sent_at || secondary.sent_at || null,
+      received_at: preferred.received_at || secondary.received_at || null,
+      error_reason:
+        preferred.delivery_status === 'falha' || preferred.delivery_status === 'bloqueada'
+          ? preferred.error_reason || secondary.error_reason || null
+          : preferred.error_reason ?? null,
+    };
+  };
+
   const upsertMessageInList = (prev: Message[], msg: Message): Message[] => {
-    const idx = prev.findIndex(
-      (m) =>
-        m.id === msg.id ||
-        (msg.command_id && m.command_id === msg.command_id) ||
-        (msg.external_message_id && m.external_message_id === msg.external_message_id),
-    );
-    const next = idx === -1 ? [...prev, msg] : prev.map((m, i) => (i === idx ? msg : m));
+    const idx = prev.findIndex((m) => isSameLogicalMessage(m, msg));
+    const next =
+      idx === -1
+        ? [...prev, msg]
+        : prev.map((m, i) => (i === idx ? mergeMessagePair(m, msg) : m));
     return next.sort((a, b) => a.created_at.localeCompare(b.created_at));
   };
 
   const rememberLocalMessage = (convId: string, msg: Message) => {
     const current = recentLocalMessagesRef.current[convId] || [];
     const filtered = current.filter(
-      (entry) => entry.message.id !== msg.id && Date.now() - entry.savedAt < 30_000,
+      (entry) => !isSameLogicalMessage(entry.message, msg) && Date.now() - entry.savedAt < 30_000,
     );
     recentLocalMessagesRef.current[convId] = [...filtered, { message: msg, savedAt: Date.now() }];
   };
 
   const mergeWithRecentLocalMessages = (convId: string, incoming: Message[]): Message[] => {
     const now = Date.now();
-    const recent = (recentLocalMessagesRef.current[convId] || []).filter(
-      (entry) => now - entry.savedAt < 30_000,
-    );
-    recentLocalMessagesRef.current[convId] = recent;
-    let merged = [...incoming];
-    for (const entry of recent) {
+    // Primeiro deduplica a própria lista vinda do servidor
+    let merged: Message[] = [];
+    for (const item of incoming) {
+      merged = upsertMessageInList(merged, item);
+    }
+    const stillPending: { message: Message; savedAt: number }[] = [];
+    for (const entry of recentLocalMessagesRef.current[convId] || []) {
+      if (now - entry.savedAt >= 30_000) continue;
+      if (merged.some((m) => isSameLogicalMessage(m, entry.message))) {
+        // Já existe na resposta do servidor: mescla metadados sem reter cópia local duplicada
+        merged = upsertMessageInList(merged, entry.message);
+        continue;
+      }
+      stillPending.push(entry);
       merged = upsertMessageInList(merged, entry.message);
     }
+    recentLocalMessagesRef.current[convId] = stillPending;
     return merged.sort((a, b) => a.created_at.localeCompare(b.created_at));
   };
 
@@ -584,7 +644,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeId || !draft.trim()) return;
+    if (!activeId || !draft.trim() || sendingRef.current) return;
+    sendingRef.current = true;
     setError(null);
     setFeedback(null);
     setSending(true);
@@ -648,6 +709,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Envio bloqueado pelas regras de conformidade.');
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
@@ -750,6 +812,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
       setError('Selecione um contato cadastrado no ERP.');
       return;
     }
+    if (sendingDirectRef.current) return;
+    sendingDirectRef.current = true;
     setError(null);
     setFeedback(null);
     setSendingDirect(true);
@@ -829,6 +893,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({ mode, onNa
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Falha ao iniciar conversa ou enviar mensagem.');
     } finally {
+      sendingDirectRef.current = false;
       setSendingDirect(false);
     }
   };

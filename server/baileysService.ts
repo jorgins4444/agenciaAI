@@ -5,6 +5,7 @@ import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
+  type proto,
   type WASocket,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
@@ -17,15 +18,52 @@ const SESSIONS_ROOT = process.env.VERCEL
   ? path.join(os.tmpdir(), '.data', 'baileys_sessions')
   : path.resolve(process.cwd(), '.data', 'baileys_sessions');
 const logger = pino({ level: 'silent' });
+const MAX_CACHED_MESSAGES = 300;
+const PRESENCE_KEEPALIVE_MS = 25_000;
 
 interface BaileysEntry {
   sock: WASocket;
   starting: boolean;
   explicitLogout: boolean;
   reconnectTimer: NodeJS.Timeout | null;
+  presenceTimer: NodeJS.Timeout | null;
+  messageCache: Map<string, proto.IMessage>;
 }
 
 const activeSockets = new Map<string, BaileysEntry>();
+
+function cacheBaileysMessage(entry: BaileysEntry, id?: string | null, msg?: proto.IMessage | null): void {
+  if (!id || !msg) return;
+  if (entry.messageCache.size >= MAX_CACHED_MESSAGES) {
+    const oldestKey = entry.messageCache.keys().next().value;
+    if (oldestKey) entry.messageCache.delete(oldestKey);
+  }
+  entry.messageCache.set(id, msg);
+}
+
+function stopPresenceKeepalive(entry: BaileysEntry | undefined): void {
+  if (entry?.presenceTimer) {
+    clearInterval(entry.presenceTimer);
+    entry.presenceTimer = null;
+  }
+}
+
+function startPresenceKeepalive(entry: BaileysEntry, conn: WhatsAppConnection): void {
+  stopPresenceKeepalive(entry);
+  if (conn.always_online === false) return;
+  // Mantém a presença ativa no servidor WhatsApp para evitar que envios aguardem o celular abrir
+  void entry.sock.sendPresenceUpdate('available').catch(() => {});
+  const timer = setInterval(() => {
+    const current = findConnectionById(conn.id);
+    if (!current || current.session_state !== 'open' || current.always_online === false) {
+      stopPresenceKeepalive(entry);
+      return;
+    }
+    void entry.sock.sendPresenceUpdate('available').catch(() => {});
+  }, PRESENCE_KEEPALIVE_MS);
+  if (typeof timer.unref === 'function') timer.unref();
+  entry.presenceTimer = timer;
+}
 let inboundHandler: ((payload: unknown) => Promise<unknown>) | null = null;
 
 export function registerBaileysInboundHandler(
@@ -115,6 +153,7 @@ export async function startBaileysSession(
   }
   if (existing) {
     cancelReconnectTimer(conn.id);
+    stopPresenceKeepalive(existing);
     try {
       existing.sock.end(undefined);
     } catch {
@@ -136,16 +175,28 @@ export async function startBaileysSession(
     // fallback para versão padrão empacotada no Baileys
   }
 
+  const messageCache = new Map<string, proto.IMessage>();
+
   const sock = makeWASocket({
     ...(version ? { version } : {}),
     auth: state,
     logger,
     browser: ['Agência Digital IA', 'Chrome', '1.0.0'],
-    markOnlineOnConnect: conn.always_online,
+    markOnlineOnConnect: conn.always_online !== false,
     syncFullHistory: false,
     generateHighQualityLinkPreview: true,
     printQRInTerminal: false,
-    keepAliveIntervalMs: Math.max(15_000, Math.min(60_000, (conn.keepalive_interval_sec || 45) * 1000)),
+    emitOwnEvents: false,
+    fireInitQueries: true,
+    connectTimeoutMs: 60_000,
+    defaultQueryTimeoutMs: 60_000,
+    retryRequestDelayMs: 250,
+    keepAliveIntervalMs: Math.max(15_000, Math.min(25_000, (conn.keepalive_interval_sec || 20) * 1000)),
+    // Cache de mensagens permite responder pedidos de reenvio Signal sem depender do celular estar aberto
+    getMessage: async (key) => {
+      if (!key?.id) return undefined;
+      return messageCache.get(key.id);
+    },
   });
 
   const entry: BaileysEntry = {
@@ -153,6 +204,8 @@ export async function startBaileysSession(
     starting: true,
     explicitLogout: false,
     reconnectTimer: null,
+    presenceTimer: null,
+    messageCache,
   };
   activeSockets.set(conn.id, entry);
 
@@ -220,6 +273,7 @@ export async function startBaileysSession(
         if (rawPhone) current.phone_number = rawPhone;
       }
       persistDb();
+      startPresenceKeepalive(entry, current);
       logActivity(
         'whatsapp',
         current.id,
@@ -236,6 +290,7 @@ export async function startBaileysSession(
 
     if (update.connection === 'close') {
       entry.starting = false;
+      stopPresenceKeepalive(entry);
       current.session_state = 'close';
       const statusCode = (
         update.lastDisconnect?.error as { output?: { statusCode?: number } } | undefined
@@ -277,6 +332,9 @@ export async function startBaileysSession(
   sock.ev.on('messages.upsert', async (upsert) => {
     if (upsert.type !== 'notify' || !inboundHandler) return;
     for (const m of upsert.messages || []) {
+      if (m.key?.id && m.message) {
+        cacheBaileysMessage(entry, m.key.id, m.message);
+      }
       if (!m.key || m.key.fromMe) continue;
       const remoteJid = m.key.remoteJid || '';
       if (!remoteJid || remoteJid.includes('@g.us') || remoteJid.includes('status@broadcast')) continue;
@@ -444,6 +502,7 @@ export async function logoutBaileysSession(
   if (entry) {
     entry.explicitLogout = true;
     cancelReconnectTimer(conn.id);
+    stopPresenceKeepalive(entry);
     try {
       await entry.sock.logout();
     } catch {
@@ -465,6 +524,7 @@ export async function removeBaileysSession(conn: WhatsAppConnection): Promise<vo
   if (entry) {
     entry.explicitLogout = true;
     cancelReconnectTimer(conn.id);
+    stopPresenceKeepalive(entry);
     try {
       entry.sock.end(undefined);
     } catch {
@@ -496,9 +556,28 @@ export async function sendBaileysMessage(
   if (!digits) {
     return { ok: false, externalId: null, deliveryStatus: 'falha', error: 'Telefone inválido.' };
   }
-  const jid = `${digits}@s.whatsapp.net`;
+
+  // Resolve o JID canônico real no WhatsApp (corrige 8/9 dígitos BR e evita travar esperando o celular)
+  let jid = `${digits}@s.whatsapp.net`;
+  try {
+    const check = await entry.sock.onWhatsApp(digits);
+    const match = Array.isArray(check) ? check.find((r) => r?.exists && r?.jid) : undefined;
+    if (match?.jid) {
+      jid = match.jid;
+    } else if (digits.startsWith('55') && digits.length === 13 && digits[4] === '9') {
+      const withoutNine = digits.slice(0, 4) + digits.slice(5);
+      const retryCheck = await entry.sock.onWhatsApp(withoutNine);
+      const retryMatch = Array.isArray(retryCheck) ? retryCheck.find((r) => r?.exists && r?.jid) : undefined;
+      if (retryMatch?.jid) jid = retryMatch.jid;
+    }
+  } catch {
+    // Mantém JID normalizado se a verificação temporariamente falhar
+  }
 
   try {
+    if (conn.always_online !== false) {
+      void entry.sock.sendPresenceUpdate('available').catch(() => {});
+    }
     let sent;
     if (msgType === 'image' && mediaUrl) {
       sent = await entry.sock.sendMessage(jid, { image: { url: mediaUrl }, caption: body.slice(0, 1024) });
@@ -511,6 +590,9 @@ export async function sendBaileysMessage(
       });
     } else {
       sent = await entry.sock.sendMessage(jid, { text: body });
+    }
+    if (sent?.key?.id && sent?.message) {
+      cacheBaileysMessage(entry, sent.key.id, sent.message);
     }
     return {
       ok: true,
