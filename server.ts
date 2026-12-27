@@ -2668,6 +2668,32 @@ app.patch('/api/ai/providers/:id', requireAuth, (req: AuthRequest, res) => {
   });
 });
 
+app.patch('/api/ai/team/agents/:slug', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+  const schema = z.object({
+    enabled: z.boolean(),
+  });
+  const parsed = schema.safeParse(req.body);
+  const slug = String(req.params.slug);
+  if (!parsed.success || !['jorge-prospeccao', 'jorge-silva-comercial', 'jorge-cardoso-programador'].includes(slug)) {
+    safeError(res, 400, 'Agente ou estado de ativação inválido.');
+    return;
+  }
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const db = loadDb();
+  const teamAgent = (db.ai_team_agents || []).find((item) => item.company_id === companyId && item.slug === slug);
+  if (!teamAgent) {
+    safeError(res, 404, 'Agente especializado não encontrado.');
+    return;
+  }
+  teamAgent.enabled = parsed.data.enabled;
+  teamAgent.updated_at = new Date().toISOString();
+  persistDb();
+  logActivity('ai_team_agent', teamAgent.id, parsed.data.enabled ? 'ativacao' : 'pausa',
+    `${teamAgent.display_name} ${parsed.data.enabled ? 'ativado' : 'pausado'}.`,
+    req.user?.full_name || 'Administrador');
+  res.json({ agent: teamAgent });
+});
+
 app.patch('/api/ai/agent', requireAuth, (req: AuthRequest, res) => {
   const schema = z.object({
     name: z.string().trim().min(2).max(80).optional(),
