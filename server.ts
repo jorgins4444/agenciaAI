@@ -2758,11 +2758,10 @@ app.patch('/api/ai/agent', requireAuth, (req: AuthRequest, res) => {
   res.json({ agent: db.ai_agent });
 });
 
-app.patch('/api/ai/schedules/:id', requireAuth, (req: AuthRequest, res) => {
+app.patch('/api/ai/schedules/:id', requireAuth, async (req: AuthRequest, res) => {
   const schema = z.object({
     enabled: z.boolean().optional(),
-    run_hour: z.string().regex(/^\d{2}:\d{2}$/).optional(),
-    days_of_week: z.array(z.string().min(2).max(5)).optional(),
+    days_of_week: z.array(z.enum(['seg', 'ter', 'qua', 'qui', 'sex', 'sab', 'dom'])).min(1).optional(),
     cities: z.array(z.string().trim().min(2).max(80)).optional(),
     niches: z.array(z.string().trim().min(2).max(80)).optional(),
     lead_limit: z.number().int().min(1).max(200).optional(),
@@ -2772,24 +2771,31 @@ app.patch('/api/ai/schedules/:id', requireAuth, (req: AuthRequest, res) => {
     auto_pause_on_error: z.boolean().optional(),
   });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    safeError(res, 400, 'Parâmetros de agendamento inválidos.');
-    return;
-  }
+  if (!parsed.success) { safeError(res, 400, 'Parâmetros inválidos. Selecione ao menos um dia e use horário cheio (ex.: 09:00).'); return; }
   const db = loadDb();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
   const sched = (db.ai_agent_schedules || []).find((s) => s.id === req.params.id && s.company_id === companyId);
-  if (!sched) {
-    safeError(res, 404, 'Agendamento não encontrado.');
-    return;
-  }
-  Object.assign(sched, parsed.data);
-  if (parsed.data.run_hour) {
-    const [hh, mm] = parsed.data.run_hour.split(':');
-    sched.cron_expression = `${Number(mm)} ${Number(hh)} * * 1-5`;
-  }
-  persistDb();
-  res.json({ schedule: sched });
+  if (!sched) { safeError(res, 404, 'Agendamento não encontrado.'); return; }
+  const nextSchedule = { ...sched, ...parsed.data };
+  const dayNumbers: Record<string, string> = { dom: '0', seg: '1', ter: '2', qua: '3', qui: '4', sex: '5', sab: '6' };
+  const selectedDays = (nextSchedule.days_of_week || []).map((day) => dayNumbers[day]).filter(Boolean);
+  if (selectedDays.length === 0) { safeError(res, 400, 'Selecione ao menos um dia de execução.'); return; }
+  const [hour] = nextSchedule.run_hour.split(':');
+  nextSchedule.cron_expression = `0 ${Number(hour)} * * ${selectedDays.join(',')}`;
+  try {
+    if (sched.worker_service === 'prospecting' && isSupabaseMode()) {
+      const persisted = await loadProspectingConfigFromSupabase(companyId);
+      const sb = getSupabaseAdmin();
+      if (!sb) throw new Error('Cliente administrativo do Supabase indisponível.');
+      const { data, error } = await sb.from('ai_agent_schedules')
+        .update({ ...parsed.data, cron_expression: nextSchedule.cron_expression, updated_at: new Date().toISOString() })
+        .eq('company_id', persisted.companyId).eq('worker_service', 'prospecting').select('*').single();
+      if (error || !data) throw new Error(`Falha ao salvar a programação no Supabase: ${error?.message || 'agendamento não encontrado'}`);
+      Object.assign(sched, data);
+    } else { Object.assign(sched, nextSchedule); }
+    persistDb();
+    res.json({ schedule: sched });
+  } catch (err: unknown) { safeError(res, 503, err instanceof Error ? err.message : 'Não foi possível salvar a programação.'); }
 });
 
 app.post('/api/ai/execute', requireAuth, async (req: AuthRequest, res) => {
@@ -2894,15 +2900,20 @@ app.get('/api/cron/prospecting', async (req: AuthRequest, res) => {
     // O cron sempre consulta o estado persistido; não confia no snapshot efêmero da instância.
     const config = await loadProspectingConfigFromSupabase(DEFAULT_COMPANY_ID);
     if (!config.agent.enabled || !config.schedule.enabled) {
-      res.json({
-        worker: 'prospecting',
-        status: 'pausado',
-        summary: 'Jorge — Prospecção está pausado na configuração persistida do Supabase.',
-        details: { agent_enabled: config.agent.enabled, schedule_enabled: config.schedule.enabled },
-      });
+      res.json({ worker: 'prospecting', status: 'pausado', summary: 'Jorge — Prospecção está pausado na configuração persistida do Supabase.', details: { agent_enabled: config.agent.enabled, schedule_enabled: config.schedule.enabled } });
       return;
     }
-    const result = await runWorkerCycle('prospecting', config.companyId, 'Cloud Scheduler', 'auto');
+    const schedule = config.schedule;
+    const parts = new Intl.DateTimeFormat('en-US', { timeZone: schedule.timezone || 'America/Sao_Paulo', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date());
+    const local = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+    const weekdayMap: Record<string, string> = { Mon: 'seg', Tue: 'ter', Wed: 'qua', Thu: 'qui', Fri: 'sex', Sat: 'sab', Sun: 'dom' };
+    const localDay = weekdayMap[local.weekday] || '';
+    const scheduledHour = String(schedule.run_hour || '09:00').slice(0, 2);
+    if (!localDay || !(schedule.days_of_week || []).includes(localDay) || local.hour !== scheduledHour) {
+      res.json({ worker: 'prospecting', status: 'fora_do_horario', summary: `Sem execução: programação definida para ${(schedule.days_of_week || []).join(', ')} às ${schedule.run_hour} (${schedule.timezone}).`, details: { local_day: localDay, local_hour: local.hour } });
+      return;
+    }
+    const result = await runWorkerCycle('prospecting', config.companyId, 'Vercel Cron', 'auto');
     res.json({ ...result, config_source: isSupabaseMode() ? 'supabase' : 'local' });
   } catch (err: unknown) {
     safeError(res, 503, err instanceof Error ? err.message : 'Falha ao carregar a configuração persistida da prospecção.');
