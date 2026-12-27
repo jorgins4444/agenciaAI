@@ -5,6 +5,94 @@ import { okContent, errContent } from '../server.js';
 
 export function registerSalesTools(server: McpServer): void {
   server.tool(
+    'media_upload',
+    'Envia uma imagem ou documento para a Biblioteca de Mídia do ERP e retorna URL hospedada para reutilização e WhatsApp. Base64 sem prefixo data URI.',
+    {
+      file_name: z.string().min(1).max(180),
+      mime_type: z.enum(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf', 'video/mp4']),
+      file_base64: z.string().min(16).max(14_000_000),
+      title: z.string().max(180).optional(),
+      category: z.string().max(60).optional(),
+      tags: z.array(z.string().max(40)).max(20).optional(),
+      lead_id: z.string().optional(),
+      demo_id: z.string().optional(),
+      template_id: z.string().optional(),
+    },
+    async (args) => {
+      try { return okContent(await erpClient.uploadMedia(args)); }
+      catch (err) { return errContent(err); }
+    },
+  );
+
+  server.tool(
+    'media_list',
+    'Pesquisa arquivos disponíveis na Biblioteca de Mídia do ERP.',
+    { q: z.string().optional(), category: z.string().optional(), limit: z.number().int().min(1).max(100).optional() },
+    async (args) => {
+      try { return okContent(await erpClient.listMedia(args)); }
+      catch (err) { return errContent(err); }
+    },
+  );
+
+  server.tool(
+    'media_get',
+    'Obtém metadados e URL hospedada de uma mídia da biblioteca.',
+    { media_id: z.string().uuid() },
+    async ({ media_id }) => {
+      try { return okContent(await erpClient.getMedia(media_id)); }
+      catch (err) { return errContent(err); }
+    },
+  );
+
+  server.tool(
+    'media_attach_to_demo',
+    'Vincula uma mídia da biblioteca a um lead, demonstração ou template.',
+    {
+      media_id: z.string().uuid(),
+      lead_id: z.string().nullable().optional(),
+      demo_id: z.string().nullable().optional(),
+      template_id: z.string().nullable().optional(),
+    },
+    async ({ media_id, ...links }) => {
+      try { return okContent(await erpClient.attachMedia(media_id, links)); }
+      catch (err) { return errContent(err); }
+    },
+  );
+
+  server.tool(
+    'media_delete',
+    'Remove um arquivo da Biblioteca de Mídia (somente administradores).',
+    { media_id: z.string().uuid() },
+    async ({ media_id }) => {
+      try { return okContent(await erpClient.deleteMedia(media_id)); }
+      catch (err) { return errContent(err); }
+    },
+  );
+
+  server.tool(
+    'whatsapp_send_media',
+    'Envia uma mídia hospedada pela Biblioteca do ERP em uma conversa WhatsApp existente. Respeita os bloqueios de consentimento e opt-out do ERP.',
+    {
+      conversation_id: z.string().min(1),
+      media_url: z.string().url().refine((url) => url.startsWith('https://'), 'A URL precisa usar HTTPS.'),
+      media_kind: z.enum(['image', 'document']).default('image'),
+      caption: z.string().max(1000).optional(),
+      sender_type: z.enum(['human', 'ai_agent']).default('human'),
+    },
+    async ({ conversation_id, media_url, media_kind, caption, sender_type }) => {
+      try {
+        return okContent(await erpClient.sendConversationMessage(conversation_id, {
+          body: caption?.trim() || 'Confira este material.',
+          sender_type,
+          message_type: media_kind,
+          media_url,
+        }));
+      } catch (err) { return errContent(err); }
+    },
+  );
+
+
+  server.tool(
     'conversations_list',
     'Lista conversas comerciais e atendimentos de WhatsApp.',
     {
