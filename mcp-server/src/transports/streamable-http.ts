@@ -103,7 +103,7 @@ export async function startHttpTransport(): Promise<Server> {
   const logger = initializeAuditLogger();
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '16mb' }));
+  app.use(express.json({ limit: '4.3mb' }));
 
   const corsOrigins = config.MCP_CORS_ORIGINS.split(',')
     .map((o) => o.trim())
