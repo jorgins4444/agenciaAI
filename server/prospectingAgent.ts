@@ -254,7 +254,10 @@ export async function runProspectingAgentCycle(companyId = DEFAULT_COMPANY_ID, a
     const domain = normalizedDomain(candidate.current_website || '');
     const domainConflict = domain && existingLeads.some((lead) => !lead.deleted_at && normalizedDomain(lead.current_website || '') === domain);
     const cnpj = (candidate.cnpj || '').replace(/\D/g, '');
-    const cnpjConflict = cnpj && existingLeads.some((lead) => (lead.notes || '').replace(/\D/g, '').includes(cnpj));
+    const cnpjConflict = cnpj && existingLeads.some((lead) => {
+      const existingCnpj = ((lead.notes || '').match(/CNPJ:\\s*([\\d./-]+)/i)?.[1] || '').replace(/\\D/g, '');
+      return existingCnpj.length === 14 && existingCnpj === cnpj;
+    });
     const batchKey = cnpj || phone || whatsapp || email || domain || candidate.company_name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
     if (reason || conflict || domainConflict || cnpjConflict || seenBatch.has(batchKey)) {
       rejected += 1;
