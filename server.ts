@@ -126,6 +126,7 @@ import {
   testProspectingEngine,
 } from './server/prospectingEngines.ts';
 import { TavilyKeyManager } from './server/tavilyKeyManager.ts';
+import { buildDefaultAiTeamOperation, buildSeedTeamAgents } from './server/seedData.ts';
 import { getSupabaseSyncStatus, syncSnapshotToSupabase } from './server/supabaseSync.ts';
 import {
   DEFAULT_COMPANY_ID,
@@ -2520,6 +2521,20 @@ app.get('/api/ai/config', requireAuth, (req: AuthRequest, res) => {
   const db = loadDb();
   const envStatus = getProviderEnvStatus();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  let teamChanged = false;
+  if (!db.ai_team_agents) db.ai_team_agents = [];
+  for (const seededAgent of buildSeedTeamAgents(companyId)) {
+    if (!db.ai_team_agents.some((agent) => agent.company_id === companyId && agent.slug === seededAgent.slug)) {
+      db.ai_team_agents.push(seededAgent);
+      teamChanged = true;
+    }
+  }
+  if (!db.ai_team_operations) db.ai_team_operations = [];
+  if (!db.ai_team_operations.some((operation) => operation.company_id === companyId)) {
+    db.ai_team_operations.push(buildDefaultAiTeamOperation(companyId));
+    teamChanged = true;
+  }
+  if (teamChanged) persistDb();
   const providers = db.ai_providers
     .filter((p) => p.provider === 'gemini' || p.provider === 'nvidia' || p.provider === 'zai')
     .map((p) => ({
@@ -2531,6 +2546,8 @@ app.get('/api/ai/config', requireAuth, (req: AuthRequest, res) => {
   res.json({
     providers,
     agent: db.ai_agent,
+    team_agents: (db.ai_team_agents || []).filter((agent) => agent.company_id === companyId),
+    team_operation: (db.ai_team_operations || []).find((operation) => operation.company_id === companyId) || null,
     logs: db.ai_usage_logs.slice(0, 50),
     executions: (db.ai_agent_executions || []).filter((e) => e.company_id === companyId).slice(0, 40),
     schedules: (db.ai_agent_schedules || []).filter((s) => s.company_id === companyId),
@@ -2649,6 +2666,50 @@ app.patch('/api/ai/providers/:id', requireAuth, (req: AuthRequest, res) => {
       model_presets: AI_PROVIDER_PRESET_MODELS[provider.provider],
     },
   });
+});
+
+app.patch('/api/ai/team/agents/:slug', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+  const schema = z.object({
+    enabled: z.boolean(),
+  });
+  const parsed = schema.safeParse(req.body);
+  const slug = String(req.params.slug);
+  if (!parsed.success || !['jorge-prospeccao', 'jorge-silva-comercial', 'jorge-cardoso-programador'].includes(slug)) {
+    safeError(res, 400, 'Agente ou estado de ativação inválido.');
+    return;
+  }
+  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  const db = loadDb();
+  const teamAgent = (db.ai_team_agents || []).find((item) => item.company_id === companyId && item.slug === slug);
+  if (!teamAgent) {
+    safeError(res, 404, 'Agente especializado não encontrado.');
+    return;
+  }
+  teamAgent.enabled = parsed.data.enabled;
+  teamAgent.updated_at = new Date().toISOString();
+
+  // A ativação de Jorge liga também o worker agendado e aplica a nova cota.
+  if (slug === 'jorge-prospeccao') {
+    const operation = (db.ai_team_operations || []).find((item) => item.company_id === companyId)
+      || (db.ai_team_operations || []).find((item) => item.company_id === DEFAULT_COMPANY_ID);
+    if (operation) {
+      operation.daily_lead_goal = 100;
+      operation.updated_at = new Date().toISOString();
+    }
+    const prospectingSchedule = (db.ai_agent_schedules || []).find(
+      (item) => item.company_id === companyId && item.worker_service === 'prospecting',
+    ) || (db.ai_agent_schedules || []).find((item) => item.worker_service === 'prospecting');
+    if (prospectingSchedule) {
+      prospectingSchedule.enabled = parsed.data.enabled;
+      prospectingSchedule.lead_limit = 100;
+      prospectingSchedule.max_daily_runs = 1;
+    }
+  }
+  persistDb();
+  logActivity('ai_team_agent', teamAgent.id, parsed.data.enabled ? 'ativacao' : 'pausa',
+    `${teamAgent.display_name} ${parsed.data.enabled ? 'ativado' : 'pausado'}.`,
+    req.user?.full_name || 'Administrador');
+  res.json({ agent: teamAgent });
 });
 
 app.patch('/api/ai/agent', requireAuth, (req: AuthRequest, res) => {
@@ -2796,6 +2857,31 @@ const VALID_WORKERS = new Set<WorkerServiceName>([
   'follow_ups',
   'reports',
 ]);
+
+app.get('/api/cron/prospecting', async (req: AuthRequest, res) => {
+  const cronSecret = process.env.CRON_SECRET || '';
+  const authorization = String(req.headers.authorization || '');
+  const provided = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+  if (!cronSecret || !provided) {
+    res.status(401).json({ error: 'CRON_SECRET não configurado ou ausente.' });
+    return;
+  }
+  const expected = Buffer.from(cronSecret);
+  const actual = Buffer.from(provided);
+  if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+    res.status(401).json({ error: 'Credencial do cron inválida.' });
+    return;
+  }
+
+  const db = loadDb();
+  const schedule = (db.ai_agent_schedules || []).find((item) => item.worker_service === 'prospecting' && item.enabled);
+  if (!schedule) {
+    res.json({ worker: 'prospecting', status: 'pausado', summary: 'Agendamento de prospecção desativado.' });
+    return;
+  }
+  const result = await runWorkerCycle('prospecting', schedule.company_id, 'Cloud Scheduler', 'auto');
+  res.json(result);
+});
 
 app.post('/api/workers/:worker/run', requireWorkerOrAuth, async (req: AuthRequest, res) => {
   const worker = req.params.worker as WorkerServiceName;

@@ -4,6 +4,7 @@ import { DEFAULT_COMPANY_ID, computeOpportunityScore, loadDb, logActivity, persi
 import { executeAiRequest, hasAnyConfiguredAiProvider, isProviderConfigured, type AiProviderSelection } from './aiProvider.ts';
 import { enqueueZaiJob } from './zaiService.ts';
 import { sendWhatsAppMessage } from './whatsappService.ts';
+import { runProspectingAgentCycle } from './prospectingAgent.ts';
 
 export type WorkerServiceName =
   | 'prospecting'
@@ -69,7 +70,7 @@ export async function runWorkerCycle(
   }
 
   const db = loadDb();
-  if (!db.scheduler.enabled && actor === 'Cloud Scheduler') {
+  if (!db.scheduler.enabled && actor === 'Cloud Scheduler' && worker !== 'prospecting') {
     return {
       worker,
       status: 'pausado',
@@ -80,6 +81,7 @@ export async function runWorkerCycle(
 
   activeWorkers.add(`${companyId}:${worker}`);
   const now = new Date().toISOString();
+  let finalStatus = 'concluido';
 
   try {
     let summary = '';
@@ -87,30 +89,20 @@ export async function runWorkerCycle(
 
     switch (worker) {
       case 'prospecting': {
-        const sched = (db.ai_agent_schedules || []).find((s) => s.worker_service === 'prospecting');
-        const city = sched?.cities?.[0] || 'Bacabal';
-        const niche = sched?.niches?.[0] || 'Pizzaria';
-        const job = enqueueZaiJob(
-          {
-            state: 'MA',
-            city,
-            niche,
-            subcategory: '',
-            keywords: '',
-            segment: /pizz|restaur|hamburg/i.test(niche) ? 'food' : 'servicos',
-            max_results: Math.min(10, sched?.lead_limit || 10),
-            search_depth: 'basic',
-            require_phone: false,
-            require_website: false,
-            require_instagram: false,
-          },
-          actor,
-        );
-        summary = job.status === 'erro'
-          ? `Prospecção interrompida: ${job.error_message}`
-          : `Job de prospecção iniciado: ${niche} em ${city} (${job.id})`;
-        details.job_id = job.id;
-        details.job_status = job.status;
+        const sched = (db.ai_agent_schedules || []).find((s) => s.company_id === companyId && s.worker_service === 'prospecting')
+          || (db.ai_agent_schedules || []).find((s) => s.worker_service === 'prospecting');
+        const teamAgent = (db.ai_team_agents || []).find((agent) => agent.company_id === companyId && agent.slug === 'jorge-prospeccao');
+        if (actor === 'Cloud Scheduler' && (!teamAgent?.enabled || !sched?.enabled)) {
+          finalStatus = 'pausado';
+          summary = 'Jorge — Prospecção está pausado. Ative o agente e o agendamento na Central de IA para permitir execuções automáticas.';
+          details.agent_enabled = Boolean(teamAgent?.enabled);
+          details.schedule_enabled = Boolean(sched?.enabled);
+          break;
+        }
+        const result = await runProspectingAgentCycle(companyId, actor);
+        finalStatus = result.status;
+        summary = result.summary;
+        Object.assign(details, result.details, { agent: 'jorge-prospeccao' });
         if (sched) sched.last_run_at = now;
         break;
       }
@@ -267,7 +259,7 @@ export async function runWorkerCycle(
     });
     persistDb();
     logActivity('worker', worker, 'execucao', summary, actor);
-    return { worker, status: 'concluido', summary, details };
+    return { worker, status: finalStatus, summary, details };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     if (!db.ai_agent_logs) db.ai_agent_logs = [];

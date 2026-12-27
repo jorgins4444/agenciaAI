@@ -1,5 +1,8 @@
+import crypto from 'node:crypto';
 import type {
   AiAgentConfig,
+  AiTeamAgent,
+  AiTeamOperationConfig,
   AiProviderConfig,
   AutomationTask,
   Client,
@@ -595,6 +598,79 @@ export function buildSeedProviders(): AiProviderConfig[] {
       thinking_level: 'medium',
     },
   ];
+}
+
+export function buildSeedTeamAgents(companyId = DEFAULT_COMPANY_ID): AiTeamAgent[] {
+  const now = nowIso();
+  return [
+    {
+      id: crypto.randomUUID(),
+      company_id: companyId,
+      slug: 'jorge-prospeccao',
+      display_name: 'Jorge — Prospecção',
+      role: 'Pesquisa, validação e qualificação de empresas',
+      description: 'Encontra empresas reais nos nove estados do Nordeste, valida evidências públicas e importa somente oportunidades qualificadas no CRM.',
+      system_instructions: 'Pesquise empresas reais nos nove estados do Nordeste. Priorize Teresina/PI, Timon/MA, Caxias/MA e São Luís/MA. Registre fontes e evidências públicas, valide município/UF e dados comerciais, elimine duplicados e não invente informações. A meta é de até 30 leads qualificados por dia; nunca reduza critérios de qualidade para atingir volume. Não envie mensagens, não inicie negociações e respeite a lista de supressão.',
+      enabled: false,
+      autonomy_mode: 'assistido',
+      allowed_tools: ['prospecting.search', 'prospecting.verify', 'crm.leads.read', 'crm.leads.create', 'crm.leads.update'],
+      denied_actions: ['whatsapp.send', 'email.send', 'sales.negotiate', 'sales.proposal.send', 'payments.confirm', 'production.deploy'],
+      created_at: now,
+      updated_at: now,
+    },
+    {
+      id: crypto.randomUUID(),
+      company_id: companyId,
+      slug: 'jorge-silva-comercial',
+      display_name: 'Jorge Silva — Comercial',
+      role: 'Atendimento, apresentação e preparação de propostas',
+      description: 'Atende leads elegíveis, identifica necessidades, apresenta o portfólio e prepara rascunhos para revisão humana.',
+      system_instructions: 'Trabalhe somente leads elegíveis no CRM. Apresente sites institucionais, catálogos digitais, lojas virtuais e sistemas personalizados. Registre necessidades, objeções e próximos passos. Não contate sem consentimento/base legal e sem respeitar opt-out, supressão e janela permitida. Prepare mensagens e propostas como rascunho. Exija aprovação humana antes de enviar proposta vinculante, conceder desconto, aceitar condições ou fechar venda. Nunca confirme pagamento sem webhook verificado.',
+      enabled: false,
+      autonomy_mode: 'aprovacao_obrigatoria',
+      allowed_tools: ['crm.leads.read', 'crm.conversations.read', 'sales.message.draft', 'sales.proposal.draft', 'sales.follow_up.draft', 'handoff.create'],
+      denied_actions: ['whatsapp.send_without_approval', 'email.send_without_approval', 'sales.proposal.send_without_approval', 'discount.apply', 'sales.close', 'payments.confirm'],
+      created_at: now,
+      updated_at: now,
+    },
+    {
+      id: crypto.randomUUID(),
+      company_id: companyId,
+      slug: 'jorge-cardoso-programador',
+      display_name: 'Jorge Cardoso — Programação',
+      role: 'Desenvolvimento, testes, documentação e entrega',
+      description: 'Recebe projetos com escopo aprovado, organiza tarefas técnicas, implementa, testa e prepara a entrega.',
+      system_instructions: 'Só inicie após escopo, critérios de aceite e pedido/contrato estarem aprovados; valide pagamento quando aplicável. Trabalhe em branch própria, implemente testes, documente alterações e apresente evidências. Não altere produção, domínio, DNS, credenciais ou dados de clientes sem autorização específica. Não declare entrega concluída sem testes e aceite registrados.',
+      enabled: false,
+      autonomy_mode: 'manual',
+      allowed_tools: ['projects.read', 'projects.tasks.create', 'github.branch.create', 'github.code.read', 'github.code.write', 'github.tests.run', 'projects.delivery.draft'],
+      denied_actions: ['production.deploy', 'dns.modify', 'secrets.read', 'payments.confirm', 'scope.change_without_approval'],
+      created_at: now,
+      updated_at: now,
+    },
+  ];
+}
+
+export function buildDefaultAiTeamOperation(companyId = DEFAULT_COMPANY_ID): AiTeamOperationConfig {
+  return {
+    id: crypto.randomUUID(),
+    company_id: companyId,
+    states: ['AL', 'BA', 'CE', 'MA', 'PB', 'PE', 'PI', 'RN', 'SE'],
+    priority_cities: [
+      { city: 'Teresina', state: 'PI', priority: 1 },
+      { city: 'Timon', state: 'MA', priority: 2 },
+      { city: 'Caxias', state: 'MA', priority: 3 },
+      { city: 'São Luís', state: 'MA', priority: 4 },
+    ],
+    products: ['Sites institucionais', 'Catálogos digitais', 'Lojas virtuais', 'Sistemas personalizados'],
+    daily_lead_goal: 100,
+    timezone: 'America/Sao_Paulo',
+    business_hours: { start: '09:00', end: '18:00', weekdays: ['seg', 'ter', 'qua', 'qui', 'sex'] },
+    require_human_approval_before_proposal: true,
+    require_human_approval_before_contact: true,
+    require_human_approval_before_production: true,
+    updated_at: nowIso(),
+  };
 }
 
 export function buildSeedAgent(): AiAgentConfig {

@@ -578,6 +578,7 @@ export interface WhatsAppTemplate {
 
 export interface HumanHandoff {
   id: string;
+  agent_id?: string | null;
   company_id: string;
   conversation_id: string;
   lead_id: string | null;
@@ -637,6 +638,7 @@ export interface ToolCallRecord {
 
 export interface AiAgentExecution {
   id: string;
+  agent_id?: string | null;
   company_id: string;
   worker_name: string;
   task_type: string;
@@ -677,6 +679,7 @@ export interface AiAgentSchedule {
 
 export interface AiAgentLog {
   id: string;
+  agent_id?: string | null;
   company_id: string;
   level: 'info' | 'aviso' | 'erro';
   source: string;
@@ -697,6 +700,40 @@ export interface AiAgentConfig {
   rules: string[];
   handoff_triggers: string[];
   is_active: boolean;
+}
+
+export type AiTeamAgentSlug = 'jorge-prospeccao' | 'jorge-silva-comercial' | 'jorge-cardoso-programador';
+export type AiTeamAutonomyMode = 'assistido' | 'aprovacao_obrigatoria' | 'manual';
+
+export interface AiTeamAgent {
+  id: string;
+  company_id: string;
+  slug: AiTeamAgentSlug;
+  display_name: string;
+  role: string;
+  description: string;
+  system_instructions: string;
+  enabled: boolean;
+  autonomy_mode: AiTeamAutonomyMode;
+  allowed_tools: string[];
+  denied_actions: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AiTeamOperationConfig {
+  id: string;
+  company_id: string;
+  states: string[];
+  priority_cities: Array<{ city: string; state: string; priority: number }>;
+  products: string[];
+  daily_lead_goal: number;
+  timezone: string;
+  business_hours: { start: string; end: string; weekdays: string[] };
+  require_human_approval_before_proposal: boolean;
+  require_human_approval_before_contact: boolean;
+  require_human_approval_before_production: boolean;
+  updated_at: string;
 }
 
 export interface AiUsageLog {

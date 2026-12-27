@@ -105,6 +105,49 @@ export async function syncSnapshotToSupabase(db: AgencyDatabase): Promise<Supaba
       },
     ]);
 
+    // 1.1 Equipe especializada de agentes e política operacional
+    await upsertTable(
+      'ai_team_agents',
+      (db.ai_team_agents || [])
+        .filter((agent) => agent.company_id === DEFAULT_COMPANY_ID)
+        .map((agent) => ({
+          id: toUuid(agent.id),
+          company_id: companyUuid,
+          slug: agent.slug,
+          display_name: agent.display_name,
+          role: agent.role,
+          description: agent.description,
+          system_instructions: agent.system_instructions,
+          enabled: agent.enabled,
+          autonomy_mode: agent.autonomy_mode,
+          allowed_tools: agent.allowed_tools,
+          denied_actions: agent.denied_actions,
+          created_at: agent.created_at,
+          updated_at: agent.updated_at,
+        })),
+      'company_id,slug',
+    );
+    await upsertTable(
+      'ai_team_operations',
+      (db.ai_team_operations || [])
+        .filter((operation) => operation.company_id === DEFAULT_COMPANY_ID)
+        .map((operation) => ({
+          id: toUuid(operation.id),
+          company_id: companyUuid,
+          states: operation.states,
+          priority_cities: operation.priority_cities,
+          products: operation.products,
+          daily_lead_goal: operation.daily_lead_goal,
+          timezone: operation.timezone,
+          business_hours: operation.business_hours,
+          require_human_approval_before_proposal: operation.require_human_approval_before_proposal,
+          require_human_approval_before_contact: operation.require_human_approval_before_contact,
+          require_human_approval_before_production: operation.require_human_approval_before_production,
+          updated_at: operation.updated_at,
+        })),
+      'company_id',
+    );
+
     // 2. Leads (CRM)
     const leadIdSet = new Set(db.leads.map((l) => l.id));
     await upsertTable(
@@ -389,6 +432,7 @@ export async function syncSnapshotToSupabase(db: AgencyDatabase): Promise<Supaba
         id: toUuid(e.id),
         company_id: toUuid(e.company_id) || companyUuid,
         worker_name: e.worker_name,
+        agent_id: e.agent_id ? toUuid(e.agent_id) : null,
         task_type: e.task_type,
         model: e.model,
         lead_id: e.lead_id && leadIdSet.has(e.lead_id) ? toUuid(e.lead_id) : null,
@@ -411,6 +455,7 @@ export async function syncSnapshotToSupabase(db: AgencyDatabase): Promise<Supaba
         company_id: toUuid(l.company_id) || companyUuid,
         level: l.level,
         source: l.source,
+        agent_id: l.agent_id ? toUuid(l.agent_id) : null,
         message: l.message,
         created_at: l.created_at,
       })),
@@ -586,6 +631,7 @@ export async function syncSnapshotToSupabase(db: AgencyDatabase): Promise<Supaba
         conversation_id: h.conversation_id && waConvIds.has(h.conversation_id) ? toUuid(h.conversation_id) : null,
         lead_id: h.lead_id && leadIdSet.has(h.lead_id) ? toUuid(h.lead_id) : null,
         reason: h.reason,
+        agent_id: h.agent_id ? toUuid(h.agent_id) : null,
         priority: h.priority,
         status: h.status,
         assigned_to: h.assigned_to || null,
