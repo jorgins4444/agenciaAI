@@ -183,15 +183,8 @@ export async function setProspectingAgentEnabled(
   const now = new Date().toISOString();
   const [agentResult, scheduleResult, operationResult] = await Promise.all([
     sb.from('ai_team_agents').update({ enabled, updated_at: now }).eq('company_id', config.companyId).eq('slug', 'jorge-prospeccao').select('*').single(),
-    sb.from('ai_agent_schedules').update({
-      enabled,
-      lead_limit: 100,
-      max_daily_runs: 1,
-      cron_expression: '0 12 * * 1-5',
-      timezone: 'America/Sao_Paulo',
-      run_hour: '09:00',
-      updated_at: now,
-    }).eq('company_id', config.companyId).eq('worker_service', 'prospecting').select('*').single(),
+    sb.from('ai_agent_schedules').update({ enabled, updated_at: now })
+      .eq('company_id', config.companyId).eq('worker_service', 'prospecting').select('*').single(),
     sb.from('ai_team_operations').update({ daily_lead_goal: 100, timezone: 'America/Sao_Paulo', updated_at: now }).eq('company_id', config.companyId).select('*').single(),
   ]);
   if (agentResult.error || !agentResult.data) throw new Error(`Falha ao salvar ativação do agente: ${agentResult.error?.message || 'agente não encontrado'}`);
