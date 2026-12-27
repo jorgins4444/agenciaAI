@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildDefaultAiTeamOperation, buildSeedTeamAgents } from '../server/seedData.ts';
+import { buildDefaultAiTeamOperation, buildSeedAgent, buildSeedTeamAgents } from '../server/seedData.ts';
 import { buildDefaultSchedules } from '../server/store.ts';
 import { getCandidateQualityReason } from '../server/prospectingAgent.ts';
 import type { TavilyCandidate } from '../src/types/domain.ts';
+
+test('o agente comercial usa a identificação institucional da 3I Soluções', () => {
+  const agent = buildSeedAgent();
+  assert.equal(agent.name, 'Jorge Silva — Comercial');
+  assert.match(agent.personality, /3I Soluções Tecnológicas Comercial/);
+  assert.ok(agent.rules.some((rule) => rule.includes('Jorge Silva') && rule.includes('3I Soluções')));
+  assert.ok(agent.rules.every((rule) => !/assistente virtual|assistente comercial/i.test(rule)));
+});
 
 test('ativa somente o agente Jorge — Prospecção para validação', () => {
   const agents = buildSeedTeamAgents('company-test');
