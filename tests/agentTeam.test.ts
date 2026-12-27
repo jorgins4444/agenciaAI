@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildDefaultAiTeamOperation, buildSeedTeamAgents } from '../server/seedData.ts';
+import { getCandidateQualityReason } from '../server/prospectingAgent.ts';
+import type { TavilyCandidate } from '../src/types/domain.ts';
 
 test('cria exatamente os três agentes especializados e os mantém pausados', () => {
   const agents = buildSeedTeamAgents('company-test');
@@ -46,4 +48,67 @@ test('a operação cobre os nove estados do Nordeste e prioriza as quatro cidade
   assert.equal(operation.require_human_approval_before_contact, true);
   assert.equal(operation.require_human_approval_before_proposal, true);
   assert.equal(operation.require_human_approval_before_production, true);
+});
+
+const qualifiedCandidate: TavilyCandidate = {
+  temp_id: 'candidate-test',
+  source_external_id: 'keenable_test_001',
+  company_name: 'Empresa Comercial Real',
+  phone: '86999990000',
+  whatsapp: '',
+  whatsapp_evidence: '',
+  email: '',
+  cnpj: '',
+  address: 'Centro',
+  neighborhood: '',
+  city: 'Teresina',
+  state: 'PI',
+  cep: '',
+  current_website: '',
+  website_status: 'nao_verificado',
+  instagram: '',
+  facebook: '',
+  niche: 'Loja de roupas',
+  subcategory: '',
+  segment: 'servicos',
+  activity_description: 'Comércio varejista',
+  source_url: 'https://empresa-real.example.org/perfil',
+  collected_at: new Date().toISOString(),
+  field_sources: { company_name: 'https://empresa-real.example.org/perfil' },
+  data_quality: 'bom',
+  quality_reason: 'Nome, telefone e endereço encontrados em fonte pública.',
+  opportunity_score: 55,
+  score_explanation: [],
+  duplicate_in_crm: false,
+  duplicate_in_batch: false,
+  duplicate_reason: '',
+  has_phone: true,
+  has_website: false,
+};
+
+test('o agente aceita candidato bom com fonte pública e canal de contato', () => {
+  assert.equal(getCandidateQualityReason(qualifiedCandidate), null);
+});
+
+test('o agente rejeita candidato sem fonte pública verificável', () => {
+  assert.match(getCandidateQualityReason({ ...qualifiedCandidate, source_url: '' }) || '', /Fonte pública/);
+});
+
+test('o agente rejeita candidato com qualidade regular', () => {
+  assert.match(getCandidateQualityReason({ ...qualifiedCandidate, data_quality: 'regular' }) || '', /qualidade dos dados/i);
+});
+
+test('o agente rejeita candidato sem telefone, e-mail ou presença digital', () => {
+  assert.match(getCandidateQualityReason({
+    ...qualifiedCandidate,
+    phone: '',
+    whatsapp: '',
+    email: '',
+    current_website: '',
+    instagram: '',
+  }) || '', /Sem canal público/);
+});
+
+test('o agente rejeita candidatos marcados como duplicados pelo motor', () => {
+  assert.match(getCandidateQualityReason({ ...qualifiedCandidate, duplicate_in_crm: true, duplicate_reason: 'Telefone duplicado' }) || '', /Telefone duplicado/);
 });
