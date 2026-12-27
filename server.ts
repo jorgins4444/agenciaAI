@@ -173,7 +173,7 @@ app.set('trust proxy', 1);
 // Preserva corpo bruto para validação HMAC de webhooks
 app.use(
   express.json({
-    limit: '16mb',
+    limit: '4.3mb',
     verify: (req: Request & { rawBody?: Buffer }, _res, buf) => {
       req.rawBody = buf;
     },
@@ -2181,7 +2181,7 @@ app.post('/api/media/upload', requireAuth, async (req: AuthRequest, res) => {
   const schema = z.object({
     file_name: z.string().trim().min(1).max(180),
     mime_type: z.string().trim().min(3).max(100),
-    file_base64: z.string().min(16).max(14_000_000),
+    file_base64: z.string().min(16).max(4_200_000),
     title: z.string().trim().max(180).optional(),
     category: z.string().trim().max(60).optional().default('geral'),
     tags: z.array(z.string().trim().min(1).max(40)).max(20).optional().default([]),
@@ -2206,8 +2206,8 @@ app.post('/api/media/upload', requireAuth, async (req: AuthRequest, res) => {
     return;
   }
   const buffer = Buffer.from(base64, 'base64');
-  if (!buffer.length || buffer.length > 10 * 1024 * 1024) {
-    safeError(res, 413, 'O arquivo deve ter até 10 MB.');
+  if (!buffer.length || buffer.length > 3 * 1024 * 1024) {
+    safeError(res, 413, 'O arquivo deve ter até 3 MB.');
     return;
   }
   const sb = getSupabaseAdmin();
