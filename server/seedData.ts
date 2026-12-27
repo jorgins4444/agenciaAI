@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type {
   AiAgentConfig,
   AiTeamAgent,
@@ -603,7 +604,7 @@ export function buildSeedTeamAgents(companyId = DEFAULT_COMPANY_ID): AiTeamAgent
   const now = nowIso();
   return [
     {
-      id: `team-${companyId}-jorge-prospeccao`,
+      id: crypto.randomUUID(),
       company_id: companyId,
       slug: 'jorge-prospeccao',
       display_name: 'Jorge — Prospecção',
@@ -618,7 +619,7 @@ export function buildSeedTeamAgents(companyId = DEFAULT_COMPANY_ID): AiTeamAgent
       updated_at: now,
     },
     {
-      id: `team-${companyId}-jorge-silva-comercial`,
+      id: crypto.randomUUID(),
       company_id: companyId,
       slug: 'jorge-silva-comercial',
       display_name: 'Jorge Silva — Comercial',
@@ -633,7 +634,7 @@ export function buildSeedTeamAgents(companyId = DEFAULT_COMPANY_ID): AiTeamAgent
       updated_at: now,
     },
     {
-      id: `team-${companyId}-jorge-cardoso-programador`,
+      id: crypto.randomUUID(),
       company_id: companyId,
       slug: 'jorge-cardoso-programador',
       display_name: 'Jorge Cardoso — Programação',
@@ -652,7 +653,7 @@ export function buildSeedTeamAgents(companyId = DEFAULT_COMPANY_ID): AiTeamAgent
 
 export function buildDefaultAiTeamOperation(companyId = DEFAULT_COMPANY_ID): AiTeamOperationConfig {
   return {
-    id: `team-operation-${companyId}`,
+    id: crypto.randomUUID(),
     company_id: companyId,
     states: ['AL', 'BA', 'CE', 'MA', 'PB', 'PE', 'PI', 'RN', 'SE'],
     priority_cities: [
