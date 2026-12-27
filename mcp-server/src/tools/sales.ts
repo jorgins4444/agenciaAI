@@ -6,11 +6,11 @@ import { okContent, errContent } from '../server.js';
 export function registerSalesTools(server: McpServer): void {
   server.tool(
     'media_upload',
-    'Envia uma imagem ou documento para a Biblioteca de Mídia do ERP e retorna URL hospedada para reutilização e WhatsApp. Base64 sem prefixo data URI.',
+    'Envia uma imagem ou documento para a Biblioteca de Mídia do ERP e retorna URL hospedada para reutilização e WhatsApp (até 3 MB). Base64 sem prefixo data URI.',
     {
       file_name: z.string().min(1).max(180),
       mime_type: z.enum(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf', 'video/mp4']),
-      file_base64: z.string().min(16).max(14_000_000),
+      file_base64: z.string().min(16).max(4_200_000),
       title: z.string().max(180).optional(),
       category: z.string().max(60).optional(),
       tags: z.array(z.string().max(40)).max(20).optional(),
