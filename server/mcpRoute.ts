@@ -6,11 +6,13 @@ import {
   computeOpportunityScore,
   createSlug,
   isSupabaseMode,
+  getSupabaseAdmin,
   loadDb,
   logActivity,
   persistDb,
 } from './store.ts';
 import { getProviderEnvStatus } from './aiProvider.ts';
+import { toUuid } from './supabaseSync.ts';
 import { getWhatsAppEnvStatus, isPhoneSuppressed, sendWhatsAppMessage } from './whatsappService.ts';
 import {
   getBridgeIntegrationPublicSummary,
@@ -2797,6 +2799,156 @@ function buildTools(): ToolDefinition[] {
         };
       },
     },
+
+    // Biblioteca de mídia hospedada no Supabase Storage
+    {
+      name: 'media_upload',
+      description: 'Armazena imagem/documento na Biblioteca de Mídia do ERP e retorna URL HTTPS hospedada. Aceita JPG, PNG, WEBP, GIF, PDF e MP4 até 3 MB.',
+      inputSchema: {
+        type: 'object',
+        required: ['file_name', 'mime_type', 'file_base64'],
+        properties: {
+          file_name: { type: 'string', minLength: 1, maxLength: 180 },
+          mime_type: { type: 'string', enum: ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf', 'video/mp4'] },
+          file_base64: { type: 'string', minLength: 16, maxLength: 4200000, description: 'Conteúdo Base64 sem prefixo data URI.' },
+          title: { type: 'string', maxLength: 180 },
+          category: { type: 'string', maxLength: 60 },
+          tags: { type: 'array', items: { type: 'string', maxLength: 40 }, maxItems: 20 },
+          lead_id: { type: 'string', maxLength: 100 },
+          demo_id: { type: 'string', maxLength: 100 },
+          template_id: { type: 'string', maxLength: 100 }
+        },
+        additionalProperties: false
+      },
+      execute: async (args) => {
+        const input = z.object({
+          file_name: z.string().trim().min(1).max(180),
+          mime_type: z.enum(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf', 'video/mp4']),
+          file_base64: z.string().min(16).max(4200000),
+          title: z.string().trim().max(180).optional(),
+          category: z.string().trim().max(60).default('geral'),
+          tags: z.array(z.string().trim().min(1).max(40)).max(20).default([]),
+          lead_id: z.string().max(100).optional(),
+          demo_id: z.string().max(100).optional(),
+          template_id: z.string().max(100).optional()
+        }).parse(args);
+        const ext: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'application/pdf': 'pdf', 'video/mp4': 'mp4' };
+        const buffer = Buffer.from(input.file_base64.replace(/^data:[^;]+;base64,/, '').replace(/\\s/g, ''), 'base64');
+        if (!buffer.length || buffer.length > 3 * 1024 * 1024) throw new Error('O arquivo deve ter até 3 MB.');
+        const sb = getSupabaseAdmin();
+        const companyUuid = toUuid(DEFAULT_COMPANY_ID);
+        if (!sb || !isSupabaseMode() || !companyUuid) throw new Error('Supabase Storage não está configurado.');
+        const id = crypto.randomUUID();
+        const safeName = input.file_name.normalize('NFKD').replace(/[\\u0300-\\u036f]/g, '').replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 120) || `arquivo.${ext[input.mime_type]}`;
+        const objectPath = `${companyUuid}/${id}/${safeName}`;
+        const bucket = 'media-library';
+        const uploaded = await sb.storage.from(bucket).upload(objectPath, buffer, { contentType: input.mime_type, cacheControl: '31536000', upsert: false });
+        if (uploaded.error) throw new Error(`Falha no Storage: ${uploaded.error.message}`);
+        const publicUrl = sb.storage.from(bucket).getPublicUrl(objectPath).data.publicUrl;
+        const row = {
+          id, company_id: companyUuid, bucket_id: bucket, object_path: objectPath,
+          file_name: safeName, title: input.title || input.file_name, category: input.category,
+          mime_type: input.mime_type, size_bytes: buffer.length, public_url: publicUrl,
+          tags: input.tags, lead_id: input.lead_id || null, demo_id: input.demo_id || null,
+          template_id: input.template_id || null, metadata: {}, created_by: 'mcp'
+        };
+        const { data, error } = await sb.from('media_assets').insert(row).select('*').single();
+        if (error) {
+          await sb.storage.from(bucket).remove([objectPath]);
+          throw new Error(`Arquivo enviado, mas o cadastro falhou: ${error.message}`);
+        }
+        logActivity('media', id, 'upload_mcp', `Mídia adicionada à biblioteca: ${safeName}`, 'Integração MCP');
+        return { asset: data, public_url: publicUrl };
+      }
+    },
+    {
+      name: 'media_list',
+      description: 'Pesquisa a Biblioteca de Mídia do ERP por nome ou categoria.',
+      inputSchema: { type: 'object', properties: { q: { type: 'string' }, category: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 100 } }, additionalProperties: false },
+      execute: async (args) => {
+        const input = z.object({ q: z.string().optional(), category: z.string().optional(), limit: z.number().int().min(1).max(100).default(50) }).parse(args);
+        const sb = getSupabaseAdmin();
+        const companyUuid = toUuid(DEFAULT_COMPANY_ID);
+        if (!sb || !companyUuid) throw new Error('Biblioteca de mídia indisponível.');
+        let query = sb.from('media_assets').select('*').eq('company_id', companyUuid).order('created_at', { ascending: false }).limit(input.limit);
+        if (input.category) query = query.eq('category', input.category);
+        if (input.q) query = query.or(`file_name.ilike.%${input.q.replace(/[,%()]/g, ' ')}%,title.ilike.%${input.q.replace(/[,%()]/g, ' ')}%`);
+        const { data, error } = await query;
+        if (error) throw new Error(error.message);
+        return { assets: data || [], total: (data || []).length };
+      }
+    },
+    {
+      name: 'media_get',
+      description: 'Consulta uma mídia da biblioteca pelo ID e retorna sua URL hospedada.',
+      inputSchema: { type: 'object', required: ['media_id'], properties: { media_id: { type: 'string', format: 'uuid' } }, additionalProperties: false },
+      execute: async (args) => {
+        const { media_id } = z.object({ media_id: z.string().uuid() }).parse(args);
+        const sb = getSupabaseAdmin();
+        const companyUuid = toUuid(DEFAULT_COMPANY_ID);
+        if (!sb || !companyUuid) throw new Error('Biblioteca de mídia indisponível.');
+        const { data, error } = await sb.from('media_assets').select('*').eq('id', media_id).eq('company_id', companyUuid).maybeSingle();
+        if (error || !data) throw new Error('Mídia não encontrada.');
+        return { asset: data };
+      }
+    },
+    {
+      name: 'media_attach_to_demo',
+      description: 'Associa uma mídia existente a um lead, demonstração ou template do ERP.',
+      inputSchema: { type: 'object', required: ['media_id'], properties: { media_id: { type: 'string', format: 'uuid' }, lead_id: { type: ['string', 'null'] }, demo_id: { type: ['string', 'null'] }, template_id: { type: ['string', 'null'] } }, additionalProperties: false },
+      execute: async (args) => {
+        const input = z.object({ media_id: z.string().uuid(), lead_id: z.string().nullable().optional(), demo_id: z.string().nullable().optional(), template_id: z.string().nullable().optional() }).parse(args);
+        if ([input.lead_id, input.demo_id, input.template_id].every((v) => v === undefined)) throw new Error('Informe um vínculo para associar a mídia.');
+        const sb = getSupabaseAdmin();
+        const companyUuid = toUuid(DEFAULT_COMPANY_ID);
+        if (!sb || !companyUuid) throw new Error('Biblioteca de mídia indisponível.');
+        const { media_id, ...links } = input;
+        const { data, error } = await sb.from('media_assets').update({ ...links, updated_at: new Date().toISOString() }).eq('id', media_id).eq('company_id', companyUuid).select('*').maybeSingle();
+        if (error || !data) throw new Error('Mídia não encontrada ou vínculo não atualizado.');
+        return { asset: data };
+      }
+    },
+    {
+      name: 'media_delete',
+      description: 'Remove mídia da biblioteca e do Supabase Storage. Restrito ao serviço administrativo MCP.',
+      inputSchema: { type: 'object', required: ['media_id'], properties: { media_id: { type: 'string', format: 'uuid' } }, additionalProperties: false },
+      execute: async (args) => {
+        const { media_id } = z.object({ media_id: z.string().uuid() }).parse(args);
+        const sb = getSupabaseAdmin();
+        const companyUuid = toUuid(DEFAULT_COMPANY_ID);
+        if (!sb || !companyUuid) throw new Error('Biblioteca de mídia indisponível.');
+        const { data: asset, error } = await sb.from('media_assets').select('bucket_id,object_path').eq('id', media_id).eq('company_id', companyUuid).maybeSingle();
+        if (error || !asset) throw new Error('Mídia não encontrada.');
+        const removed = await sb.storage.from(asset.bucket_id).remove([asset.object_path]);
+        if (removed.error) throw new Error(removed.error.message);
+        const { error: deleteError } = await sb.from('media_assets').delete().eq('id', media_id).eq('company_id', companyUuid);
+        if (deleteError) throw new Error(deleteError.message);
+        return { ok: true, media_id };
+      }
+    },
+    {
+      name: 'whatsapp_send_media',
+      description: 'Envia uma imagem ou documento hospedado pela Biblioteca de Mídia para uma conversa WhatsApp. Respeita consentimento, opt-out e janela de atendimento verificados pelo ERP.',
+      inputSchema: { type: 'object', required: ['conversation_id', 'media_url'], properties: { conversation_id: { type: 'string' }, media_url: { type: 'string', format: 'uri' }, media_kind: { type: 'string', enum: ['image', 'document'] }, caption: { type: 'string', maxLength: 1000 }, sender_type: { type: 'string', enum: ['human', 'ai_agent'] } }, additionalProperties: false },
+      execute: async (args) => {
+        const input = z.object({
+          conversation_id: z.string().min(1),
+          media_url: z.string().url().refine((url) => url.startsWith('https://'), 'A URL precisa usar HTTPS.'),
+          media_kind: z.enum(['image', 'document']).default('image'),
+          caption: z.string().max(1000).optional(),
+          sender_type: z.enum(['human', 'ai_agent']).default('human')
+        }).parse(args);
+        return sendWhatsAppMessage({
+          companyId: DEFAULT_COMPANY_ID,
+          conversationId: input.conversation_id,
+          senderType: input.sender_type,
+          messageType: input.media_kind,
+          body: input.caption?.trim() || 'Confira este material.',
+          mediaUrl: input.media_url
+        });
+      }
+    },
+
     {
       name: 'conversations_list',
       description: 'Lista conversas comerciais e atendimentos de WhatsApp.',
