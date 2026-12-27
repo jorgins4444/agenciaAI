@@ -222,7 +222,7 @@ export async function runProspectingAgentCycle(companyId = DEFAULT_COMPANY_ID, a
   await loadLeadsFromSupabase(true);
   const operation = (db.ai_team_operations || []).find((item) => item.company_id === companyId)
     || (db.ai_team_operations || []).find((item) => item.company_id === DEFAULT_COMPANY_ID);
-  const goal = Math.max(1, Math.min(500, operation?.daily_lead_goal || 30));
+  const goal = Math.max(1, Math.min(500, operation?.daily_lead_goal || 100));
   const timezone = operation?.timezone || 'America/Sao_Paulo';
   const alreadyImported = countAgentLeadsToday(companyId, timezone);
   const remaining = Math.max(0, goal - alreadyImported);
