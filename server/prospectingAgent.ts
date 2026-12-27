@@ -240,7 +240,7 @@ export async function runProspectingAgentCycle(companyId = DEFAULT_COMPANY_ID, a
     subcategory: '',
     keywords: 'empresa real contato público site telefone endereço CNPJ',
     segment,
-    max_results: Math.min(30, Math.max(5, remaining * 2)),
+    max_results: Math.min(100, Math.max(5, remaining * 2)),
     search_depth: 'advanced',
     require_phone: false,
     require_website: false,
