@@ -6,6 +6,8 @@ import path from 'node:path';
 import type {
   ActivityLog,
   AiAgentConfig,
+  AiTeamAgent,
+  AiTeamOperationConfig,
   AiAgentExecution,
   AiAgentLog,
   AiAgentSchedule,
@@ -45,6 +47,8 @@ import type {
 import {
   DEFAULT_COMPANY_ID,
   buildSeedAgent,
+  buildSeedTeamAgents,
+  buildDefaultAiTeamOperation,
   buildSeedAutomation,
   buildSeedCommerce,
   buildSeedConversations,
@@ -101,6 +105,8 @@ export interface AgencyDatabase {
   sales_follow_ups?: SalesFollowUp[];
   ai_providers: AiProviderConfig[];
   ai_agent: AiAgentConfig;
+  ai_team_agents?: AiTeamAgent[];
+  ai_team_operation?: AiTeamOperationConfig;
   ai_usage_logs: AiUsageLog[];
   ai_agent_executions?: AiAgentExecution[];
   ai_agent_schedules?: AiAgentSchedule[];
@@ -300,6 +306,8 @@ function buildInitialDb(): AgencyDatabase {
     sales_follow_ups: [],
     ai_providers: buildSeedProviders(),
     ai_agent: buildSeedAgent(),
+    ai_team_agents: buildSeedTeamAgents(DEFAULT_COMPANY_ID),
+    ai_team_operation: buildDefaultAiTeamOperation(DEFAULT_COMPANY_ID),
     ai_usage_logs: [],
     ai_agent_executions: [],
     ai_agent_schedules: buildDefaultSchedules(),
@@ -384,6 +392,15 @@ export function loadDb(): AgencyDatabase {
       if (!parsed.human_handoffs) parsed.human_handoffs = [];
       if (!parsed.sales_follow_ups) parsed.sales_follow_ups = [];
       if (!parsed.ai_agent_executions) parsed.ai_agent_executions = [];
+      // Seed idempotente: adiciona somente agentes ausentes e preserva ajustes existentes.
+      if (!parsed.ai_team_agents) parsed.ai_team_agents = [];
+      const seededTeamAgents = buildSeedTeamAgents(DEFAULT_COMPANY_ID);
+      for (const seededAgent of seededTeamAgents) {
+        if (!parsed.ai_team_agents.some((agent) => agent.company_id === seededAgent.company_id && agent.slug === seededAgent.slug)) {
+          parsed.ai_team_agents.push(seededAgent);
+        }
+      }
+      if (!parsed.ai_team_operation) parsed.ai_team_operation = buildDefaultAiTeamOperation(DEFAULT_COMPANY_ID);
       if (!parsed.ai_agent_schedules || parsed.ai_agent_schedules.length === 0) {
         parsed.ai_agent_schedules = buildDefaultSchedules();
       }
