@@ -24,15 +24,15 @@ async function resolveCompanyUuid(companyId: string): Promise<string> {
 function applyConfigToMemory(config: PersistedProspectingConfig): void {
   const db = loadDb();
   db.ai_team_agents = (db.ai_team_agents || []).filter(
-    (item) => !(item.company_id === config.companyId && item.slug === 'jorge-prospeccao'),
+    (item) => !((item.company_id === config.companyId || item.company_id === DEFAULT_COMPANY_ID) && item.slug === 'jorge-prospeccao'),
   );
   db.ai_team_agents.push(config.agent);
   db.ai_agent_schedules = (db.ai_agent_schedules || []).filter(
-    (item) => !(item.company_id === config.companyId && item.worker_service === 'prospecting'),
+    (item) => !((item.company_id === config.companyId || item.company_id === DEFAULT_COMPANY_ID) && item.worker_service === 'prospecting'),
   );
   db.ai_agent_schedules.push(config.schedule);
   db.ai_team_operations = (db.ai_team_operations || []).filter(
-    (item) => item.company_id !== config.companyId,
+    (item) => item.company_id !== config.companyId && item.company_id !== DEFAULT_COMPANY_ID,
   );
   db.ai_team_operations.push(config.operation);
 }
@@ -292,7 +292,7 @@ export async function loadProspectingExecutionHistoryFromSupabase(
     duration_ms: Number(row.duration_ms || 0),
   }) as AiAgentExecution);
   const otherExecutions = (db.ai_agent_executions || []).filter(
-    (item) => !(item.company_id === resolvedCompanyId && item.task_type === 'prospeccao_automatica'),
+    (item) => !((item.company_id === resolvedCompanyId || item.company_id === DEFAULT_COMPANY_ID) && item.task_type === 'prospeccao_automatica'),
   );
   db.ai_agent_executions = [...loaded, ...otherExecutions]
     .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
