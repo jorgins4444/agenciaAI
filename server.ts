@@ -2761,14 +2761,14 @@ app.patch('/api/ai/agent', requireAuth, (req: AuthRequest, res) => {
 app.patch('/api/ai/schedules/:id', requireAuth, async (req: AuthRequest, res) => {
   const schema = z.object({
     enabled: z.boolean().optional(),
-    run_hour: z.string().regex(/^\\d{2}:\\d{2}$/).optional(),
+    run_hour: z.string().regex(/^\d{2}:\d{2}$/).optional(),
     days_of_week: z.array(z.enum(['seg', 'ter', 'qua', 'qui', 'sex', 'sab', 'dom'])).min(1).optional(),
     cities: z.array(z.string().trim().min(2).max(80)).optional(),
     niches: z.array(z.string().trim().min(2).max(80)).optional(),
     lead_limit: z.number().int().min(1).max(200).optional(),
     max_daily_runs: z.number().int().min(1).max(24).optional(),
-    allowed_contact_start: z.string().regex(/^\\d{2}:\\d{2}$/).optional(),
-    allowed_contact_end: z.string().regex(/^\\d{2}:\\d{2}$/).optional(),
+    allowed_contact_start: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+    allowed_contact_end: z.string().regex(/^\d{2}:\d{2}$/).optional(),
     auto_pause_on_error: z.boolean().optional(),
   });
   const parsed = schema.safeParse(req.body);
