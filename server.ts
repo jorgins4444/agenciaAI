@@ -126,6 +126,7 @@ import {
   testProspectingEngine,
 } from './server/prospectingEngines.ts';
 import { TavilyKeyManager } from './server/tavilyKeyManager.ts';
+import { buildDefaultAiTeamOperation, buildSeedTeamAgents } from './server/seedData.ts';
 import { getSupabaseSyncStatus, syncSnapshotToSupabase } from './server/supabaseSync.ts';
 import {
   DEFAULT_COMPANY_ID,
@@ -2520,6 +2521,20 @@ app.get('/api/ai/config', requireAuth, (req: AuthRequest, res) => {
   const db = loadDb();
   const envStatus = getProviderEnvStatus();
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  let teamChanged = false;
+  if (!db.ai_team_agents) db.ai_team_agents = [];
+  for (const seededAgent of buildSeedTeamAgents(companyId)) {
+    if (!db.ai_team_agents.some((agent) => agent.company_id === companyId && agent.slug === seededAgent.slug)) {
+      db.ai_team_agents.push(seededAgent);
+      teamChanged = true;
+    }
+  }
+  if (!db.ai_team_operations) db.ai_team_operations = [];
+  if (!db.ai_team_operations.some((operation) => operation.company_id === companyId)) {
+    db.ai_team_operations.push(buildDefaultAiTeamOperation(companyId));
+    teamChanged = true;
+  }
+  if (teamChanged) persistDb();
   const providers = db.ai_providers
     .filter((p) => p.provider === 'gemini' || p.provider === 'nvidia' || p.provider === 'zai')
     .map((p) => ({
@@ -2532,7 +2547,7 @@ app.get('/api/ai/config', requireAuth, (req: AuthRequest, res) => {
     providers,
     agent: db.ai_agent,
     team_agents: (db.ai_team_agents || []).filter((agent) => agent.company_id === companyId),
-    team_operation: db.ai_team_operation?.company_id === companyId ? db.ai_team_operation : null,
+    team_operation: (db.ai_team_operations || []).find((operation) => operation.company_id === companyId) || null,
     logs: db.ai_usage_logs.slice(0, 50),
     executions: (db.ai_agent_executions || []).filter((e) => e.company_id === companyId).slice(0, 40),
     schedules: (db.ai_agent_schedules || []).filter((s) => s.company_id === companyId),
