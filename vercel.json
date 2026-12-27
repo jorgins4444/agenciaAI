@@ -9,11 +9,35 @@
     }
   },
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/index.ts" },
-    { "source": "/mcp", "destination": "/api/index.ts" },
-    { "source": "/mcp/(.*)", "destination": "/api/index.ts" },
-    { "source": "/oauth/(.*)", "destination": "/api/index.ts" },
-    { "source": "/.well-known/(.*)", "destination": "/api/index.ts" },
-    { "source": "/((?!api/|mcp(?:/|$)|oauth/|\\.well-known/).*)", "destination": "/index.html" }
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/mcp",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/mcp/(.*)",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/oauth/(.*)",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/.well-known/(.*)",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/((?!api/|mcp(?:/|$)|oauth/|\\.well-known/).*)",
+      "destination": "/index.html"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/cron/prospecting",
+      "schedule": "0 12,15,18,20 * * 1-5"
+    }
   ]
 }
