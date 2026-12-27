@@ -40,7 +40,7 @@ function hasSuppression(db: ReturnType<typeof loadDb>, phone: string, email: str
   });
 }
 
-function getCandidateQualityReason(candidate: TavilyCandidate): string | null {
+export function getCandidateQualityReason(candidate: TavilyCandidate): string | null {
   if (!candidate.company_name?.trim() || candidate.company_name.trim().length < 2) return 'Nome empresarial insuficiente';
   if (!isValidPublicSourceUrl(candidate.source_url || '')) return 'Fonte pública inválida ou ausente';
   if (isExampleOrFictitiousLead({
