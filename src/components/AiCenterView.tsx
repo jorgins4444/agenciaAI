@@ -13,6 +13,8 @@ import { apiRequest } from '../lib/api';
 import { formatBRL, formatDateBR } from '../lib/formatters';
 import type {
   AiAgentConfig,
+  AiTeamAgent,
+  AiTeamOperationConfig,
   AiAgentExecution,
   AiAgentLog,
   AiAgentSchedule,
@@ -90,6 +92,8 @@ export const AiCenterView: React.FC = () => {
   const [providers, setProviders] = useState<AiProviderConfig[]>([]);
   const [editingProviderId, setEditingProviderId] = useState<string>('prov-gemini');
   const [agent, setAgent] = useState<AiAgentConfig | null>(null);
+  const [teamAgents, setTeamAgents] = useState<AiTeamAgent[]>([]);
+  const [teamOperation, setTeamOperation] = useState<AiTeamOperationConfig | null>(null);
   const [leads, setLeads] = useState<Lead[]>([]);
 
   const [taskType, setTaskType] = useState('teste_ferramentas');
@@ -116,7 +120,7 @@ export const AiCenterView: React.FC = () => {
   const loadData = () => {
     Promise.all([
       apiRequest<AiDashboardData>('/api/ai/dashboard'),
-      apiRequest<{ providers: AiProviderConfig[]; agent: AiAgentConfig }>('/api/ai/config'),
+      apiRequest<{ providers: AiProviderConfig[]; agent: AiAgentConfig; team_agents?: AiTeamAgent[]; team_operation?: AiTeamOperationConfig | null }>('/api/ai/config'),
       apiRequest<{ leads: Lead[] }>('/api/leads'),
     ])
       .then(([d, cfg, l]) => {
@@ -127,6 +131,8 @@ export const AiCenterView: React.FC = () => {
           setEditingProviderId(list[0].id);
         }
         setAgent(cfg.agent);
+        setTeamAgents(cfg.team_agents || []);
+        setTeamOperation(cfg.team_operation || null);
         setLeads(l.leads);
         if (!selectedLeadId && l.leads.length > 0) setSelectedLeadId(l.leads[0].id);
       })
@@ -370,6 +376,47 @@ export const AiCenterView: React.FC = () => {
 
       {error && <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg p-3">{error}</div>}
       {feedback && <div className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg p-3">{feedback}</div>}
+
+      {/* Equipe especializada — os agentes permanecem pausados até ativação deliberada */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-end justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-white">Equipe de três agentes</h2>
+            <p className="text-xs text-slate-400">Perfis separados, permissões explícitas e ativação manual controlada.</p>
+          </div>
+          <span className="text-[11px] text-amber-300">Todos iniciam pausados</span>
+        </div>
+        <div className="grid md:grid-cols-3 gap-3">
+          {teamAgents.map((teamAgent) => (
+            <article key={teamAgent.id} className="p-4 rounded-xl bg-[#0E1117] border border-white/[0.08] space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-white">{teamAgent.display_name}</h3>
+                  <p className="text-[11px] text-slate-400 mt-1">{teamAgent.role}</p>
+                </div>
+                <span className={`text-[10px] rounded-full px-2 py-1 ${teamAgent.enabled ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}`}>
+                  {teamAgent.enabled ? 'Ativo' : 'Pausado'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-300 leading-relaxed">{teamAgent.description}</p>
+              <div className="text-[11px] text-slate-400">
+                Autonomia: <strong className="text-slate-200">{teamAgent.autonomy_mode.replaceAll('_', ' ')}</strong>
+              </div>
+              <div className="text-[11px] text-slate-500">
+                {teamAgent.allowed_tools.length} ferramentas permitidas · {teamAgent.denied_actions.length} ações bloqueadas
+              </div>
+            </article>
+          ))}
+        </div>
+        {teamOperation && (
+          <div className="rounded-xl border border-white/[0.08] bg-[#0E1117] p-3 text-xs text-slate-300">
+            <div className="font-medium text-white mb-1">Operação configurada</div>
+            <div>Região: {teamOperation.states.join(', ')} · Meta: {teamOperation.daily_lead_goal} leads qualificados/dia · Fuso: {teamOperation.timezone}</div>
+            <div className="mt-1">Prioridades: {teamOperation.priority_cities.map((item) => `${item.city}/${item.state}`).join(' → ')}</div>
+            <div className="mt-1 text-amber-300">Aprovação humana exigida antes de contato, proposta e produção.</div>
+          </div>
+        )}
+      </section>
 
       {/* Status dos provedores integrados */}
       {dash?.providers_status && dash.providers_status.length > 0 && (
