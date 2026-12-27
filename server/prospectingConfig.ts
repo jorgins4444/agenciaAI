@@ -256,19 +256,5 @@ export async function recordProspectingRun(
     throw new Error(`Falha ao gravar o histórico de execução da prospecção: ${executionError?.message || 'registro não retornado'}`);
   }
 
-  const logLevel = normalizedStatus === 'erro' ? 'erro' : normalizedStatus === 'bloqueado' ? 'aviso' : 'info';
-  const { error: logError } = await sb.from('ai_agent_logs').insert({
-    company_id: resolvedCompanyId,
-    execution_id: executionRow.id,
-    agent_id: agentRow?.id || null,
-    level: logLevel,
-    source: 'jorge-prospeccao',
-    message: execution.summary.slice(0, 2000),
-    metadata: {
-      status: execution.status,
-      duration_ms: Math.max(0, Math.round(execution.durationMs)),
-    },
-    created_at: runAt,
-  });
-  if (logError) throw new Error(`Falha ao gravar o log da prospecção: ${logError.message}`);
+
 }
