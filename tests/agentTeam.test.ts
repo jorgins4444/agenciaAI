@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildDefaultAiTeamOperation, buildSeedTeamAgents } from '../server/seedData.ts';
+import { buildDefaultSchedules } from '../server/store.ts';
 import { getCandidateQualityReason } from '../server/prospectingAgent.ts';
 import type { TavilyCandidate } from '../src/types/domain.ts';
 
-test('cria exatamente os três agentes especializados e os mantém pausados', () => {
+test('ativa somente o agente Jorge — Prospecção para validação', () => {
   const agents = buildSeedTeamAgents('company-test');
   assert.equal(agents.length, 3);
   assert.deepEqual(agents.map((agent) => agent.slug), [
@@ -12,7 +13,17 @@ test('cria exatamente os três agentes especializados e os mantém pausados', ()
     'jorge-silva-comercial',
     'jorge-cardoso-programador',
   ]);
-  assert.ok(agents.every((agent) => agent.company_id === 'company-test' && !agent.enabled));
+  assert.ok(agents.every((agent) => agent.company_id === 'company-test'));
+  assert.equal(agents.find((agent) => agent.slug === 'jorge-prospeccao')?.enabled, true);
+  assert.ok(agents.filter((agent) => agent.slug !== 'jorge-prospeccao').every((agent) => !agent.enabled));
+});
+
+test('o cron de prospecção está habilitado para até 100 leads por dia', () => {
+  const schedule = buildDefaultSchedules().find((item) => item.worker_service === 'prospecting');
+  assert.ok(schedule);
+  assert.equal(schedule.enabled, true);
+  assert.equal(schedule.lead_limit, 100);
+  assert.equal(schedule.max_daily_runs, 1);
 });
 
 test('o agente de prospecção não recebe permissão para enviar mensagens', () => {
