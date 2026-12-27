@@ -87,6 +87,8 @@ export async function runWorkerCycle(
   activeWorkers.add(`${companyId}:${worker}`);
   const now = new Date().toISOString();
   let finalStatus = 'concluido';
+  let finalSummary = '';
+  const startedAt = Date.now();
 
   try {
     let summary = '';
@@ -253,6 +255,7 @@ export async function runWorkerCycle(
       }
     }
 
+    finalSummary = summary;
     if (!db.ai_agent_logs) db.ai_agent_logs = [];
     db.ai_agent_logs.unshift({
       id: `aglog-${crypto.randomUUID().slice(0, 8)}`,
@@ -267,6 +270,8 @@ export async function runWorkerCycle(
     return { worker, status: finalStatus, summary, details };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
+    finalStatus = 'erro';
+    finalSummary = msg;
     if (!db.ai_agent_logs) db.ai_agent_logs = [];
     db.ai_agent_logs.unshift({
       id: `aglog-${crypto.randomUUID().slice(0, 8)}`,
@@ -281,7 +286,11 @@ export async function runWorkerCycle(
   } finally {
     if (worker === 'prospecting') {
       try {
-        await recordProspectingRun(companyId, now);
+        await recordProspectingRun(companyId, now, {
+          status: finalStatus,
+          summary: finalSummary || 'Ciclo de prospecção finalizado sem resumo.',
+          durationMs: Date.now() - startedAt,
+        });
       } catch (err) {
         console.error('Falha ao persistir a última execução do Jorge Prospecção:', err);
       }
