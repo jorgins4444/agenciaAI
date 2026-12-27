@@ -371,6 +371,86 @@ function buildTools(): ToolDefinition[] {
       },
     },
     {
+      name: 'ai_agent_update',
+      description: 'Atualiza pelo MCP a identidade, personalidade, regras comerciais, gatilhos de transferência e parâmetros do agente comercial principal no ERP. Use sempre que o administrador solicitar mudanças nas regras do agente.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', minLength: 2, maxLength: 80 },
+          personality: { type: 'string', minLength: 10, maxLength: 600 },
+          rules: { type: 'array', items: { type: 'string', minLength: 3, maxLength: 500 }, maxItems: 30 },
+          handoff_triggers: { type: 'array', items: { type: 'string', minLength: 3, maxLength: 300 }, maxItems: 20 },
+          initial_price: { type: 'number', minimum: 0, maximum: 100000 },
+          hosting_price: { type: 'number', minimum: 0, maximum: 10000 },
+          domain_price: { type: 'number', minimum: 0, maximum: 10000 },
+          maintenance_price: { type: 'number', minimum: 0, maximum: 10000 },
+          max_discount_pct: { type: 'number', minimum: 0, maximum: 50 },
+          is_active: { type: 'boolean' },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const input = z.object({
+          name: z.string().trim().min(2).max(80).optional(),
+          personality: z.string().trim().min(10).max(600).optional(),
+          rules: z.array(z.string().trim().min(3).max(500)).max(30).optional(),
+          handoff_triggers: z.array(z.string().trim().min(3).max(300)).max(20).optional(),
+          initial_price: z.number().min(0).max(100000).optional(),
+          hosting_price: z.number().min(0).max(10000).optional(),
+          domain_price: z.number().min(0).max(10000).optional(),
+          maintenance_price: z.number().min(0).max(10000).optional(),
+          max_discount_pct: z.number().min(0).max(50).optional(),
+          is_active: z.boolean().optional(),
+        }).strict().refine((value) => Object.keys(value).length > 0, 'Informe ao menos um campo para atualizar.');
+        const parsed = input.parse(args);
+        const db = loadDb();
+        Object.assign(db.ai_agent, parsed);
+        persistDb();
+        logActivity('ai_agent', db.ai_agent.id, 'atualizacao_mcp', 'Configuração e regras do agente comercial atualizadas via MCP.', 'Integração MCP');
+        return { agent: db.ai_agent, updated_fields: Object.keys(parsed) };
+      },
+    },
+    {
+      name: 'ai_team_agent_update',
+      description: 'Atualiza instruções operacionais e permissões de um agente especializado da equipe pelo MCP, sem ativá-lo automaticamente.',
+      inputSchema: {
+        type: 'object',
+        required: ['slug'],
+        properties: {
+          slug: { type: 'string', minLength: 2, maxLength: 80 },
+          system_instructions: { type: 'string', minLength: 20, maxLength: 6000 },
+          description: { type: 'string', minLength: 5, maxLength: 500 },
+          role: { type: 'string', minLength: 3, maxLength: 160 },
+          enabled: { type: 'boolean' },
+          autonomy_mode: { type: 'string', enum: ['assistido', 'aprovacao_obrigatoria', 'manual'] },
+          allowed_tools: { type: 'array', items: { type: 'string', minLength: 2, maxLength: 120 }, maxItems: 50 },
+          denied_actions: { type: 'array', items: { type: 'string', minLength: 2, maxLength: 120 }, maxItems: 50 },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => {
+        const input = z.object({
+          slug: z.string().trim().min(2).max(80),
+          system_instructions: z.string().trim().min(20).max(6000).optional(),
+          description: z.string().trim().min(5).max(500).optional(),
+          role: z.string().trim().min(3).max(160).optional(),
+          enabled: z.boolean().optional(),
+          autonomy_mode: z.enum(['assistido', 'aprovacao_obrigatoria', 'manual']).optional(),
+          allowed_tools: z.array(z.string().trim().min(2).max(120)).max(50).optional(),
+          denied_actions: z.array(z.string().trim().min(2).max(120)).max(50).optional(),
+        }).strict().refine((value) => Object.keys(value).length > 1, 'Informe ao menos um campo além de slug.');
+        const parsed = input.parse(args);
+        const db = loadDb();
+        const agent = (db.ai_team_agents || []).find((item) => item.company_id === DEFAULT_COMPANY_ID && item.slug === parsed.slug);
+        if (!agent) throw new Error('Agente especializado não encontrado para esta empresa.');
+        const { slug: _slug, ...updates } = parsed;
+        Object.assign(agent, updates, { updated_at: new Date().toISOString() });
+        persistDb();
+        logActivity('ai_team_agent', agent.id, 'atualizacao_mcp', `${agent.display_name} atualizado via MCP.`, 'Integração MCP');
+        return { agent, updated_fields: Object.keys(updates) };
+      },
+    },
+    {
       name: 'automation_status',
       description: 'Retorna o estado do agendador e tarefas de automação do ERP.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
