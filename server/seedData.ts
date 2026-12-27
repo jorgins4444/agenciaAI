@@ -663,7 +663,7 @@ export function buildDefaultAiTeamOperation(companyId = DEFAULT_COMPANY_ID): AiT
       { city: 'São Luís', state: 'MA', priority: 4 },
     ],
     products: ['Sites institucionais', 'Catálogos digitais', 'Lojas virtuais', 'Sistemas personalizados'],
-    daily_lead_goal: 30,
+    daily_lead_goal: 100,
     timezone: 'America/Sao_Paulo',
     business_hours: { start: '09:00', end: '18:00', weekdays: ['seg', 'ter', 'qua', 'qui', 'sex'] },
     require_human_approval_before_proposal: true,
