@@ -43,7 +43,7 @@ import {
   sortWhatsAppTemplates,
 } from './server/whatsappTemplates.ts';
 import { REGISTERED_CITY_STATES, getCitiesForState } from './src/data/brazilianCities.ts';
-import { loadProspectingConfigFromSupabase, setProspectingAgentEnabled } from './server/prospectingConfig.ts';
+import { loadProspectingConfigFromSupabase, loadProspectingExecutionHistoryFromSupabase, setProspectingAgentEnabled } from './server/prospectingConfig.ts';
 import { enqueuePersistentTask, runWorkerCycle, type WorkerServiceName } from './server/agentWorkers.ts';
 import {
   discoverBusinessDigitalPresence,
@@ -2518,10 +2518,20 @@ const requireWorkerOrAuth = (req: AuthRequest, res: Response, next: NextFunction
   requireAuth(req, res, next);
 };
 
-app.get('/api/ai/config', requireAuth, (req: AuthRequest, res) => {
+app.get('/api/ai/config', requireAuth, async (req: AuthRequest, res) => {
   const db = loadDb();
   const envStatus = getProviderEnvStatus();
-  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  let companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  if (isSupabaseMode()) {
+    try {
+      const persistedConfig = await loadProspectingConfigFromSupabase(companyId);
+      companyId = persistedConfig.companyId;
+      await loadProspectingExecutionHistoryFromSupabase(companyId, 40);
+    } catch (err: unknown) {
+      safeError(res, 503, err instanceof Error ? err.message : 'Não foi possível carregar a configuração persistida da Central de IA.');
+      return;
+    }
+  }
   let teamChanged = false;
   if (!db.ai_team_agents) db.ai_team_agents = [];
   for (const seededAgent of buildSeedTeamAgents(companyId)) {
@@ -2562,10 +2572,20 @@ app.get('/api/ai/config', requireAuth, (req: AuthRequest, res) => {
   });
 });
 
-app.get('/api/ai/dashboard', requireAuth, (req: AuthRequest, res) => {
+app.get('/api/ai/dashboard', requireAuth, async (req: AuthRequest, res) => {
   const db = loadDb();
   const envStatus = getProviderEnvStatus();
-  const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  let companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
+  if (isSupabaseMode()) {
+    try {
+      const persistedConfig = await loadProspectingConfigFromSupabase(companyId);
+      companyId = persistedConfig.companyId;
+      await loadProspectingExecutionHistoryFromSupabase(companyId, 40);
+    } catch (err: unknown) {
+      safeError(res, 503, err instanceof Error ? err.message : 'Não foi possível carregar o painel persistido da Central de IA.');
+      return;
+    }
+  }
   const geminiCfg = db.ai_providers.find((p) => p.provider === 'gemini');
   const providersStatus = db.ai_providers
     .filter((p) => p.provider === 'gemini' || p.provider === 'nvidia' || p.provider === 'zai')
