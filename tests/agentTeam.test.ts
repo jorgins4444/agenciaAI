@@ -95,7 +95,7 @@ test('o agente rejeita candidato sem fonte pública verificável', () => {
 });
 
 test('o agente rejeita candidato com qualidade regular', () => {
-  assert.match(getCandidateQualityReason({ ...qualifiedCandidate, data_quality: 'regular' }) || '', /qualidade dos dados/i);
+  assert.match(getCandidateQualityReason({ ...qualifiedCandidate, data_quality: 'regular' }) || '', /qualidade de dados/i);
 });
 
 test('o agente rejeita candidato sem telefone, e-mail ou presença digital', () => {
