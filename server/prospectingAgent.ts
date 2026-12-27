@@ -324,7 +324,7 @@ export async function runProspectingAgentCycle(companyId = DEFAULT_COMPANY_ID, a
             p_identity_keys: claimedIdentityKeys,
           });
         }
-        throw new Error(\`Falha ao reservar identidades de leads: \${error.message}\`);
+        throw new Error(`Falha ao reservar identidades de leads: ${error.message}`);
       }
       if (Array.isArray(data) && data.length === keys.length) {
         importableCandidates.push(candidate);
