@@ -19,3 +19,8 @@ jobs:
       - run: npm test
       - run: npm run lint
       - run: npm run build
+      - name: Validate standalone MCP server
+        working-directory: mcp-server
+        run: |
+          npm install --no-package-lock
+          npm run typecheck

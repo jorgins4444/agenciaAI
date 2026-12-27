@@ -128,7 +128,7 @@ import {
 } from './server/prospectingEngines.ts';
 import { TavilyKeyManager } from './server/tavilyKeyManager.ts';
 import { buildDefaultAiTeamOperation, buildSeedTeamAgents } from './server/seedData.ts';
-import { getSupabaseSyncStatus, syncSnapshotToSupabase } from './server/supabaseSync.ts';
+import { getSupabaseSyncStatus, syncSnapshotToSupabase, toUuid } from './server/supabaseSync.ts';
 import {
   DEFAULT_COMPANY_ID,
   SESSION_TTL_SECONDS,
@@ -173,7 +173,7 @@ app.set('trust proxy', 1);
 // Preserva corpo bruto para validação HMAC de webhooks
 app.use(
   express.json({
-    limit: '2mb',
+    limit: '4.3mb',
     verify: (req: Request & { rawBody?: Buffer }, _res, buf) => {
       req.rawBody = buf;
     },
@@ -2135,6 +2135,197 @@ app.delete('/api/templates/:id', requireAuth, (req, res) => {
   db.templates = db.templates.filter((t) => t.id !== req.params.id);
   persistDb();
   res.json({ ok: true });
+});
+
+
+// ============================================================================
+// BIBLIOTECA DE MÍDIA (Supabase Storage + metadados por empresa)
+// ============================================================================
+const MEDIA_BUCKET = 'media-library';
+const MEDIA_MIME_EXTENSIONS: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'application/pdf': 'pdf',
+  'video/mp4': 'mp4',
+};
+
+app.get('/api/media', requireAuth, async (req: AuthRequest, res) => {
+  const sb = getSupabaseAdmin();
+  if (!sb || !isSupabaseMode()) {
+    safeError(res, 503, 'Biblioteca de mídia indisponível: configure o Supabase Storage.');
+    return;
+  }
+  const companyUuid = toUuid(req.user?.company_id || DEFAULT_COMPANY_ID);
+  if (!companyUuid) {
+    safeError(res, 400, 'Empresa inválida para consultar a biblioteca.');
+    return;
+  }
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+  let query = sb.from('media_assets').select('*').eq('company_id', companyUuid).order('created_at', { ascending: false }).limit(limit);
+  if (typeof req.query.category === 'string' && req.query.category.trim()) query = query.eq('category', req.query.category.trim());
+  if (typeof req.query.q === 'string' && req.query.q.trim()) {
+    const term = req.query.q.trim().replace(/[,%()]/g, ' ');
+    query = query.or(`file_name.ilike.%${term}%,title.ilike.%${term}%`);
+  }
+  const { data, error } = await query;
+  if (error) {
+    safeError(res, 500, 'Não foi possível consultar a biblioteca de mídia.');
+    return;
+  }
+  res.json({ assets: data || [], bucket: MEDIA_BUCKET });
+});
+
+app.post('/api/media/upload', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    file_name: z.string().trim().min(1).max(180),
+    mime_type: z.string().trim().min(3).max(100),
+    file_base64: z.string().min(16).max(4_200_000),
+    title: z.string().trim().max(180).optional(),
+    category: z.string().trim().max(60).optional().default('geral'),
+    tags: z.array(z.string().trim().min(1).max(40)).max(20).optional().default([]),
+    lead_id: z.string().max(100).optional(),
+    demo_id: z.string().max(100).optional(),
+    template_id: z.string().max(100).optional(),
+    metadata: z.record(z.string(), z.unknown()).optional().default({}),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Arquivo inválido ou acima do limite permitido (3 MB).');
+    return;
+  }
+  const extension = MEDIA_MIME_EXTENSIONS[parsed.data.mime_type.toLowerCase()];
+  if (!extension) {
+    safeError(res, 415, 'Formato não permitido. Use JPG, PNG, WEBP, GIF, PDF ou MP4.');
+    return;
+  }
+  const base64 = parsed.data.file_base64.replace(/^data:[^;]+;base64,/, '').replace(/\s/g, '');
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(base64)) {
+    safeError(res, 400, 'Conteúdo Base64 inválido.');
+    return;
+  }
+  const buffer = Buffer.from(base64, 'base64');
+  if (!buffer.length || buffer.length > 3 * 1024 * 1024) {
+    safeError(res, 413, 'O arquivo deve ter até 3 MB.');
+    return;
+  }
+  const sb = getSupabaseAdmin();
+  if (!sb || !isSupabaseMode()) {
+    safeError(res, 503, 'Configure o Supabase Storage antes de enviar arquivos.');
+    return;
+  }
+  const companyUuid = toUuid(req.user?.company_id || DEFAULT_COMPANY_ID);
+  if (!companyUuid) {
+    safeError(res, 400, 'Empresa inválida para armazenar o arquivo.');
+    return;
+  }
+  const id = crypto.randomUUID();
+  const safeName = parsed.data.file_name.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 120) || `arquivo.${extension}`;
+  const objectPath = `${companyUuid}/${id}/${safeName}`;
+  const { error: uploadError } = await sb.storage.from(MEDIA_BUCKET).upload(objectPath, buffer, {
+    contentType: parsed.data.mime_type.toLowerCase(),
+    cacheControl: '31536000',
+    upsert: false,
+  });
+  if (uploadError) {
+    safeError(res, 502, `Falha ao armazenar arquivo: ${uploadError.message.slice(0, 180)}`);
+    return;
+  }
+  const publicUrl = sb.storage.from(MEDIA_BUCKET).getPublicUrl(objectPath).data.publicUrl;
+  const row = {
+    id,
+    company_id: companyUuid,
+    bucket_id: MEDIA_BUCKET,
+    object_path: objectPath,
+    file_name: safeName,
+    title: parsed.data.title || parsed.data.file_name,
+    category: parsed.data.category,
+    mime_type: parsed.data.mime_type.toLowerCase(),
+    size_bytes: buffer.length,
+    public_url: publicUrl,
+    tags: parsed.data.tags,
+    lead_id: parsed.data.lead_id || null,
+    demo_id: parsed.data.demo_id || null,
+    template_id: parsed.data.template_id || null,
+    metadata: parsed.data.metadata,
+    created_by: req.user?.id || null,
+  };
+  const { data, error: insertError } = await sb.from('media_assets').insert(row).select('*').single();
+  if (insertError) {
+    await sb.storage.from(MEDIA_BUCKET).remove([objectPath]);
+    safeError(res, 500, 'Arquivo enviado, mas não foi possível registrar seus metadados.');
+    return;
+  }
+  logActivity('media', id, 'upload', `Arquivo adicionado à biblioteca: ${safeName}`, req.user?.full_name || 'Integração MCP');
+  res.status(201).json({ asset: data, public_url: publicUrl });
+});
+
+app.get('/api/media/:id', requireAuth, async (req: AuthRequest, res) => {
+  const sb = getSupabaseAdmin();
+  const companyUuid = toUuid(req.user?.company_id || DEFAULT_COMPANY_ID);
+  if (!sb || !companyUuid) {
+    safeError(res, 503, 'Biblioteca de mídia indisponível.');
+    return;
+  }
+  const { data, error } = await sb.from('media_assets').select('*').eq('id', req.params.id).eq('company_id', companyUuid).maybeSingle();
+  if (error || !data) {
+    safeError(res, 404, 'Mídia não encontrada.');
+    return;
+  }
+  res.json({ asset: data });
+});
+
+app.patch('/api/media/:id/attach', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    lead_id: z.string().max(100).nullable().optional(),
+    demo_id: z.string().max(100).nullable().optional(),
+    template_id: z.string().max(100).nullable().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success || Object.values(parsed.data || {}).every((value) => value === undefined)) {
+    safeError(res, 400, 'Informe ao menos um vínculo válido para a mídia.');
+    return;
+  }
+  const sb = getSupabaseAdmin();
+  const companyUuid = toUuid(req.user?.company_id || DEFAULT_COMPANY_ID);
+  if (!sb || !companyUuid) {
+    safeError(res, 503, 'Biblioteca de mídia indisponível.');
+    return;
+  }
+  const { data, error } = await sb.from('media_assets').update({ ...parsed.data, updated_at: new Date().toISOString() })
+    .eq('id', req.params.id).eq('company_id', companyUuid).select('*').maybeSingle();
+  if (error || !data) {
+    safeError(res, 404, 'Mídia não encontrada ou vínculo não atualizado.');
+    return;
+  }
+  res.json({ asset: data });
+});
+
+app.delete('/api/media/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  const sb = getSupabaseAdmin();
+  const companyUuid = toUuid(req.user?.company_id || DEFAULT_COMPANY_ID);
+  if (!sb || !companyUuid) {
+    safeError(res, 503, 'Biblioteca de mídia indisponível.');
+    return;
+  }
+  const { data: asset, error: readError } = await sb.from('media_assets').select('object_path,bucket_id')
+    .eq('id', req.params.id).eq('company_id', companyUuid).maybeSingle();
+  if (readError || !asset) {
+    safeError(res, 404, 'Mídia não encontrada.');
+    return;
+  }
+  const { error: storageError } = await sb.storage.from(asset.bucket_id).remove([asset.object_path]);
+  if (storageError) {
+    safeError(res, 502, 'Não foi possível remover o arquivo do Storage.');
+    return;
+  }
+  const { error: deleteError } = await sb.from('media_assets').delete().eq('id', req.params.id).eq('company_id', companyUuid);
+  if (deleteError) {
+    safeError(res, 500, 'Arquivo removido do Storage, mas o registro não foi excluído.');
+    return;
+  }
+  res.json({ ok: true, id: req.params.id });
 });
 
 // ============================================================================
