@@ -178,7 +178,7 @@ export function buildDefaultCommercialPlaybook(companyId: string): WhatsAppTempl
       stage_order: 1,
       category: 'UTILITY',
       body_text:
-        'Olá {{nome}}! Tudo bem? Aqui é {{agente}}, consultor comercial da {{agencia}}. Vi o trabalho da {{empresa}} em {{cidade}} e entrei em contato para apresentar uma ideia prática de presença digital para o seu negócio. Posso te explicar rapidamente? (Se preferir não receber mensagens, é só responder SAIR.)',
+        'Olá, {{nome}}, tudo bem? Aqui é da equipe comercial da 3I Soluções Tecnológicas Comercial. O responsável pelo atendimento é Jorge Silva, Analista Comercial. Estou entrando em contato para apresentar uma possível solução de catálogo digital ou site para a {{empresa}}, em {{cidade}}. Você tem interesse em receber uma explicação breve? Se preferir não receber mensagens, responda SAIR.',
     },
     {
       id: 'tpl-wa-qualificacao',
