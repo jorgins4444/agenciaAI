@@ -2777,10 +2777,6 @@ app.patch('/api/ai/schedules/:id', requireAuth, async (req: AuthRequest, res) =>
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
   const sched = (db.ai_agent_schedules || []).find((item) => item.id === req.params.id && item.company_id === companyId);
   if (!sched) { safeError(res, 404, 'Agendamento não encontrado.'); return; }
-  if (sched.worker_service === 'prospecting' && parsed.data.run_hour && parsed.data.run_hour !== '09:00') {
-    safeError(res, 400, 'No plano Vercel Hobby, o horário da prospecção fica fixo às 09:00 de Brasília.');
-    return;
-  }
   const nextSchedule = { ...sched, ...parsed.data };
   const dayNumbers: Record<string, string> = { dom: '0', seg: '1', ter: '2', qua: '3', qui: '4', sex: '5', sab: '6' };
   const selectedDays = (nextSchedule.days_of_week || []).map((day) => dayNumbers[day]).filter(Boolean);
@@ -2921,8 +2917,9 @@ app.get('/api/cron/prospecting', async (req: AuthRequest, res) => {
     const weekdayMap: Record<string, string> = { Mon: 'seg', Tue: 'ter', Wed: 'qua', Thu: 'qui', Fri: 'sex', Sat: 'sab', Sun: 'dom' };
     const localDay = weekdayMap[local.weekday] || '';
     const scheduledHour = String(schedule.run_hour || '09:00').slice(0, 2);
-    if (!localDay || !(schedule.days_of_week || []).includes(localDay) || local.hour !== scheduledHour) {
-      res.json({ worker: 'prospecting', status: 'fora_do_horario', summary: `Sem execução: programação definida para ${(schedule.days_of_week || []).join(', ')} às ${schedule.run_hour} (${schedule.timezone}).`, details: { local_day: localDay, local_hour: local.hour } });
+    const scheduledMinute = String(schedule.run_hour || '09:00').slice(3, 5);
+    if (!localDay || !(schedule.days_of_week || []).includes(localDay) || local.hour !== scheduledHour || local.minute !== scheduledMinute) {
+      res.json({ worker: 'prospecting', status: 'fora_do_horario', summary: `Sem execução: programação definida para ${(schedule.days_of_week || []).join(', ')} às ${schedule.run_hour} (${schedule.timezone}).`, details: { local_day: localDay, local_hour: local.hour, local_minute: local.minute } });
       return;
     }
     const result = await runWorkerCycle('prospecting', config.companyId, 'Vercel Cron', 'auto');
