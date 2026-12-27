@@ -2531,6 +2531,8 @@ app.get('/api/ai/config', requireAuth, (req: AuthRequest, res) => {
   res.json({
     providers,
     agent: db.ai_agent,
+    team_agents: (db.ai_team_agents || []).filter((agent) => agent.company_id === companyId),
+    team_operation: db.ai_team_operation?.company_id === companyId ? db.ai_team_operation : null,
     logs: db.ai_usage_logs.slice(0, 50),
     executions: (db.ai_agent_executions || []).filter((e) => e.company_id === companyId).slice(0, 40),
     schedules: (db.ai_agent_schedules || []).filter((s) => s.company_id === companyId),
