@@ -578,6 +578,7 @@ export interface WhatsAppTemplate {
 
 export interface HumanHandoff {
   id: string;
+  agent_id?: string | null;
   company_id: string;
   conversation_id: string;
   lead_id: string | null;
@@ -637,6 +638,7 @@ export interface ToolCallRecord {
 
 export interface AiAgentExecution {
   id: string;
+  agent_id?: string | null;
   company_id: string;
   worker_name: string;
   task_type: string;
@@ -677,6 +679,7 @@ export interface AiAgentSchedule {
 
 export interface AiAgentLog {
   id: string;
+  agent_id?: string | null;
   company_id: string;
   level: 'info' | 'aviso' | 'erro';
   source: string;
