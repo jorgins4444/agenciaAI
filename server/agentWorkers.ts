@@ -5,6 +5,7 @@ import { executeAiRequest, hasAnyConfiguredAiProvider, isProviderConfigured, typ
 import { enqueueZaiJob } from './zaiService.ts';
 import { sendWhatsAppMessage } from './whatsappService.ts';
 import { runProspectingAgentCycle } from './prospectingAgent.ts';
+import { loadProspectingConfigFromSupabase, recordProspectingRun } from './prospectingConfig.ts';
 
 export type WorkerServiceName =
   | 'prospecting'
@@ -70,6 +71,10 @@ export async function runWorkerCycle(
   }
 
   const db = loadDb();
+  if (worker === 'prospecting') {
+    const persistedConfig = await loadProspectingConfigFromSupabase(companyId);
+    companyId = persistedConfig.companyId;
+  }
   if (!db.scheduler.enabled && actor === 'Cloud Scheduler' && worker !== 'prospecting') {
     return {
       worker,
@@ -274,6 +279,13 @@ export async function runWorkerCycle(
     persistDb();
     return { worker, status: 'erro', summary: msg, details: {} };
   } finally {
+    if (worker === 'prospecting') {
+      try {
+        await recordProspectingRun(companyId, now);
+      } catch (err) {
+        console.error('Falha ao persistir a última execução do Jorge Prospecção:', err);
+      }
+    }
     activeWorkers.delete(`${companyId}:${worker}`);
   }
 }
