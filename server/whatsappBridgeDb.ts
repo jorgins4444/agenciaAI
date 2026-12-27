@@ -513,6 +513,7 @@ export async function hasSupabaseEventId(eventKey: string): Promise<boolean> {
       .from('whatsapp_webhook_events')
       .select('event_key')
       .eq('event_key', eventKey)
+      .eq('processed', true)
       .maybeSingle();
     return !error && Boolean(data?.event_key);
   } catch {

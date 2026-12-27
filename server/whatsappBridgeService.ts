@@ -1852,10 +1852,8 @@ export async function processBridgeWebhookEvent(
   const db = loadDb();
   if (!db.whatsapp_webhook_events) db.whatsapp_webhook_events = [];
 
-  if (
-    db.whatsapp_webhook_events.some((e) => e.event_key === eventKey) ||
-    (await hasSupabaseEventId(eventKey))
-  ) {
+  const existingLocalEvent = db.whatsapp_webhook_events.find((e) => e.event_key === eventKey);
+  if (existingLocalEvent?.processed || (await hasSupabaseEventId(eventKey))) {
     return {
       ok: true,
       statusCode: 200,
@@ -1869,7 +1867,9 @@ export async function processBridgeWebhookEvent(
   const now = new Date().toISOString();
   const bridge = registerOrUpdateBridge({ companyId, bridge_id: bridgeId });
 
-  const eventRecord = {
+  // Retoma eventos que falharam anteriormente. Só eventos já processados são duplicatas;
+  // eventos pendentes/fracassados precisam poder ser reexecutados com o mesmo eventId.
+  const eventRecord = existingLocalEvent || {
     event_key: eventKey,
     event_type: eventType,
     bridge_id: bridgeId,
@@ -1878,13 +1878,20 @@ export async function processBridgeWebhookEvent(
     processed_at: null as string | null,
     processed: false,
   };
-  db.whatsapp_webhook_events.unshift(eventRecord);
-  if (db.whatsapp_webhook_events.length > 500) {
-    db.whatsapp_webhook_events = db.whatsapp_webhook_events.slice(0, 500);
+  eventRecord.event_type = eventType;
+  eventRecord.error_message = null;
+  eventRecord.processed = false;
+  eventRecord.processed_at = null;
+  if (!existingLocalEvent) {
+    db.whatsapp_webhook_events.unshift(eventRecord);
+    if (db.whatsapp_webhook_events.length > 500) {
+      db.whatsapp_webhook_events = db.whatsapp_webhook_events.slice(0, 500);
+    }
   }
 
   let processedMessages = 0;
   let updatedCommands = 0;
+  let deferredForMessage = false;
 
   try {
     // Qualquer evento autenticado renova last_seen_at e coloca bridge online (exceto offline explícito)
@@ -2000,6 +2007,12 @@ export async function processBridgeWebhookEvent(
         await persistMessageToSupabase(targetMsg);
       } else if (!isFailure) {
         bridge.last_outbound_at = now;
+        // O Bridge pode responder antes de sendMessageViaBridge terminar de
+        // persistir a mensagem. Não confirme o evento ainda: a outbox local
+        // repetirá o mesmo eventId até a mensagem existir no banco.
+        if (canonicalEventType.startsWith('message.') && cmdId) {
+          deferredForMessage = true;
+        }
       } else if (errMsg) {
         bridge.last_error = errMsg.slice(0, 300);
       }
@@ -2178,6 +2191,10 @@ export async function processBridgeWebhookEvent(
         }
         await persistConversationToSupabase(conv);
       }
+    }
+
+    if (deferredForMessage) {
+      throw new Error('Confirmação recebida antes da persistência da mensagem no ERP; aguardando nova tentativa idempotente.');
     }
 
     eventRecord.processed = true;
