@@ -105,6 +105,49 @@ export async function syncSnapshotToSupabase(db: AgencyDatabase): Promise<Supaba
       },
     ]);
 
+    // 1.1 Equipe especializada de agentes e política operacional
+    await upsertTable(
+      'ai_team_agents',
+      (db.ai_team_agents || [])
+        .filter((agent) => agent.company_id === DEFAULT_COMPANY_ID)
+        .map((agent) => ({
+          id: toUuid(agent.id),
+          company_id: companyUuid,
+          slug: agent.slug,
+          display_name: agent.display_name,
+          role: agent.role,
+          description: agent.description,
+          system_instructions: agent.system_instructions,
+          enabled: agent.enabled,
+          autonomy_mode: agent.autonomy_mode,
+          allowed_tools: agent.allowed_tools,
+          denied_actions: agent.denied_actions,
+          created_at: agent.created_at,
+          updated_at: agent.updated_at,
+        })),
+      'company_id,slug',
+    );
+    await upsertTable(
+      'ai_team_operations',
+      (db.ai_team_operations || [])
+        .filter((operation) => operation.company_id === DEFAULT_COMPANY_ID)
+        .map((operation) => ({
+          id: toUuid(operation.id),
+          company_id: companyUuid,
+          states: operation.states,
+          priority_cities: operation.priority_cities,
+          products: operation.products,
+          daily_lead_goal: operation.daily_lead_goal,
+          timezone: operation.timezone,
+          business_hours: operation.business_hours,
+          require_human_approval_before_proposal: operation.require_human_approval_before_proposal,
+          require_human_approval_before_contact: operation.require_human_approval_before_contact,
+          require_human_approval_before_production: operation.require_human_approval_before_production,
+          updated_at: operation.updated_at,
+        })),
+      'company_id',
+    );
+
     // 2. Leads (CRM)
     const leadIdSet = new Set(db.leads.map((l) => l.id));
     await upsertTable(
