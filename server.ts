@@ -2761,7 +2761,6 @@ app.patch('/api/ai/agent', requireAuth, (req: AuthRequest, res) => {
 app.patch('/api/ai/schedules/:id', requireAuth, async (req: AuthRequest, res) => {
   const schema = z.object({
     enabled: z.boolean().optional(),
-    run_hour: z.string().regex(/^\\d{2}:00$/).optional(),
     days_of_week: z.array(z.enum(['seg', 'ter', 'qua', 'qui', 'sex', 'sab', 'dom'])).min(1).optional(),
     cities: z.array(z.string().trim().min(2).max(80)).optional(),
     niches: z.array(z.string().trim().min(2).max(80)).optional(),
@@ -2910,8 +2909,8 @@ app.get('/api/cron/prospecting', async (req: AuthRequest, res) => {
     const weekdayMap: Record<string, string> = { Mon: 'seg', Tue: 'ter', Wed: 'qua', Thu: 'qui', Fri: 'sex', Sat: 'sab', Sun: 'dom' };
     const localDay = weekdayMap[local.weekday] || '';
     const scheduledHour = String(schedule.run_hour || '09:00').slice(0, 2);
-    if (!localDay || !(schedule.days_of_week || []).includes(localDay) || local.hour !== scheduledHour || local.minute !== '00') {
-      res.json({ worker: 'prospecting', status: 'fora_do_horario', summary: `Sem execução: programação definida para ${(schedule.days_of_week || []).join(', ')} às ${schedule.run_hour} (${schedule.timezone}).`, details: { local_day: localDay, local_hour: local.hour, local_minute: local.minute } });
+    if (!localDay || !(schedule.days_of_week || []).includes(localDay) || local.hour !== scheduledHour) {
+      res.json({ worker: 'prospecting', status: 'fora_do_horario', summary: `Sem execução: programação definida para ${(schedule.days_of_week || []).join(', ')} às ${schedule.run_hour} (${schedule.timezone}).`, details: { local_day: localDay, local_hour: local.hour } });
       return;
     }
     const result = await runWorkerCycle('prospecting', config.companyId, 'Vercel Cron', 'auto');
