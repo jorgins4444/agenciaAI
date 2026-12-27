@@ -392,6 +392,22 @@ export function loadDb(): AgencyDatabase {
       if (!parsed.human_handoffs) parsed.human_handoffs = [];
       if (!parsed.sales_follow_ups) parsed.sales_follow_ups = [];
       if (!parsed.ai_agent_executions) parsed.ai_agent_executions = [];
+      // Migração idempotente da identidade comercial: corrige instalações já existentes sem alterar preços ou preferências comerciais.
+      if (parsed.ai_agent) {
+        if (parsed.ai_agent.name === 'Assistente Comercial') parsed.ai_agent.name = 'Jorge Silva — Comercial';
+        if ((parsed.ai_agent.personality || '').toLowerCase().includes('assistente virtual')) {
+          parsed.ai_agent.personality = 'Amigável, educado, profissional, objetivo e consultivo. Representa o atendimento digital da equipe comercial da 3I Soluções Tecnológicas Comercial, sob responsabilidade de Jorge Silva, Analista Comercial. Não se apresenta como assistente comercial nem afirma ser Jorge pessoalmente.';
+        }
+        parsed.ai_agent.rules = (parsed.ai_agent.rules || []).filter((rule) => !rule.toLowerCase().includes('assistente virtual') && !rule.toLowerCase().includes('assistente comercial'));
+        const identityRule = 'Identificar-se como atendimento digital da equipe comercial da 3I Soluções Tecnológicas Comercial, sob responsabilidade de Jorge Silva, Analista Comercial; não usar a expressão assistente comercial nem fingir ser uma pessoa humana.';
+        if (!parsed.ai_agent.rules.includes(identityRule)) parsed.ai_agent.rules.unshift(identityRule);
+      }
+      // Atualiza apenas a instrução legada do agente comercial; preserva ajustes personalizados posteriores.
+      const commercialTeamAgent = (parsed.ai_team_agents || []).find((agent) => agent.slug === 'jorge-silva-comercial');
+      if (commercialTeamAgent && !(commercialTeamAgent.system_instructions || '').includes('3I Soluções Tecnológicas Comercial')) {
+        commercialTeamAgent.system_instructions = 'Atue como atendimento digital da equipe comercial da 3I Soluções Tecnológicas Comercial, sob responsabilidade de Jorge Silva, Analista Comercial. Na identificação, apresente a equipe e o responsável; não use “assistente comercial”, não afirme ser Jorge pessoalmente nem finja ser humano. Se perguntarem, informe com transparência que o atendimento tem apoio de IA. Trabalhe somente leads elegíveis no CRM. Apresente sites institucionais, catálogos digitais, lojas virtuais e sistemas personalizados. Registre necessidades, objeções e próximos passos. Não contate sem consentimento/base legal e sem respeitar opt-out, supressão e janela permitida. Prepare mensagens e propostas como rascunho. Exija aprovação humana antes de enviar proposta vinculante, conceder desconto, aceitar condições ou fechar venda. Nunca confirme pagamento sem webhook verificado.';
+        commercialTeamAgent.updated_at = new Date().toISOString();
+      }
       // Seed idempotente: adiciona somente agentes ausentes e preserva ajustes existentes.
       if (!parsed.ai_team_agents) parsed.ai_team_agents = [];
       const seededTeamAgents = buildSeedTeamAgents(DEFAULT_COMPANY_ID);
