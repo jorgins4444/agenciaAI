@@ -93,8 +93,8 @@ DECLARE
   v_inserted TEXT[];
   v_expected INTEGER;
 BEGIN
-  SELECT COUNT(DISTINCT key) INTO v_expected
-  FROM unnest(COALESCE(p_identity_keys, ARRAY[]::TEXT[])) AS key;
+  SELECT COUNT(DISTINCT identity_key) INTO v_expected
+  FROM unnest(COALESCE(p_identity_keys, ARRAY[]::TEXT[])) AS u(identity_key);
   IF v_expected = 0 THEN RETURN NULL; END IF;
 
   WITH inserted AS (
