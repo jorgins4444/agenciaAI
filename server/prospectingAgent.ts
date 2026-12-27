@@ -18,7 +18,7 @@ function localDateKey(date: Date, timezone: string): string {
     timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
   }).formatToParts(date);
   const part = (type: string) => parts.find((item) => item.type === type)?.value || '';
-  return \`${part("year")}-${part("month")}-${part("day")}\`;
+  return `${part("year")}-${part("month")}-${part("day")}`;
 }
 
 function companyUuid(raw: string): string {
@@ -207,13 +207,13 @@ function getCandidateIdentityKeys(candidate: TavilyCandidate): string[] {
   const domain = normalizedDomain(candidate.current_website || '');
   const name = candidate.company_name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
   return [
-    candidate.source_external_id ? \`source:\${candidate.source_external_id}\` : '',
-    cnpj ? \`cnpj:\${cnpj}\` : '',
-    phone ? \`phone:\${phone}\` : '',
-    whatsapp ? \`phone:\${whatsapp}\` : '',
-    email ? \`email:\${email}\` : '',
-    domain ? \`domain:\${domain}\` : '',
-    name ? \`name:\${name}\` : '',
+    candidate.source_external_id ? `source:${candidate.source_external_id}` : '',
+    cnpj ? `cnpj:${cnpj}` : '',
+    phone ? `phone:${phone}` : '',
+    whatsapp ? `phone:${whatsapp}` : '',
+    email ? `email:${email}` : '',
+    domain ? `domain:${domain}` : '',
+    name ? `name:${name}` : '',
   ].filter(Boolean);
 }
 
