@@ -208,14 +208,67 @@ export async function setProspectingAgentEnabled(
   return updated;
 }
 
-export async function recordProspectingRun(companyId: string, runAt = new Date().toISOString()): Promise<void> {
+export async function recordProspectingRun(
+  companyId: string,
+  runAt = new Date().toISOString(),
+  execution: { status: string; summary: string; durationMs: number } = {
+    status: 'concluido',
+    summary: 'Ciclo de prospecção executado.',
+    durationMs: 0,
+  },
+): Promise<void> {
   if (!isSupabaseMode()) return;
   const sb = getSupabaseAdmin();
   if (!sb) throw new Error('Cliente administrativo do Supabase indisponível para registrar a execução.');
   const resolvedCompanyId = await resolveCompanyUuid(companyId);
-  const { error } = await sb.from('ai_agent_schedules')
+
+  const { error: scheduleError } = await sb.from('ai_agent_schedules')
     .update({ last_run_at: runAt, updated_at: runAt })
     .eq('company_id', resolvedCompanyId)
     .eq('worker_service', 'prospecting');
-  if (error) throw new Error(`Falha ao registrar a última execução da prospecção: ${error.message}`);
+  if (scheduleError) throw new Error(`Falha ao registrar a última execução da prospecção: ${scheduleError.message}`);
+
+  const normalizedStatus = execution.status === 'erro' || execution.status === 'falha'
+    ? 'erro'
+    : execution.status === 'pausado' || execution.status === 'limite_diario'
+      ? 'bloqueado'
+      : 'sucesso';
+  const { data: agentRow, error: agentError } = await sb.from('ai_team_agents')
+    .select('id')
+    .eq('company_id', resolvedCompanyId)
+    .eq('slug', 'jorge-prospeccao')
+    .maybeSingle();
+  if (agentError) throw new Error(`Falha ao localizar o agente para auditar a execução: ${agentError.message}`);
+
+  const { data: executionRow, error: executionError } = await sb.from('ai_agent_executions').insert({
+    company_id: resolvedCompanyId,
+    worker_name: 'Jorge — Prospecção',
+    agent_id: agentRow?.id || null,
+    task_type: 'prospeccao_automatica',
+    model: 'keenable-search',
+    tools_called: ['keenable.search', 'lead.verify', 'crm.leads.create'],
+    status: normalizedStatus,
+    error_message: normalizedStatus === 'sucesso' ? null : execution.summary.slice(0, 1000),
+    duration_ms: Math.max(0, Math.round(execution.durationMs)),
+    created_at: runAt,
+  }).select('id').single();
+  if (executionError || !executionRow) {
+    throw new Error(`Falha ao gravar o histórico de execução da prospecção: ${executionError?.message || 'registro não retornado'}`);
+  }
+
+  const logLevel = normalizedStatus === 'erro' ? 'erro' : normalizedStatus === 'bloqueado' ? 'aviso' : 'info';
+  const { error: logError } = await sb.from('ai_agent_logs').insert({
+    company_id: resolvedCompanyId,
+    execution_id: executionRow.id,
+    agent_id: agentRow?.id || null,
+    level: logLevel,
+    source: 'jorge-prospeccao',
+    message: execution.summary.slice(0, 2000),
+    metadata: {
+      status: execution.status,
+      duration_ms: Math.max(0, Math.round(execution.durationMs)),
+    },
+    created_at: runAt,
+  });
+  if (logError) throw new Error(`Falha ao gravar o log da prospecção: ${logError.message}`);
 }
