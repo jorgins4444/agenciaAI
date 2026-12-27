@@ -2687,6 +2687,25 @@ app.patch('/api/ai/team/agents/:slug', requireAuth, requireAdmin, (req: AuthRequ
   }
   teamAgent.enabled = parsed.data.enabled;
   teamAgent.updated_at = new Date().toISOString();
+
+  // A ativação de Jorge liga também o worker agendado e aplica a nova cota.
+  if (slug === 'jorge-prospeccao') {
+    const operation = (db.ai_team_operations || []).find((item) => item.company_id === companyId)
+      || (db.ai_team_operations || []).find((item) => item.company_id === DEFAULT_COMPANY_ID);
+    if (operation) {
+      operation.daily_lead_goal = 100;
+      operation.updated_at = new Date().toISOString();
+    }
+    const prospectingSchedule = (db.ai_agent_schedules || []).find(
+      (item) => item.company_id === companyId && item.worker_service === 'prospecting',
+    ) || (db.ai_agent_schedules || []).find((item) => item.worker_service === 'prospecting');
+    if (prospectingSchedule) {
+      prospectingSchedule.enabled = parsed.data.enabled;
+      prospectingSchedule.lead_limit = 30;
+      prospectingSchedule.max_daily_runs = 4;
+      prospectingSchedule.updated_at = new Date().toISOString();
+    }
+  }
   persistDb();
   logActivity('ai_team_agent', teamAgent.id, parsed.data.enabled ? 'ativacao' : 'pausa',
     `${teamAgent.display_name} ${parsed.data.enabled ? 'ativado' : 'pausado'}.`,
@@ -2839,6 +2858,31 @@ const VALID_WORKERS = new Set<WorkerServiceName>([
   'follow_ups',
   'reports',
 ]);
+
+app.get('/api/cron/prospecting', async (req: AuthRequest, res) => {
+  const cronSecret = process.env.CRON_SECRET || '';
+  const authorization = String(req.headers.authorization || '');
+  const provided = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+  if (!cronSecret || !provided) {
+    res.status(401).json({ error: 'CRON_SECRET não configurado ou ausente.' });
+    return;
+  }
+  const expected = Buffer.from(cronSecret);
+  const actual = Buffer.from(provided);
+  if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+    res.status(401).json({ error: 'Credencial do cron inválida.' });
+    return;
+  }
+
+  const db = loadDb();
+  const schedule = (db.ai_agent_schedules || []).find((item) => item.worker_service === 'prospecting' && item.enabled);
+  if (!schedule) {
+    res.json({ worker: 'prospecting', status: 'pausado', summary: 'Agendamento de prospecção desativado.' });
+    return;
+  }
+  const result = await runWorkerCycle('prospecting', schedule.company_id, 'Cloud Scheduler', 'auto');
+  res.json(result);
+});
 
 app.post('/api/workers/:worker/run', requireWorkerOrAuth, async (req: AuthRequest, res) => {
   const worker = req.params.worker as WorkerServiceName;
