@@ -329,8 +329,10 @@ export const AiCenterView: React.FC = () => {
         method: 'PATCH',
         body: JSON.stringify({
           enabled: scheduleDraft.enabled,
+          run_hour: scheduleDraft.run_hour,
           days_of_week: scheduleDraft.days_of_week,
           lead_limit: Number(scheduleDraft.lead_limit),
+          max_daily_runs: Number(scheduleDraft.max_daily_runs),
           allowed_contact_start: scheduleDraft.allowed_contact_start,
           allowed_contact_end: scheduleDraft.allowed_contact_end,
           auto_pause_on_error: scheduleDraft.auto_pause_on_error,
@@ -880,7 +882,7 @@ export const AiCenterView: React.FC = () => {
               {editingScheduleId === s.id && scheduleDraft && (
                 <form onSubmit={handleSaveSchedule} className="mx-5 mb-5 p-4 rounded-xl border border-[#4F6BFF]/30 bg-[#08090C] space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div><h3 className="text-sm font-semibold text-white">Editar agendamento: {s.label}</h3><p className="text-[11px] text-slate-400">Execução diária às 09h de Brasília (janela aproximada de 09h a 10h no plano atual).</p></div>
+                    <div><h3 className="text-sm font-semibold text-white">Editar agendamento: {s.label}</h3><p className="text-[11px] text-slate-400">{scheduleDraft.worker_service === 'prospecting' ? 'No plano Hobby, a prospecção é chamada uma vez ao dia entre 09h e 10h (Brasília).' : `Horário configurado: ${scheduleDraft.run_hour} (${scheduleDraft.timezone}).`}</p></div>
                     <label className="inline-flex items-center gap-2 text-xs text-slate-200"><input type="checkbox" checked={scheduleDraft.enabled} onChange={(e) => setScheduleDraft({ ...scheduleDraft, enabled: e.target.checked })} />Agendamento ativo</label>
                   </div>
                   <div className="space-y-2"><label className="block text-xs text-slate-400">Dias de execução</label>
@@ -893,8 +895,9 @@ export const AiCenterView: React.FC = () => {
                     </div>
                   </div>
                   <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                    <label className="space-y-1 text-xs text-slate-400">Horário de execução<input disabled value="09:00 (Brasília)" className="w-full h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.10] text-slate-400 opacity-80" /></label>
+                    <label className="space-y-1 text-xs text-slate-400">Horário de execução<input type="time" step={3600} disabled={scheduleDraft.worker_service === 'prospecting'} value={scheduleDraft.run_hour} onChange={(e) => setScheduleDraft({ ...scheduleDraft, run_hour: e.target.value })} className="w-full h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.10] text-white disabled:text-slate-400" /></label>
                     <label className="space-y-1 text-xs text-slate-400">Leads por execução<input type="number" min={1} max={200} value={scheduleDraft.lead_limit} onChange={(e) => setScheduleDraft({ ...scheduleDraft, lead_limit: Number(e.target.value) })} className="w-full h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.10] text-white" /></label>
+                    <label className="space-y-1 text-xs text-slate-400">Execuções máximas/dia<input type="number" min={1} max={24} disabled={scheduleDraft.worker_service === 'prospecting'} value={scheduleDraft.max_daily_runs} onChange={(e) => setScheduleDraft({ ...scheduleDraft, max_daily_runs: Number(e.target.value) })} className="w-full h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.10] text-white disabled:text-slate-400" /></label>
                     <label className="inline-flex items-center gap-2 self-end pb-2 text-xs text-slate-300"><input type="checkbox" checked={scheduleDraft.auto_pause_on_error} onChange={(e) => setScheduleDraft({ ...scheduleDraft, auto_pause_on_error: e.target.checked })} />Pausar automaticamente em erro</label>
                     <label className="space-y-1 text-xs text-slate-400">Início da janela de contato<input type="time" value={scheduleDraft.allowed_contact_start} onChange={(e) => setScheduleDraft({ ...scheduleDraft, allowed_contact_start: e.target.value })} className="w-full h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.10] text-white" /></label>
                     <label className="space-y-1 text-xs text-slate-400">Fim da janela de contato<input type="time" value={scheduleDraft.allowed_contact_end} onChange={(e) => setScheduleDraft({ ...scheduleDraft, allowed_contact_end: e.target.value })} className="w-full h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.10] text-white" /></label>
