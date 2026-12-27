@@ -188,7 +188,7 @@ export function buildDefaultCommercialPlaybook(companyId: string): WhatsAppTempl
       stage_order: 2,
       category: 'UTILITY',
       body_text:
-        'Perfeito, {{nome}}! Hoje a {{empresa}} já conta com um site ou cardápio/catálogo digital próprio para facilitar os pedidos e passar mais credibilidade no Google e no WhatsApp? Pergunto isso para te mostrar apenas o que realmente faz sentido para vocês.',
+        'Obrigado, {{nome}}! Para entender o que seria útil para a {{empresa}}: vocês já divulgam os produtos ou serviços em um catálogo online ou site? O que ajudaria mais hoje: organizar fotos e informações, apresentar a empresa na internet ou facilitar pedidos e contatos? Vou considerar somente recursos que possamos confirmar e entregar.',
     },
     {
       id: 'tpl-wa-apresentacao',
@@ -198,7 +198,7 @@ export function buildDefaultCommercialPlaybook(companyId: string): WhatsAppTempl
       stage_order: 3,
       category: 'MARKETING',
       body_text:
-        'Ótimo, {{nome}}! Preparamos uma prévia demonstrativa personalizada para {{empresa}} ({{nicho}} em {{cidade}}), já adaptada para celular e com botão direto para o seu WhatsApp: {{link_demo}}. Dá uma olhada sem compromisso e me diga o que achou do visual!',
+        'Preparei uma prévia demonstrativa para a {{empresa}}, considerando o segmento {{nicho}}. Você pode visualizar aqui: {{link_demo}}. É apenas uma demonstração para avaliação, não um site publicado nem uma contratação. Se algum item ou informação estiver incorreto, me avise para ajustarmos.',
     },
     {
       id: 'tpl-wa-proposta',
@@ -208,7 +208,7 @@ export function buildDefaultCommercialPlaybook(companyId: string): WhatsAppTempl
       stage_order: 4,
       category: 'UTILITY',
       body_text:
-        'Que bom que gostou, {{nome}}! Para colocar o site da {{empresa}} no ar com domínio próprio, responsivo e pronto para converter clientes, o investimento é:\n• Implantação única: {{valor_inicial}}\n• Hospedagem gerenciada: {{valor_mensal}}/mês\nInclui ajustes iniciais com a identidade da sua marca e suporte na publicação. Quer que eu te envie a proposta formalizada?',
+        'Obrigado pelo interesse, {{nome}}! A referência atual para o projeto é: implantação a partir de {{valor_inicial}} e hospedagem de {{valor_mensal}} por mês. Domínio e manutenção opcional são discriminados separadamente na proposta, com valores e periodicidade confirmados antes de qualquer aceite. O escopo, prazo e condições finais serão enviados por escrito para sua aprovação. Quer receber essa proposta?',
     },
     {
       id: 'tpl-wa-objecoes',
@@ -218,7 +218,7 @@ export function buildDefaultCommercialPlaybook(companyId: string): WhatsAppTempl
       stage_order: 5,
       category: 'UTILITY',
       body_text:
-        'Entendo totalmente, {{nome}}! Como se trata de um investimento pensado para gerar retorno trazendo novos clientes para {{empresa}}, podemos começar no formato mais enxuto e já te entrego tudo pronto para uso. Ficou alguma dúvida específica sobre o projeto ou forma de pagamento?',
+        'Entendo, {{nome}}. Posso detalhar o que está incluído, os custos recorrentes e o que fica fora do escopo para você decidir com tranquilidade. Não prometemos aumento de vendas ou resultados específicos. Qual ponto você gostaria de esclarecer?',
     },
     {
       id: 'tpl-wa-negativa-insistencia',
@@ -228,7 +228,7 @@ export function buildDefaultCommercialPlaybook(companyId: string): WhatsAppTempl
       stage_order: 5,
       category: 'UTILITY',
       body_text:
-        'Entendo perfeitamente, {{nome}}! Respeito o momento da {{empresa}}. Só para não deixar passar: muitos clientes fecham conosco justamente por não precisarem se preocupar com parte técnica e passarem a receber mais contatos pelo WhatsApp e Google. Posso deixar o link da prévia salvo para você olhar em 1 minuto quando puder? Se preferir encerrar por aqui, é só avisar.',
+        'Sem problema, {{nome}}. Obrigado por avaliar a ideia. Não vou insistir. Se quiser retomar em outro momento, é só nos chamar. Se preferir não receber novas mensagens, responda SAIR.',
     },
     {
       id: 'tpl-wa-followup',
@@ -238,7 +238,7 @@ export function buildDefaultCommercialPlaybook(companyId: string): WhatsAppTempl
       stage_order: 6,
       category: 'UTILITY',
       body_text:
-        'Olá {{nome}}, passando rapidamente para confirmar se conseguiu avaliar a demonstração e a proposta da {{agencia}} para {{empresa}}. Se quiser ajustar algum detalhe antes de decidir, estou por aqui! (Para encerrar o contato, responda SAIR.)',
+        'Olá, {{nome}}! Conforme combinamos, estou retomando o assunto da presença digital da {{empresa}}. Ainda faz sentido conversar sobre a proposta? Se não for o momento, me avise e encerro os retornos.',
     },
     {
       id: 'tpl-wa-retorno-30d',
@@ -248,7 +248,7 @@ export function buildDefaultCommercialPlaybook(companyId: string): WhatsAppTempl
       stage_order: 6,
       category: 'UTILITY',
       body_text:
-        'Combinado, {{nome}}! Sei que cada fase da {{empresa}} tem suas prioridades. Vou agendar aqui para voltar a falar com você daqui a 30 dias, só para saber se já faz sentido retomarmos a conversa sobre a presença digital da empresa — tudo bem por você? (Caso prefira não receber retorno, basta responder SAIR.)',
+        'Combinado, {{nome}}. Posso voltar a falar com você daqui a 30 dias sobre a solução digital para a {{empresa}}? Só farei esse retorno se você confirmar. Se preferir não receber novas mensagens, responda SAIR.',
     },
     {
       id: 'tpl-wa-agradecimento',
@@ -258,7 +258,7 @@ export function buildDefaultCommercialPlaybook(companyId: string): WhatsAppTempl
       stage_order: 6,
       category: 'UTILITY',
       body_text:
-        'Muito obrigado pela atenção e sinceridade, {{nome}}! Desejo muito sucesso para a {{empresa}} em {{cidade}}. Não vou insistir por aqui — caso no futuro queiram colocar um site, cardápio ou catálogo profissional no ar com a {{agencia}}, nossas portas estarão sempre abertas. Um abraço!',
+        'Obrigado pela atenção, {{nome}}! Respeito sua decisão e encerro o contato por aqui. Se no futuro a {{empresa}} quiser avaliar um site ou catálogo digital, estaremos à disposição. Sucesso para vocês!',
     },
     {
       id: 'tpl-wa-fechamento',
@@ -268,7 +268,7 @@ export function buildDefaultCommercialPlaybook(companyId: string): WhatsAppTempl
       stage_order: 7,
       category: 'UTILITY',
       body_text:
-        'Excelente decisão, {{nome}}! Para oficializarmos o projeto da {{empresa}} e já iniciar a publicação, preciso apenas confirmar: razão social ou nome completo do responsável, CPF/CNPJ para emissão, domínio desejado e seu e-mail principal. Assim que confirmar, envio o link de pagamento oficial e damos início!',
+        'Se desejar avançar, {{nome}}, enviaremos uma proposta formal com escopo, valores, periodicidade, prazo e responsabilidades. Só consideraremos a contratação concluída após seu aceite explícito e confirmação do pagamento por um canal oficial. Não envie dados pessoais ou documentos por aqui sem necessidade.',
     },
     {
       id: 'tpl-wa-pos-venda',
@@ -278,7 +278,7 @@ export function buildDefaultCommercialPlaybook(companyId: string): WhatsAppTempl
       stage_order: 8,
       category: 'UTILITY',
       body_text:
-        'Seja muito bem-vindo(a) à {{agencia}}, {{nome}}! Recebemos a confirmação da {{empresa}} e nosso time já começou a configurar seu projeto. Por aqui vamos alinhar logo, fotos e horários de atendimento para colocar tudo no ar o quanto antes.',
+        'Olá, {{nome}}! Seja bem-vindo(a) à {{agencia}}. O pagamento e a contratação da {{empresa}} foram confirmados pela nossa equipe. Vamos alinhar os materiais e as próximas etapas conforme a proposta aprovada. Se esta confirmação não corresponder ao que aconteceu, fale com um atendente antes de prosseguirmos.',
     },
   ];
 
