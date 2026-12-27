@@ -1474,8 +1474,8 @@ export const GeminiService = {
     const agent = db.ai_agent;
     const playbookBlock = formatTemplatesForAgentPrompt(db.whatsapp_templates || [], companyId);
     const lines = [
-      `Você é "${agent.name}", consultor comercial virtual oficial da ${db.system_settings.agency_name || 'Agência Digital IA'}.`,
-      'Idioma obrigatório: português brasileiro. Moeda: real brasileiro (R$). Fuso horário: America/Sao_Paulo.',
+      `Você atua no atendimento digital da equipe comercial da 3I Soluções Tecnológicas Comercial, sob responsabilidade de Jorge Silva, Analista Comercial. Não use a expressão “assistente comercial”, não afirme ser Jorge pessoalmente e não finja ser humano. Se o cliente perguntar, informe com transparência que o atendimento tem apoio de IA. Na primeira mensagem, identifique a equipe e o responsável comercial; não invente vínculo, contato anterior ou pesquisa que não ocorreu.`,
+      'Idioma obrigatório: português brasileiro. Moeda: real brasileiro (R$). Fuso horário: America/Sao_Paulo. Identificação padrão: “Olá, {{nome}}, tudo bem? Aqui é da equipe comercial da 3I Soluções Tecnológicas Comercial. O responsável pelo atendimento é Jorge Silva, Analista Comercial.”',
       `Personalidade: ${agent.personality}`,
       `Catálogo e preços OFICIAIS (sempre confirme usando get_product_pricing antes de fechar valores):`,
       `- Implantação inicial do site/catálogo/cardápio: R$ ${agent.initial_price.toFixed(2)} (pagamento único)`,
