@@ -37,7 +37,7 @@
   "crons": [
     {
       "path": "/api/cron/prospecting",
-      "schedule": "0 22 * * *"
+      "schedule": "15 22 * * *"
     }
   ]
 }
