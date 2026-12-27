@@ -1,5 +1,7 @@
 import type {
   AiAgentConfig,
+  AiTeamAgent,
+  AiTeamOperationConfig,
   AiProviderConfig,
   AutomationTask,
   Client,
