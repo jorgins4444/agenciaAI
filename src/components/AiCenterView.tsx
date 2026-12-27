@@ -116,6 +116,9 @@ export const AiCenterView: React.FC = () => {
   const [savingProvider, setSavingProvider] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
+  const [scheduleDraft, setScheduleDraft] = useState<AiAgentSchedule | null>(null);
+  const [savingSchedule, setSavingSchedule] = useState(false);
 
   const loadData = () => {
     Promise.all([
@@ -310,12 +313,40 @@ export const AiCenterView: React.FC = () => {
     loadData();
   };
 
-  const handleUpdateScheduleHour = async (sched: AiAgentSchedule, run_hour: string) => {
-    await apiRequest(`/api/ai/schedules/${sched.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ run_hour }),
-    });
-    loadData();
+  const handleEditSchedule = (sched: AiAgentSchedule) => {
+    setEditingScheduleId(sched.id);
+    setScheduleDraft({ ...sched, days_of_week: [...(sched.days_of_week || [])] });
+  };
+
+  const handleSaveSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!scheduleDraft) return;
+    setError(null);
+    setFeedback(null);
+    setSavingSchedule(true);
+    try {
+      await apiRequest(`/api/ai/schedules/${scheduleDraft.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          enabled: scheduleDraft.enabled,
+          run_hour: scheduleDraft.run_hour,
+          days_of_week: scheduleDraft.days_of_week,
+          lead_limit: Number(scheduleDraft.lead_limit),
+          max_daily_runs: Number(scheduleDraft.max_daily_runs),
+          allowed_contact_start: scheduleDraft.allowed_contact_start,
+          allowed_contact_end: scheduleDraft.allowed_contact_end,
+          auto_pause_on_error: scheduleDraft.auto_pause_on_error,
+        }),
+      });
+      setFeedback(`Programação de ${scheduleDraft.label} salva com sucesso.`);
+      setEditingScheduleId(null);
+      setScheduleDraft(null);
+      loadData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Não foi possível salvar o agendamento.');
+    } finally {
+      setSavingSchedule(false);
+    }
   };
 
   const configuredProvidersCount = (dash?.providers_status || []).filter((p) => p.configured).length;
@@ -839,24 +870,43 @@ export const AiCenterView: React.FC = () => {
                     </div>
                   )}
                 </div>
-                <div className="flex items-center gap-3">
-                  <input
-                    type="time"
-                    value={s.run_hour}
-                    onChange={(e) => handleUpdateScheduleHour(s, e.target.value)}
-                    className="h-9 px-2.5 rounded-lg bg-[#08090C] border border-white/[0.10] font-mono text-xs text-white"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => handleToggleSchedule(s)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
-                      s.enabled ? 'bg-emerald-500/15 text-emerald-300' : 'bg-white/[0.06] text-slate-400'
-                    }`}
-                  >
-                    {s.enabled ? 'Ativo' : 'Pausado'}
-                  </button>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-mono text-slate-300">{s.run_hour}</span>
+                  <button type="button" onClick={() => handleEditSchedule(s)} className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[#4F6BFF]/15 text-[#A9B8FF] hover:bg-[#4F6BFF]/25 cursor-pointer">Editar programação</button>
+                  <button type="button" onClick={() => handleToggleSchedule(s)} className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                    s.enabled ? 'bg-emerald-500/15 text-emerald-300' : 'bg-white/[0.06] text-slate-400'
+                  }`}>{s.enabled ? 'Ativo' : 'Pausado'}</button>
                 </div>
               </div>
+              {editingScheduleId === s.id && scheduleDraft && (
+                <form onSubmit={handleSaveSchedule} className="mx-5 mb-5 p-4 rounded-xl border border-[#4F6BFF]/30 bg-[#08090C] space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div><h3 className="text-sm font-semibold text-white">Editar agendamento: {s.label}</h3><p className="text-[11px] text-slate-400">Horário de Brasília · programação aplicada pelo cron automático.</p></div>
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-200"><input type="checkbox" checked={scheduleDraft.enabled} onChange={(e) => setScheduleDraft({ ...scheduleDraft, enabled: e.target.checked })} />Agendamento ativo</label>
+                  </div>
+                  <div className="space-y-2"><label className="block text-xs text-slate-400">Dias de execução</label>
+                    <div className="flex flex-wrap gap-2">
+                      { [['seg','Seg'],['ter','Ter'],['qua','Qua'],['qui','Qui'],['sex','Sex'],['sab','Sáb'],['dom','Dom']].map(([value,label]) => (
+                        <label key={value} className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.10] px-2.5 py-2 text-xs text-slate-200">
+                          <input type="checkbox" checked={scheduleDraft.days_of_week.includes(value)} onChange={(e) => setScheduleDraft({ ...scheduleDraft, days_of_week: e.target.checked ? [...scheduleDraft.days_of_week, value] : scheduleDraft.days_of_week.filter((day) => day !== value) })} />{label}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <label className="space-y-1 text-xs text-slate-400">Horário de execução<input type="time" step={3600} value={scheduleDraft.run_hour} onChange={(e) => setScheduleDraft({ ...scheduleDraft, run_hour: e.target.value })} className="w-full h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.10] text-white" /></label>
+                    <label className="space-y-1 text-xs text-slate-400">Leads por execução<input type="number" min={1} max={200} value={scheduleDraft.lead_limit} onChange={(e) => setScheduleDraft({ ...scheduleDraft, lead_limit: Number(e.target.value) })} className="w-full h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.10] text-white" /></label>
+                    <label className="space-y-1 text-xs text-slate-400">Execuções máximas/dia<input type="number" min={1} max={24} value={scheduleDraft.max_daily_runs} onChange={(e) => setScheduleDraft({ ...scheduleDraft, max_daily_runs: Number(e.target.value) })} className="w-full h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.10] text-white" /></label>
+                    <label className="inline-flex items-center gap-2 self-end pb-2 text-xs text-slate-300"><input type="checkbox" checked={scheduleDraft.auto_pause_on_error} onChange={(e) => setScheduleDraft({ ...scheduleDraft, auto_pause_on_error: e.target.checked })} />Pausar automaticamente em erro</label>
+                    <label className="space-y-1 text-xs text-slate-400">Início da janela de contato<input type="time" value={scheduleDraft.allowed_contact_start} onChange={(e) => setScheduleDraft({ ...scheduleDraft, allowed_contact_start: e.target.value })} className="w-full h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.10] text-white" /></label>
+                    <label className="space-y-1 text-xs text-slate-400">Fim da janela de contato<input type="time" value={scheduleDraft.allowed_contact_end} onChange={(e) => setScheduleDraft({ ...scheduleDraft, allowed_contact_end: e.target.value })} className="w-full h-9 px-2.5 rounded-lg bg-[#0E1117] border border-white/[0.10] text-white" /></label>
+                  </div>
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button type="button" onClick={() => { setEditingScheduleId(null); setScheduleDraft(null); }} className="px-3 py-2 rounded-lg text-xs text-slate-300 hover:bg-white/[0.06]">Cancelar</button>
+                    <button type="submit" disabled={savingSchedule || scheduleDraft.days_of_week.length === 0} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] disabled:opacity-50 text-xs font-semibold text-white"><Save className="w-3.5 h-3.5" />{savingSchedule ? 'Salvando...' : 'Salvar programação'}</button>
+                  </div>
+                </form>
+              )}
             ))}
           </div>
         </section>
