@@ -171,6 +171,24 @@ export const AiCenterView: React.FC = () => {
     }
   };
 
+  const handleToggleTeamAgent = async (teamAgent: AiTeamAgent) => {
+    setError(null);
+    setFeedback(null);
+    try {
+      const enabled = !teamAgent.enabled;
+      await apiRequest(`/api/ai/team/agents/${teamAgent.slug}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled }),
+      });
+      setTeamAgents((current) => current.map((item) => item.id === teamAgent.id
+        ? { ...item, enabled, updated_at: new Date().toISOString() }
+        : item));
+      setFeedback(`${teamAgent.display_name} ${enabled ? 'ativado' : 'pausado'}.`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Não foi possível alterar o estado do agente.');
+    }
+  };
+
   const handleRunWorkerNow = async () => {
     setError(null);
     setFeedback(null);
@@ -405,6 +423,13 @@ export const AiCenterView: React.FC = () => {
               <div className="text-[11px] text-slate-500">
                 {teamAgent.allowed_tools.length} ferramentas permitidas · {teamAgent.denied_actions.length} ações bloqueadas
               </div>
+              <button
+                type="button"
+                onClick={() => handleToggleTeamAgent(teamAgent)}
+                className={`w-full rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${teamAgent.enabled ? 'bg-amber-500/15 text-amber-200 hover:bg-amber-500/25' : 'bg-emerald-600/15 text-emerald-200 hover:bg-emerald-600/25'}`}
+              >
+                {teamAgent.enabled ? 'Pausar agente' : 'Ativar agente'}
+              </button>
             </article>
           ))}
         </div>
