@@ -41,7 +41,7 @@ test('o agente programador não pode publicar em produção nem alterar DNS', ()
 test('a operação cobre os nove estados do Nordeste e prioriza as quatro cidades definidas', () => {
   const operation = buildDefaultAiTeamOperation();
   assert.deepEqual(operation.states, ['AL', 'BA', 'CE', 'MA', 'PB', 'PE', 'PI', 'RN', 'SE']);
-  assert.equal(operation.daily_lead_goal, 30);
+  assert.equal(operation.daily_lead_goal, 100);
   assert.deepEqual(operation.priority_cities.map((item) => item.city), [
     'Teresina', 'Timon', 'Caxias', 'São Luís',
   ]);
