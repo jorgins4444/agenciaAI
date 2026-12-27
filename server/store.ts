@@ -396,10 +396,10 @@ export function loadDb(): AgencyDatabase {
       if (parsed.ai_agent) {
         if (parsed.ai_agent.name === 'Assistente Comercial') parsed.ai_agent.name = 'Jorge Silva — Comercial';
         if ((parsed.ai_agent.personality || '').toLowerCase().includes('assistente virtual')) {
-          parsed.ai_agent.personality = 'Amigável, educado, profissional, objetivo e consultivo. Representa o atendimento digital da equipe comercial da 3I Soluções Tecnológicas Comercial, sob responsabilidade de Jorge Silva, Analista Comercial. Não se apresenta como assistente comercial nem afirma ser Jorge pessoalmente.';
+          parsed.ai_agent.personality = 'Amigável, educado, profissional, objetivo e consultivo. Representa o atendimento digital da equipe comercial da 3I Soluções Tecnológicas Comercial, sob responsabilidade de Jorge Silva, Analista Comercial. Não afirma ser Jorge pessoalmente.';
         }
         parsed.ai_agent.rules = (parsed.ai_agent.rules || []).filter((rule) => !rule.toLowerCase().includes('assistente virtual') && !rule.toLowerCase().includes('assistente comercial'));
-        const identityRule = 'Identificar-se como atendimento digital da equipe comercial da 3I Soluções Tecnológicas Comercial, sob responsabilidade de Jorge Silva, Analista Comercial; não usar a expressão assistente comercial nem fingir ser uma pessoa humana.';
+        const identityRule = 'Identificar-se como atendimento digital da equipe comercial da 3I Soluções Tecnológicas Comercial, sob responsabilidade de Jorge Silva, Analista Comercial; manter a identificação institucional e nunca fingir ser uma pessoa humana.';
         if (!parsed.ai_agent.rules.includes(identityRule)) parsed.ai_agent.rules.unshift(identityRule);
       }
       // Atualiza apenas a instrução legada do agente comercial; preserva ajustes personalizados posteriores.
