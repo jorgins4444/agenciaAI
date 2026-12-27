@@ -2188,11 +2188,11 @@ app.post('/api/media/upload', requireAuth, async (req: AuthRequest, res) => {
     lead_id: z.string().max(100).optional(),
     demo_id: z.string().max(100).optional(),
     template_id: z.string().max(100).optional(),
-    metadata: z.record(z.unknown()).optional().default({}),
+    metadata: z.record(z.string(), z.unknown()).optional().default({}),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    safeError(res, 400, 'Arquivo inválido ou acima do limite permitido (10 MB).');
+    safeError(res, 400, 'Arquivo inválido ou acima do limite permitido (3 MB).');
     return;
   }
   const extension = MEDIA_MIME_EXTENSIONS[parsed.data.mime_type.toLowerCase()];
