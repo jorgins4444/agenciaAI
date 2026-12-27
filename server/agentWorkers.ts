@@ -92,10 +92,11 @@ export async function runWorkerCycle(
         const sched = (db.ai_agent_schedules || []).find((s) => s.company_id === companyId && s.worker_service === 'prospecting')
           || (db.ai_agent_schedules || []).find((s) => s.worker_service === 'prospecting');
         const teamAgent = (db.ai_team_agents || []).find((agent) => agent.company_id === companyId && agent.slug === 'jorge-prospeccao');
-        if (actor === 'Cloud Scheduler' && teamAgent && !teamAgent.enabled) {
+        if (actor === 'Cloud Scheduler' && (!teamAgent?.enabled || !sched?.enabled)) {
           finalStatus = 'pausado';
-          summary = 'Jorge — Prospecção está pausado. Ative o agente na Central de IA para permitir execuções agendadas.';
-          details.agent_enabled = false;
+          summary = 'Jorge — Prospecção está pausado. Ative o agente e o agendamento na Central de IA para permitir execuções automáticas.';
+          details.agent_enabled = Boolean(teamAgent?.enabled);
+          details.schedule_enabled = Boolean(sched?.enabled);
           break;
         }
         const result = await runProspectingAgentCycle(companyId, actor);
