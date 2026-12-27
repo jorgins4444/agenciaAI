@@ -1,4 +1,4 @@
-import type { AiAgentSchedule, AiTeamAgent, AiTeamOperationConfig } from '../src/types/domain.ts';
+import type { AiAgentExecution, AiAgentSchedule, AiTeamAgent, AiTeamOperationConfig } from '../src/types/domain.ts';
 import { buildDefaultSchedules, DEFAULT_COMPANY_ID, getSupabaseAdmin, isSupabaseMode, loadDb } from './store.ts';
 import { buildDefaultAiTeamOperation, buildSeedTeamAgents } from './seedData.ts';
 
@@ -246,7 +246,11 @@ export async function recordProspectingRun(
     agent_id: agentRow?.id || null,
     task_type: 'prospeccao_automatica',
     model: 'keenable-search',
-    tools_called: ['keenable.search', 'lead.verify', 'crm.leads.create'],
+    tools_called: [
+      { name: 'keenable.search', args: {}, ok: normalizedStatus !== 'erro', summary: execution.summary.slice(0, 500) },
+      { name: 'lead.verify', args: {}, ok: normalizedStatus !== 'erro', summary: 'Validação de evidências públicas, qualidade e duplicidade.' },
+      { name: 'crm.leads.create', args: {}, ok: normalizedStatus === 'sucesso', summary: 'Gravação de leads qualificados no CRM.' },
+    ],
     status: normalizedStatus,
     error_message: normalizedStatus === 'sucesso' ? null : execution.summary.slice(0, 1000),
     duration_ms: Math.max(0, Math.round(execution.durationMs)),
@@ -257,4 +261,39 @@ export async function recordProspectingRun(
   }
 
 
+}
+
+export async function loadProspectingExecutionHistoryFromSupabase(
+  companyId = DEFAULT_COMPANY_ID,
+  limit = 40,
+): Promise<void> {
+  if (!isSupabaseMode()) return;
+  const sb = getSupabaseAdmin();
+  if (!sb) throw new Error('Cliente administrativo do Supabase indisponível para carregar o histórico da prospecção.');
+  const resolvedCompanyId = await resolveCompanyUuid(companyId);
+  const { data, error } = await sb.from('ai_agent_executions')
+    .select('*')
+    .eq('company_id', resolvedCompanyId)
+    .eq('task_type', 'prospeccao_automatica')
+    .order('created_at', { ascending: false })
+    .limit(Math.max(1, Math.min(100, limit)));
+  if (error) throw new Error(`Falha ao carregar histórico de execuções do Jorge Prospecção: ${error.message}`);
+
+  const db = loadDb();
+  const loaded = (data || []).map((row) => ({
+    ...row,
+    company_id: resolvedCompanyId,
+    lead_id: row.lead_id ?? null,
+    conversation_id: row.conversation_id ?? null,
+    tools_called: Array.isArray(row.tools_called) ? row.tools_called : [],
+    prompt_tokens_est: Number(row.prompt_tokens_est || 0),
+    output_tokens_est: Number(row.output_tokens_est || 0),
+    estimated_cost_brl: Number(row.estimated_cost_brl || 0),
+    duration_ms: Number(row.duration_ms || 0),
+  }) as AiAgentExecution);
+  const otherExecutions = (db.ai_agent_executions || []).filter(
+    (item) => !(item.company_id === resolvedCompanyId && item.task_type === 'prospeccao_automatica'),
+  );
+  db.ai_agent_executions = [...loaded, ...otherExecutions]
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
 }
