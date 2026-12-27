@@ -70,7 +70,7 @@ export async function runWorkerCycle(
   }
 
   const db = loadDb();
-  if (!db.scheduler.enabled && actor === 'Cloud Scheduler') {
+  if (!db.scheduler.enabled && actor === 'Cloud Scheduler' && worker !== 'prospecting') {
     return {
       worker,
       status: 'pausado',
