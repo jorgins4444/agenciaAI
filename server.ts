@@ -114,6 +114,9 @@ import {
 } from './server/zaiService.ts';
 import {
   cleanCompanyNameForCity,
+  findDuplicateLeadConflict,
+  formatDuplicateConflictMessage,
+  groupDuplicateLeadsByPhone,
   isExampleOrFictitiousLead,
   isValidPublicSourceUrl,
 } from './server/leadVerifier.ts';
@@ -887,6 +890,66 @@ app.post('/api/leads/delete-all', requireAuth, requireAdmin, async (req: AuthReq
   });
 });
 
+app.get('/api/leads/duplicates', requireAuth, async (_req: AuthRequest, res) => {
+  await loadLeadsFromSupabase();
+  const db = loadDb();
+  const report = groupDuplicateLeadsByPhone(db.leads);
+  res.json(report);
+});
+
+app.post('/api/leads/duplicates/delete', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    lead_ids: z.array(z.string().trim().min(1)).min(1).max(1000),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    safeError(res, 400, 'Selecione ao menos um contato duplicado para apagar.');
+    return;
+  }
+
+  await loadLeadsFromSupabase(true);
+  const db = loadDb();
+  const targetIds = new Set(parsed.data.lead_ids);
+  const now = new Date().toISOString();
+  const removed: typeof db.leads = [];
+
+  for (const lead of db.leads) {
+    if (lead.deleted_at) continue;
+    if (!targetIds.has(lead.id)) continue;
+    lead.deleted_at = now;
+    lead.updated_at = now;
+    lead.history.unshift({
+      at: now,
+      event: 'Removido na limpeza de contatos com telefone duplicado',
+      actor: req.user?.full_name || 'Usuário',
+    });
+    removed.push(lead);
+  }
+
+  if (removed.length > 0) {
+    persistDb();
+    const sbSave = await upsertLeadsBatchToSupabase(removed);
+    if (!sbSave.ok && isSupabaseMode()) {
+      safeError(res, 502, `Falha ao remover leads duplicados no Supabase: ${sbSave.error}`);
+      return;
+    }
+    logActivity(
+      'leads',
+      null,
+      'limpeza_duplicados',
+      `${removed.length} contato(s) duplicado(s) removido(s) pelo mesmo telefone.`,
+      req.user?.full_name || 'Usuário',
+    );
+  }
+
+  const remainingReport = groupDuplicateLeadsByPhone(db.leads);
+  res.json({
+    deleted_count: removed.length,
+    deleted_ids: removed.map((l) => l.id),
+    duplicates: remainingReport,
+  });
+});
+
 app.post('/api/leads', requireAuth, async (req: AuthRequest, res) => {
   const parsed = leadInputSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -895,16 +958,16 @@ app.post('/api/leads', requireAuth, async (req: AuthRequest, res) => {
   }
   await loadLeadsFromSupabase();
   const db = loadDb();
-  const data = parsed.data;
-  const dup = db.leads.find(
-    (l) =>
-      !l.deleted_at &&
-      ((data.source_external_id && l.source_external_id === data.source_external_id) ||
-        (l.company_name.toLowerCase() === data.company_name.toLowerCase() &&
-          l.city.toLowerCase() === data.city.toLowerCase())),
-  );
-  if (dup) {
-    safeError(res, 409, `Possível duplicidade detectada: já existe "${dup.company_name}" em ${dup.city}.`);
+  const rawData = parsed.data;
+  const data = {
+    ...rawData,
+    phone: normalizeBrazilianPhone(rawData.phone || '') || rawData.phone.trim(),
+    whatsapp: normalizeBrazilianPhone(rawData.whatsapp || '') || rawData.whatsapp.trim(),
+    email: (rawData.email || '').trim().toLowerCase(),
+  };
+  const conflict = findDuplicateLeadConflict(data, db.leads);
+  if (conflict) {
+    safeError(res, 409, formatDuplicateConflictMessage(conflict));
     return;
   }
 
@@ -973,7 +1036,41 @@ app.patch('/api/leads/:id', requireAuth, async (req: AuthRequest, res) => {
   }
 
   const prevStatus = lead.status;
-  const { note_to_add, ...updates } = parsed.data;
+  const { note_to_add, ...rawUpdates } = parsed.data;
+  const updates = { ...rawUpdates };
+  if (updates.phone !== undefined) {
+    updates.phone = normalizeBrazilianPhone(updates.phone || '') || updates.phone.trim();
+  }
+  if (updates.whatsapp !== undefined) {
+    updates.whatsapp = normalizeBrazilianPhone(updates.whatsapp || '') || updates.whatsapp.trim();
+  }
+  if (updates.email !== undefined) {
+    updates.email = (updates.email || '').trim().toLowerCase();
+  }
+
+  const checkingIdentity =
+    (updates.company_name !== undefined && updates.company_name !== lead.company_name) ||
+    (updates.phone !== undefined && updates.phone !== lead.phone) ||
+    (updates.whatsapp !== undefined && updates.whatsapp !== lead.whatsapp) ||
+    (updates.email !== undefined && updates.email !== (lead.email || '').trim().toLowerCase());
+
+  if (checkingIdentity) {
+    const conflict = findDuplicateLeadConflict(
+      {
+        company_name: updates.company_name ?? lead.company_name,
+        phone: updates.phone ?? lead.phone,
+        whatsapp: updates.whatsapp ?? lead.whatsapp,
+        email: updates.email ?? lead.email,
+      },
+      db.leads,
+      lead.id,
+    );
+    if (conflict) {
+      safeError(res, 409, formatDuplicateConflictMessage(conflict, 'Atualização bloqueada por duplicidade'));
+      return;
+    }
+  }
+
   Object.assign(lead, updates);
   if (updates.state) lead.state = updates.state.toUpperCase();
   const scored = computeOpportunityScore(lead);
@@ -1661,6 +1758,8 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
   let imported = 0;
   let skipped = 0;
   let rejectedUnverified = 0;
+  const skippedByReason = { phone: 0, email: 0, name: 0, source_id: 0 };
+  const skippedDetails: Array<{ company_name: string; reasons: string[]; existing_company: string }> = [];
   const importedIds: string[] = [];
   const createdLeads: typeof db.leads = [];
   const now = new Date().toISOString();
@@ -1688,16 +1787,30 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
 
     const normPhone = normalizeBrazilianPhone(item.phone);
     const normWa = normalizeBrazilianPhone(item.whatsapp);
-    const duplicate = db.leads.some(
-      (l) =>
-        !l.deleted_at &&
-        (l.source_external_id === item.source_external_id ||
-          (l.company_name.toLowerCase() === item.company_name.toLowerCase() &&
-            l.city.toLowerCase() === item.city.toLowerCase()) ||
-          (normPhone && (normalizeBrazilianPhone(l.phone) === normPhone || normalizeBrazilianPhone(l.whatsapp) === normPhone))),
+    const normEmail = (item.email || '').trim().toLowerCase();
+    const conflict = findDuplicateLeadConflict(
+      {
+        company_name: item.company_name,
+        phone: normPhone,
+        whatsapp: normWa,
+        email: normEmail,
+        source_external_id: item.source_external_id,
+      },
+      db.leads,
     );
-    if (duplicate) {
+    if (conflict) {
       skipped += 1;
+      if (conflict.reasons.includes('telefone')) skippedByReason.phone += 1;
+      if (conflict.reasons.includes('email')) skippedByReason.email += 1;
+      if (conflict.reasons.includes('nome')) skippedByReason.name += 1;
+      if (conflict.reasons.includes('source_id')) skippedByReason.source_id += 1;
+      if (skippedDetails.length < 30) {
+        skippedDetails.push({
+          company_name: item.company_name,
+          reasons: conflict.reasons,
+          existing_company: conflict.lead.company_name || '',
+        });
+      }
       continue;
     }
 
@@ -1807,7 +1920,14 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
     `Importação de prospecção real para o CRM: ${imported} adicionados, ${skipped} duplicados, ${rejectedUnverified} bloqueados sem fonte verificada.`,
     req.user?.full_name || 'Usuário',
   );
-  res.json({ imported, skipped, rejected_unverified: rejectedUnverified, imported_external_ids: importedIds });
+  res.json({
+    imported,
+    skipped,
+    skipped_by_reason: skippedByReason,
+    skipped_details: skippedDetails,
+    rejected_unverified: rejectedUnverified,
+    imported_external_ids: importedIds,
+  });
 });
 
 // ============================================================================

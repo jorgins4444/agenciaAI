@@ -254,6 +254,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
       const res = await apiRequest<{
         imported: number;
         skipped: number;
+        skipped_by_reason?: { phone: number; email: number; name: number; source_id: number };
         rejected_unverified?: number;
         imported_external_ids: string[];
       }>('/api/prospecting/import', {
@@ -278,8 +279,15 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
         res.rejected_unverified && res.rejected_unverified > 0
           ? `, ${res.rejected_unverified} bloqueado(s) sem fonte real`
           : '';
+      const reasonParts: string[] = [];
+      if (res.skipped_by_reason) {
+        if (res.skipped_by_reason.phone > 0) reasonParts.push(`${res.skipped_by_reason.phone} telefone`);
+        if (res.skipped_by_reason.email > 0) reasonParts.push(`${res.skipped_by_reason.email} e-mail`);
+        if (res.skipped_by_reason.name > 0) reasonParts.push(`${res.skipped_by_reason.name} nome`);
+      }
+      const reasonSuffix = reasonParts.length > 0 ? `: ${reasonParts.join(', ')}` : '';
       setFeedback(
-        `${res.imported} lead(s) real(is) importado(s) para o CRM (${res.skipped} ignorado(s) por duplicidade${unverifiedNote}).`,
+        `${res.imported} lead(s) real(is) importado(s) para o CRM (${res.skipped} ignorado(s) por duplicidade${reasonSuffix}${unverifiedNote}).`,
       );
       loadDashboard();
       onDataChanged();

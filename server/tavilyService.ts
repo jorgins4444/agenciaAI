@@ -14,7 +14,13 @@ import {
   TavilyNoKeysAvailableError,
   TavilyValidationError,
 } from './tavilyKeyManager.ts';
-import { cleanCompanyNameForCity } from './leadVerifier.ts';
+import {
+  cleanCompanyNameForCity,
+  findDuplicateLeadConflict,
+  formatDuplicateReasonLabel,
+  getNormalizedLeadPhoneKeys,
+  normalizeLeadNameKey,
+} from './leadVerifier.ts';
 
 const STATE_NAMES: Record<string, string> = {
   AC: 'Acre',
@@ -472,41 +478,41 @@ function buildCandidates(
 
     let dupInCrm = false;
     let dupReason = '';
-    for (const l of existingLeads) {
-      if (l.deleted_at) continue;
-      if (l.source_external_id === extId) {
+    const crmConflict = findDuplicateLeadConflict(
+      {
+        company_name: companyName,
+        phone,
+        whatsapp,
+        source_external_id: extId,
+      },
+      existingLeads,
+    );
+    if (crmConflict) {
+      dupInCrm = true;
+      dupReason = `Duplicado (${crmConflict.reasons.map(formatDuplicateReasonLabel).join(', ')}) em "${crmConflict.lead.company_name}".`;
+    } else if (domain) {
+      const domainMatch = existingLeads.find(
+        (l) => !l.deleted_at && l.current_website && extractDomain(l.current_website) === domain,
+      );
+      if (domainMatch) {
         dupInCrm = true;
-        dupReason = 'Fonte já importada no CRM.';
-        break;
-      }
-      if (phone && (normalizeBrazilianPhone(l.phone) === phone || normalizeBrazilianPhone(l.whatsapp) === phone)) {
-        dupInCrm = true;
-        dupReason = `Telefone já cadastrado em "${l.company_name}".`;
-        break;
-      }
-      if (domain && l.current_website && extractDomain(l.current_website) === domain) {
-        dupInCrm = true;
-        dupReason = `Domínio já cadastrado em "${l.company_name}".`;
-        break;
-      }
-      if (
-        normName.length >= 4 &&
-        normalizeName(l.company_name) === normName &&
-        l.city.toLowerCase() === params.city.toLowerCase()
-      ) {
-        dupInCrm = true;
-        dupReason = `Nome semelhante em ${l.city}.`;
-        break;
+        dupReason = `Domínio já cadastrado em "${domainMatch.company_name}".`;
       }
     }
 
+    const candNameKey = normalizeLeadNameKey(companyName);
+    const candPhoneKeys = getNormalizedLeadPhoneKeys({ phone, whatsapp });
     let dupInBatch = false;
-    if ((normName.length >= 4 && seenNames.has(normName)) || (phone && seenPhones.has(phone)) || (domain && seenDomains.has(domain))) {
+    if (
+      (candNameKey.length >= 2 && seenNames.has(candNameKey)) ||
+      candPhoneKeys.some((k) => seenPhones.has(k)) ||
+      (domain && seenDomains.has(domain))
+    ) {
       dupInBatch = true;
       if (!dupReason) dupReason = 'Duplicado neste lote de pesquisa.';
     }
-    if (normName.length >= 4) seenNames.add(normName);
-    if (phone) seenPhones.add(phone);
+    if (candNameKey.length >= 2) seenNames.add(candNameKey);
+    for (const k of candPhoneKeys) seenPhones.add(k);
     if (domain) seenDomains.add(domain);
 
     const websiteStatus: WebsiteStatus =

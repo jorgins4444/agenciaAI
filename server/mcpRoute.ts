@@ -36,6 +36,9 @@ import {
 } from './prospectingEngines.ts';
 import {
   cleanCompanyNameForCity,
+  findDuplicateLeadConflict,
+  formatDuplicateConflictMessage,
+  groupDuplicateLeadsByPhone,
   isExampleOrFictitiousLead,
   isValidPublicSourceUrl,
 } from './leadVerifier.ts';
@@ -507,13 +510,28 @@ function buildTools(): ToolDefinition[] {
           .parse(args);
         await loadLeadsFromSupabase();
         const db = loadDb();
+        const normPhone = normalizeBrazilianPhone(input.phone || '');
+        const normWa = normalizeBrazilianPhone(input.whatsapp || input.phone || '');
+        const normEmail = (input.email || '').trim().toLowerCase();
+        const conflict = findDuplicateLeadConflict(
+          {
+            company_name: input.company_name,
+            phone: normPhone,
+            whatsapp: normWa,
+            email: normEmail,
+          },
+          db.leads,
+        );
+        if (conflict) {
+          throw new Error(formatDuplicateConflictMessage(conflict));
+        }
         const now = new Date().toISOString();
         const { score, explanation } = computeOpportunityScore({
           current_website: input.current_website,
           website_status: input.current_website ? 'nao_verificado' : 'confirmado_inexistente',
-          whatsapp: input.whatsapp,
-          phone: input.phone,
-          email: input.email,
+          whatsapp: normWa,
+          phone: normPhone,
+          email: normEmail,
           instagram: input.instagram,
           segment: input.segment,
           niche: input.niche,
@@ -632,11 +650,30 @@ function buildTools(): ToolDefinition[] {
         const found = findLeadById(db.leads, input.id);
         const lead = found && !found.deleted_at ? found : undefined;
         if (!lead) throw new Error('Lead não encontrado.');
-        if (input.company_name !== undefined) lead.company_name = input.company_name;
+        const nextPhone = input.phone !== undefined ? normalizeBrazilianPhone(input.phone) : lead.phone;
+        const nextWa = input.whatsapp !== undefined ? normalizeBrazilianPhone(input.whatsapp) : lead.whatsapp;
+        const nextEmail = input.email !== undefined ? input.email.trim().toLowerCase() : (lead.email || '').trim().toLowerCase();
+        const nextName = input.company_name !== undefined ? input.company_name : lead.company_name;
+        if (
+          nextName !== lead.company_name ||
+          nextPhone !== lead.phone ||
+          nextWa !== lead.whatsapp ||
+          nextEmail !== (lead.email || '').trim().toLowerCase()
+        ) {
+          const conflict = findDuplicateLeadConflict(
+            { company_name: nextName, phone: nextPhone, whatsapp: nextWa, email: nextEmail },
+            db.leads,
+            lead.id,
+          );
+          if (conflict) {
+            throw new Error(formatDuplicateConflictMessage(conflict, 'Atualização bloqueada por duplicidade'));
+          }
+        }
+        if (input.company_name !== undefined) lead.company_name = nextName;
         if (input.contact_name !== undefined) lead.contact_name = input.contact_name;
-        if (input.phone !== undefined) lead.phone = normalizeBrazilianPhone(input.phone);
-        if (input.whatsapp !== undefined) lead.whatsapp = normalizeBrazilianPhone(input.whatsapp);
-        if (input.email !== undefined) lead.email = input.email;
+        if (input.phone !== undefined) lead.phone = nextPhone;
+        if (input.whatsapp !== undefined) lead.whatsapp = nextWa;
+        if (input.email !== undefined) lead.email = nextEmail;
         if (input.current_website !== undefined) lead.current_website = input.current_website;
         if (input.website_status !== undefined) lead.website_status = input.website_status;
         if (input.instagram !== undefined) lead.instagram = input.instagram;
@@ -650,6 +687,73 @@ function buildTools(): ToolDefinition[] {
         persistDb();
         await upsertLeadToSupabase(lead);
         return { lead };
+      },
+    },
+    {
+      name: 'leads_find_duplicates',
+      description: 'Identifica grupos de leads ativos que compartilham o mesmo telefone ou WhatsApp (com recomendação de qual registro manter).',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+      },
+      execute: async () => {
+        await loadLeadsFromSupabase();
+        const db = loadDb();
+        return groupDuplicateLeadsByPhone(db.leads);
+      },
+    },
+    {
+      name: 'leads_delete_duplicates',
+      description: 'Remove (exclusão lógica) leads duplicados informados por ID após identificação de contatos com o mesmo número de telefone.',
+      inputSchema: {
+        type: 'object',
+        required: ['lead_ids'],
+        properties: {
+          lead_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'IDs dos leads duplicados que devem ser apagados.',
+          },
+        },
+      },
+      execute: async (args) => {
+        const input = z
+          .object({
+            lead_ids: z.array(z.string().trim().min(1)).min(1).max(1000),
+          })
+          .parse(args);
+        await loadLeadsFromSupabase(true);
+        const db = loadDb();
+        const targetIds = new Set(input.lead_ids);
+        const now = new Date().toISOString();
+        const removed: typeof db.leads = [];
+        for (const lead of db.leads) {
+          if (lead.deleted_at || !targetIds.has(lead.id)) continue;
+          lead.deleted_at = now;
+          lead.updated_at = now;
+          lead.history.unshift({
+            at: now,
+            event: 'Removido via MCP na limpeza de contatos duplicados',
+            actor: 'Integração MCP',
+          });
+          removed.push(lead);
+        }
+        if (removed.length > 0) {
+          persistDb();
+          await upsertLeadsBatchToSupabase(removed);
+          logActivity(
+            'leads',
+            null,
+            'limpeza_duplicados_mcp',
+            `${removed.length} lead(s) duplicado(s) removido(s) via MCP.`,
+            'Integração MCP',
+          );
+        }
+        return {
+          deleted_count: removed.length,
+          deleted_ids: removed.map((l) => l.id),
+          duplicates: groupDuplicateLeadsByPhone(db.leads),
+        };
       },
     },
     {
@@ -925,6 +1029,7 @@ function buildTools(): ToolDefinition[] {
         let imported = 0;
         let skipped = 0;
         let rejectedUnverified = 0;
+        const skippedByReason = { phone: 0, email: 0, name: 0, source_id: 0 };
         const createdLeads: typeof db.leads = [];
         const now = new Date().toISOString();
 
@@ -947,16 +1052,24 @@ function buildTools(): ToolDefinition[] {
           }
           const normPhone = normalizeBrazilianPhone(item.phone || '');
           const normWa = normalizeBrazilianPhone(item.whatsapp || '');
-          const duplicate = db.leads.some(
-            (l) =>
-              !l.deleted_at &&
-              (l.source_external_id === item.source_external_id ||
-                (l.company_name.toLowerCase() === item.company_name.toLowerCase() &&
-                  l.city.toLowerCase() === item.city.toLowerCase()) ||
-                (normPhone && (normalizeBrazilianPhone(l.phone) === normPhone || normalizeBrazilianPhone(l.whatsapp) === normPhone))),
+          const normEmail = (item.email || '').trim().toLowerCase();
+          const conflict = findDuplicateLeadConflict(
+            {
+              company_name: item.company_name,
+              phone: normPhone,
+              whatsapp: normWa,
+              email: normEmail,
+              source_external_id: item.source_external_id,
+            },
+            db.leads,
           );
-          if (duplicate) {
+          if (conflict) {
             skipped += 1;
+            if (conflict.reasons.includes('telefone')) skippedByReason.phone += 1;
+            if (conflict.reasons.includes('email')) skippedByReason.email += 1;
+            if (conflict.reasons.includes('nome')) skippedByReason.name += 1;
+            if (conflict.reasons.includes('source_id')) skippedByReason.source_id += 1;
+            item.duplicate_in_crm = true;
             continue;
           }
 
@@ -1060,6 +1173,7 @@ function buildTools(): ToolDefinition[] {
         return {
           imported,
           skipped,
+          skipped_by_reason: skippedByReason,
           rejected_unverified: rejectedUnverified,
           imported_lead_ids: createdLeads.map((l) => l.id),
         };

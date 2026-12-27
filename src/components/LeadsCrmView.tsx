@@ -1,17 +1,22 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  CheckSquare,
+  Copy,
   ExternalLink,
   Globe,
   Instagram,
   Kanban,
   Loader2,
   MessageSquare,
+  Phone,
   Plus,
+  RefreshCw,
   Search,
   ShieldBan,
   ShieldCheck,
   Sparkles,
+  Square,
   Table as TableIcon,
   Trash2,
   X,
@@ -46,6 +51,40 @@ interface LeadsCrmViewProps {
   onOpenConversation?: (conversation: Conversation) => void;
 }
 
+interface DuplicatePhoneGroupLead {
+  id: string;
+  company_name: string;
+  contact_name: string;
+  phone: string;
+  whatsapp: string;
+  email: string;
+  city: string;
+  state: string;
+  niche: string;
+  status: LeadStatus;
+  consent_status: string;
+  opportunity_score: number;
+  source_name: string;
+  created_at: string;
+  updated_at: string;
+  completeness: number;
+}
+
+interface DuplicatePhoneGroup {
+  phone_key: string;
+  display_phone: string;
+  count: number;
+  recommended_keep_id: string;
+  leads: DuplicatePhoneGroupLead[];
+}
+
+interface DuplicatePhoneReport {
+  groups: DuplicatePhoneGroup[];
+  total_groups: number;
+  total_duplicate_leads: number;
+  total_removable_leads: number;
+}
+
 export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   onDataChanged,
   defaultFilterStatus = '',
@@ -58,8 +97,13 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   const [deleteAllOpen, setDeleteAllOpen] = useState(false);
   const [deleteAllConfirm, setDeleteAllConfirm] = useState('');
   const [deletingAll, setDeletingAll] = useState(false);
+  const [duplicatesReport, setDuplicatesReport] = useState<DuplicatePhoneReport | null>(null);
+  const [loadingDuplicates, setLoadingDuplicates] = useState(false);
+  const [selectedDupIds, setSelectedDupIds] = useState<Set<string>>(new Set());
+  const [deletingDuplicates, setDeletingDuplicates] = useState(false);
+  const [confirmDeleteDupIds, setConfirmDeleteDupIds] = useState<string[] | null>(null);
   const [suppression, setSuppression] = useState<SuppressionEntry[]>([]);
-  const [viewMode, setViewMode] = useState<'table' | 'kanban' | 'suppression'>('table');
+  const [viewMode, setViewMode] = useState<'table' | 'kanban' | 'duplicates' | 'suppression'>('table');
   const [search, setSearch] = useState('');
   const [stateFilter, setStateFilter] = useState('');
   const [cityFilter, setCityFilter] = useState('');
@@ -71,6 +115,7 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
   const [selectedLead, setSelectedLead] = useState<Lead | null>(null);
   const [noteText, setNoteText] = useState('');
   const [consentOrigin, setConsentOrigin] = useState('');
@@ -110,6 +155,28 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
     /\(exemplo\)|fict[ií]ci/i.test(lead.source_name || '') ||
     /-exemplo\.com|example\.com/i.test(`${lead.email || ''} ${lead.current_website || ''} ${lead.source_url || ''}`);
 
+  const loadDuplicates = () => {
+    setLoadingDuplicates(true);
+    apiRequest<DuplicatePhoneReport>('/api/leads/duplicates')
+      .then((res) => {
+        setDuplicatesReport(res);
+        setSelectedDupIds((prev) => {
+          if (prev.size === 0) return prev;
+          const validIds = new Set<string>();
+          for (const g of res.groups) {
+            for (const item of g.leads) {
+              if (prev.has(item.id)) validIds.add(item.id);
+            }
+          }
+          return validIds;
+        });
+      })
+      .catch(() => {
+        // Silencia erro secundário ao atualizar contagem; erro principal aparece ao abrir a aba
+      })
+      .finally(() => setLoadingDuplicates(false));
+  };
+
   const loadLeads = () => {
     setLoading(true);
     apiRequest<{
@@ -129,11 +196,69 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
           const updated = res.leads.find((l) => l.id === selectedLead.id) || null;
           setSelectedLead(updated);
         }
+        loadDuplicates();
       })
       .catch((err: unknown) =>
         setError(err instanceof Error ? err.message : 'Erro ao carregar leads.'),
       )
       .finally(() => setLoading(false));
+  };
+
+  const toggleDupSelection = (id: string) => {
+    setSelectedDupIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleSelectExtraDuplicates = () => {
+    if (!duplicatesReport) return;
+    const keepIds = new Set(duplicatesReport.groups.map((g) => g.recommended_keep_id));
+    const extras = new Set<string>();
+    for (const group of duplicatesReport.groups) {
+      for (const lead of group.leads) {
+        if (!keepIds.has(lead.id)) {
+          extras.add(lead.id);
+        }
+      }
+    }
+    setSelectedDupIds(extras);
+  };
+
+  const handleConfirmDeleteDuplicates = async () => {
+    if (!confirmDeleteDupIds || confirmDeleteDupIds.length === 0) return;
+    setError(null);
+    setFeedback(null);
+    setDeletingDuplicates(true);
+    try {
+      const res = await apiRequest<{
+        deleted_count: number;
+        deleted_ids: string[];
+        duplicates: DuplicatePhoneReport;
+      }>('/api/leads/duplicates/delete', {
+        method: 'POST',
+        body: JSON.stringify({ lead_ids: confirmDeleteDupIds }),
+      });
+      setConfirmDeleteDupIds(null);
+      setDuplicatesReport(res.duplicates);
+      setSelectedDupIds(new Set());
+      if (selectedLead && res.deleted_ids.includes(selectedLead.id)) {
+        setSelectedLead(null);
+      }
+      setFeedback(
+        res.deleted_count > 0
+          ? `${res.deleted_count} contato(s) duplicado(s) removido(s) com sucesso.`
+          : 'Nenhum contato foi removido.',
+      );
+      loadLeads();
+      onDataChanged();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao apagar contatos duplicados.');
+    } finally {
+      setDeletingDuplicates(false);
+    }
   };
 
   const handleCleanupExamples = async () => {
@@ -301,6 +426,7 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   const handleCreateLead = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setCreateError(null);
     setFeedback(null);
     try {
       const segment = (FOOD_NICHES as readonly string[]).includes(form.niche) ? 'food' : 'servicos';
@@ -313,6 +439,7 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
         }),
       });
       setCreateOpen(false);
+      setCreateError(null);
       setForm({
         company_name: '',
         contact_name: '',
@@ -333,7 +460,9 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
       loadLeads();
       onDataChanged();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Erro ao criar lead.');
+      const msg = err instanceof Error ? err.message : 'Erro ao criar lead.';
+      setCreateError(msg);
+      setError(msg);
     }
   };
 
@@ -574,7 +703,10 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setCreateOpen(true)}
+            onClick={() => {
+              setCreateError(null);
+              setCreateOpen(true);
+            }}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#4F6BFF] hover:bg-[#3F59E6] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
           >
             <Plus className="w-4 h-4" />
@@ -582,6 +714,30 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
           </button>
         </div>
       </div>
+
+      {duplicatesReport && duplicatesReport.total_groups > 0 && viewMode !== 'duplicates' && (
+        <div className="p-4 rounded-xl bg-amber-500/8 border border-amber-500/25 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-200">
+          <div className="flex items-start gap-2.5">
+            <Copy className="w-4 h-4 mt-0.5 shrink-0 text-amber-300" />
+            <div>
+              Encontrados <strong className="font-mono tabular-nums">{duplicatesReport.total_groups}</strong>{' '}
+              número(s) de telefone repetido(s) em{' '}
+              <strong className="font-mono tabular-nums">{duplicatesReport.total_duplicate_leads}</strong>{' '}
+              contato(s). Revise e apague os excedentes mantendo apenas um cadastro por número.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setViewMode('duplicates');
+              loadDuplicates();
+            }}
+            className="px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#08090C] font-semibold cursor-pointer whitespace-nowrap"
+          >
+            Revisar duplicados
+          </button>
+        </div>
+      )}
 
       {exampleLeadsCount > 0 && (
         <div className="p-4 rounded-xl bg-amber-500/8 border border-amber-500/25 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-200">
@@ -628,6 +784,23 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => {
+              setViewMode('duplicates');
+              loadDuplicates();
+            }}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+              viewMode === 'duplicates'
+                ? 'bg-[#4F6BFF] text-white'
+                : duplicatesReport && duplicatesReport.total_groups > 0
+                  ? 'text-amber-300 hover:text-white'
+                  : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <Phone className="w-3.5 h-3.5" />
+            Duplicados ({duplicatesReport?.total_groups ?? 0})
+          </button>
+          <button
+            type="button"
             onClick={() => setViewMode('suppression')}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
               viewMode === 'suppression' ? 'bg-[#4F6BFF] text-white' : 'text-slate-400 hover:text-white'
@@ -638,7 +811,7 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
           </button>
         </div>
 
-        {viewMode !== 'suppression' && (
+        {(viewMode === 'table' || viewMode === 'kanban') && (
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
             <span className="font-mono tabular-nums">
               {filteredLeads.length} de {leads.length} leads
@@ -656,7 +829,7 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
         )}
       </div>
 
-      {viewMode !== 'suppression' && (
+      {(viewMode === 'table' || viewMode === 'kanban') && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 p-3 rounded-xl bg-[#0E1117] border border-white/[0.07]">
           <div className="relative sm:col-span-2 lg:col-span-2">
             <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -932,6 +1105,215 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Ferramenta de contatos com mesmo telefone */}
+      {viewMode === 'duplicates' && (
+        <div className="space-y-4">
+          <div className="p-5 rounded-xl bg-[#0E1117] border border-white/[0.07] flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="font-display text-base font-semibold text-white">
+                Identificar e apagar contatos duplicados por telefone
+              </h2>
+              <p className="text-xs text-slate-400">
+                Novos cadastros e importações já são bloqueados por telefone, e-mail e nome. Use esta ferramenta para limpar números repetidos que já estavam na base.
+              </p>
+              {duplicatesReport && (
+                <div className="flex flex-wrap items-center gap-x-5 gap-y-1 pt-2 text-xs text-slate-300 font-mono tabular-nums">
+                  <span>
+                    <strong className="text-white">{duplicatesReport.total_groups}</strong> número(s) duplicado(s)
+                  </span>
+                  <span>
+                    <strong className="text-white">{duplicatesReport.total_duplicate_leads}</strong> lead(s) envolvido(s)
+                  </span>
+                  <span>
+                    <strong className="text-amber-300">{duplicatesReport.total_removable_leads}</strong> excedente(s) removível(is)
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={loadingDuplicates}
+                onClick={loadDuplicates}
+                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.10] text-xs font-medium text-slate-200 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingDuplicates ? 'animate-spin' : ''}`} />
+                Verificar novamente
+              </button>
+              {duplicatesReport && duplicatesReport.total_groups > 0 && (
+                <button
+                  type="button"
+                  onClick={handleSelectExtraDuplicates}
+                  className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-200 text-xs font-semibold cursor-pointer"
+                >
+                  <CheckSquare className="w-3.5 h-3.5" />
+                  Selecionar excedentes (manter 1)
+                </button>
+              )}
+              {selectedDupIds.size > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDupIds(new Set())}
+                    className="h-9 px-3 rounded-lg text-xs text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    Limpar seleção
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deletingDuplicates}
+                    onClick={() => setConfirmDeleteDupIds(Array.from(selectedDupIds))}
+                    className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Apagar selecionados ({selectedDupIds.size})
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {loadingDuplicates && !duplicatesReport ? (
+            <div className="p-10 rounded-xl bg-[#0E1117] border border-white/[0.07] flex items-center justify-center gap-2 text-xs text-slate-400">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              Analisando números repetidos na base...
+            </div>
+          ) : !duplicatesReport || duplicatesReport.total_groups === 0 ? (
+            <div className="p-10 rounded-xl bg-[#0E1117] border border-white/[0.07] text-center space-y-2">
+              <div className="text-sm font-medium text-emerald-300">
+                Nenhum contato com telefone duplicado encontrado.
+              </div>
+              <p className="text-xs text-slate-500">
+                Todos os leads ativos com telefone ou WhatsApp cadastrado possuem números únicos.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {duplicatesReport.groups.map((group) => {
+                const groupExtraIds = group.leads
+                  .filter((l) => l.id !== group.recommended_keep_id)
+                  .map((l) => l.id);
+                return (
+                  <div
+                    key={group.phone_key}
+                    className="rounded-xl bg-[#0E1117] border border-white/[0.07] overflow-hidden"
+                  >
+                    <div className="px-5 py-3.5 bg-white/[0.02] border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <Phone className="w-4 h-4 text-amber-300 shrink-0" />
+                        <div>
+                          <div className="font-mono text-sm font-semibold text-white tabular-nums">
+                            {group.display_phone}
+                          </div>
+                          <div className="text-[11px] text-slate-400 font-mono tabular-nums">
+                            {group.count} contatos compartilham este número
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={deletingDuplicates || groupExtraIds.length === 0}
+                        onClick={() => setConfirmDeleteDupIds(groupExtraIds)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-40 border border-rose-500/30 text-rose-300 text-xs font-medium cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Apagar excedentes ({groupExtraIds.length})
+                      </button>
+                    </div>
+
+                    <div className="divide-y divide-white/[0.05]">
+                      {group.leads.map((item) => {
+                        const isKeep = item.id === group.recommended_keep_id;
+                        const isSelected = selectedDupIds.has(item.id);
+                        return (
+                          <div
+                            key={item.id}
+                            onClick={() => toggleDupSelection(item.id)}
+                            className={`px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 cursor-pointer transition-colors ${
+                              isSelected ? 'bg-rose-500/[0.07]' : 'hover:bg-white/[0.02]'
+                            }`}
+                          >
+                            <div className="flex items-start gap-3 min-w-0 flex-1">
+                              <button
+                                type="button"
+                                aria-label={isSelected ? 'Desmarcar contato' : 'Selecionar para apagar'}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleDupSelection(item.id);
+                                }}
+                                className={`mt-0.5 shrink-0 cursor-pointer ${
+                                  isSelected ? 'text-rose-400' : 'text-slate-500 hover:text-white'
+                                }`}
+                              >
+                                {isSelected ? (
+                                  <CheckSquare className="w-4 h-4" />
+                                ) : (
+                                  <Square className="w-4 h-4" />
+                                )}
+                              </button>
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-sm font-medium text-white truncate">
+                                    {item.company_name}
+                                  </span>
+                                  {isKeep && (
+                                    <span className="text-[11px] font-medium text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-1.5 py-0.5 rounded">
+                                      Recomendado manter
+                                    </span>
+                                  )}
+                                  {isSelected && (
+                                    <span className="text-[11px] font-medium text-rose-300">
+                                      Marcado para apagar
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-xs text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                                  <span>
+                                    {item.niche} · {item.city}/{item.state}
+                                  </span>
+                                  {item.email && <span className="text-slate-300">{item.email}</span>}
+                                  <span className="font-mono text-slate-400">
+                                    {item.whatsapp || item.phone}
+                                  </span>
+                                  {item.source_name && <span>Origem: {item.source_name}</span>}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-4 text-xs shrink-0">
+                              <div className="text-right">
+                                <div className={LEAD_STATUS_TONE[item.status] || 'text-slate-300'}>
+                                  {LEAD_STATUS_LABELS[item.status] || item.status}
+                                </div>
+                                <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                                  {item.opportunity_score} pts · {formatDateBR(item.created_at, false)}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const full = leads.find((l) => l.id === item.id);
+                                  if (full) setSelectedLead(full);
+                                }}
+                                className="px-2.5 py-1.5 rounded-md bg-white/[0.05] hover:bg-white/[0.10] text-xs text-slate-200 cursor-pointer"
+                              >
+                                Abrir
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -1443,12 +1825,20 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
               <h2 className="font-display text-lg font-semibold text-white">Cadastrar novo lead</h2>
               <button
                 type="button"
-                onClick={() => setCreateOpen(false)}
+                onClick={() => {
+                  setCreateError(null);
+                  setCreateOpen(false);
+                }}
                 className="text-slate-400 hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+            {createError && (
+              <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg px-3.5 py-2.5">
+                {createError}
+              </div>
+            )}
             <div className="grid sm:grid-cols-2 gap-3.5">
               <input required placeholder="Nome da empresa *" value={form.company_name} onChange={(e) => setForm({ ...form, company_name: e.target.value })} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white" />
               <input placeholder="Nome do responsável" value={form.contact_name} onChange={(e) => setForm({ ...form, contact_name: e.target.value })} className="h-10 px-3 rounded-lg bg-[#08090C] border border-white/[0.10] text-sm text-white" />
@@ -1550,6 +1940,61 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+      {/* Modal de confirmação para apagar contatos duplicados */}
+      {confirmDeleteDupIds && confirmDeleteDupIds.length > 0 && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-black/75"
+            onClick={() => {
+              if (!deletingDuplicates) setConfirmDeleteDupIds(null);
+            }}
+          />
+          <div className="relative w-full max-w-md rounded-xl bg-[#0E1117] border border-rose-500/30 p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-lg bg-rose-500/15 flex items-center justify-center shrink-0">
+                  <Trash2 className="w-5 h-5 text-rose-400" />
+                </div>
+                <div>
+                  <h2 className="font-display text-base font-semibold text-white">
+                    Apagar {confirmDeleteDupIds.length} contato(s) duplicado(s)?
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Os contatos selecionados serão removidos da lista ativa do CRM (exclusão lógica com histórico salvo).
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={deletingDuplicates}
+                onClick={() => setConfirmDeleteDupIds(null)}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={deletingDuplicates}
+                onClick={() => setConfirmDeleteDupIds(null)}
+                className="px-4 py-2 rounded-lg text-xs text-slate-300 hover:text-white cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={deletingDuplicates}
+                onClick={handleConfirmDeleteDuplicates}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white text-xs font-semibold cursor-pointer"
+              >
+                {deletingDuplicates ? 'Apagando...' : `Apagar ${confirmDeleteDupIds.length} contato(s)`}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
