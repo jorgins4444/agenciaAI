@@ -2701,9 +2701,8 @@ app.patch('/api/ai/team/agents/:slug', requireAuth, requireAdmin, (req: AuthRequ
     ) || (db.ai_agent_schedules || []).find((item) => item.worker_service === 'prospecting');
     if (prospectingSchedule) {
       prospectingSchedule.enabled = parsed.data.enabled;
-      prospectingSchedule.lead_limit = 30;
-      prospectingSchedule.max_daily_runs = 4;
-      prospectingSchedule.updated_at = new Date().toISOString();
+      prospectingSchedule.lead_limit = 100;
+      prospectingSchedule.max_daily_runs = 1;
     }
   }
   persistDb();
