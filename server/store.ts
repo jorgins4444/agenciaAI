@@ -106,7 +106,7 @@ export interface AgencyDatabase {
   ai_providers: AiProviderConfig[];
   ai_agent: AiAgentConfig;
   ai_team_agents?: AiTeamAgent[];
-  ai_team_operation?: AiTeamOperationConfig;
+  ai_team_operations?: AiTeamOperationConfig[];
   ai_usage_logs: AiUsageLog[];
   ai_agent_executions?: AiAgentExecution[];
   ai_agent_schedules?: AiAgentSchedule[];
@@ -307,7 +307,7 @@ function buildInitialDb(): AgencyDatabase {
     ai_providers: buildSeedProviders(),
     ai_agent: buildSeedAgent(),
     ai_team_agents: buildSeedTeamAgents(DEFAULT_COMPANY_ID),
-    ai_team_operation: buildDefaultAiTeamOperation(DEFAULT_COMPANY_ID),
+    ai_team_operations: [buildDefaultAiTeamOperation(DEFAULT_COMPANY_ID)],
     ai_usage_logs: [],
     ai_agent_executions: [],
     ai_agent_schedules: buildDefaultSchedules(),
@@ -400,7 +400,10 @@ export function loadDb(): AgencyDatabase {
           parsed.ai_team_agents.push(seededAgent);
         }
       }
-      if (!parsed.ai_team_operation) parsed.ai_team_operation = buildDefaultAiTeamOperation(DEFAULT_COMPANY_ID);
+      if (!parsed.ai_team_operations) parsed.ai_team_operations = [];
+      if (!parsed.ai_team_operations.some((operation) => operation.company_id === DEFAULT_COMPANY_ID)) {
+        parsed.ai_team_operations.push(buildDefaultAiTeamOperation(DEFAULT_COMPANY_ID));
+      }
       if (!parsed.ai_agent_schedules || parsed.ai_agent_schedules.length === 0) {
         parsed.ai_agent_schedules = buildDefaultSchedules();
       }
