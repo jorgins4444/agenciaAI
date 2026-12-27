@@ -206,7 +206,7 @@ function getCandidateIdentityKeys(candidate: TavilyCandidate): string[] {
   const cnpj = (candidate.cnpj || '').replace(/\D/g, '');
   const domain = normalizedDomain(candidate.current_website || '');
   const name = candidate.company_name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
-  return [
+  return Array.from(new Set([
     candidate.source_external_id ? `source:${candidate.source_external_id}` : '',
     cnpj ? `cnpj:${cnpj}` : '',
     phone ? `phone:${phone}` : '',
@@ -214,7 +214,7 @@ function getCandidateIdentityKeys(candidate: TavilyCandidate): string[] {
     email ? `email:${email}` : '',
     domain ? `domain:${domain}` : '',
     name ? `name:${name}` : '',
-  ].filter(Boolean);
+  ].filter(Boolean)));
 }
 
 export async function runProspectingAgentCycle(companyId = DEFAULT_COMPANY_ID, actor = 'Jorge — Prospecção') {
@@ -301,7 +301,51 @@ export async function runProspectingAgentCycle(companyId = DEFAULT_COMPANY_ID, a
     return { status: 'limite_diario', summary: 'A cota diária foi consumida por outra execução antes da importação; nenhum lead foi adicionado.', details: { job_id: job.id, imported_today: countAgentLeadsToday(companyId, timezone), daily_goal: goal } };
   }
 
-  const created = eligible.map((candidate) => buildLead(candidate, companyId, actor));
+  let importableCandidates = eligible;
+  const claimedIdentityKeys: string[] = [];
+  if (isSupabaseMode()) {
+    const sb = getSupabaseAdmin();
+    if (!sb) {
+      await releaseDailyQuota(companyId, timezone, eligible.length);
+      throw new Error('Supabase indisponível para proteger a importação contra duplicidades concorrentes.');
+    }
+    importableCandidates = [];
+    for (const candidate of eligible) {
+      const keys = getCandidateIdentityKeys(candidate);
+      const { data, error } = await sb.rpc('claim_ai_prospecting_identity_keys', {
+        p_company_id: companyUuid(companyId),
+        p_identity_keys: keys,
+      });
+      if (error) {
+        await releaseDailyQuota(companyId, timezone, eligible.length);
+        if (claimedIdentityKeys.length) {
+          await sb.rpc('release_ai_prospecting_identity_keys', {
+            p_company_id: companyUuid(companyId),
+            p_identity_keys: claimedIdentityKeys,
+          });
+        }
+        throw new Error(\`Falha ao reservar identidades de leads: \${error.message}\`);
+      }
+      if (Array.isArray(data) && data.length === keys.length) {
+        importableCandidates.push(candidate);
+        claimedIdentityKeys.push(...data);
+      } else {
+        rejected += 1;
+      }
+    }
+  }
+
+  const unusedQuota = eligible.length - importableCandidates.length;
+  if (unusedQuota > 0) await releaseDailyQuota(companyId, timezone, unusedQuota);
+  if (!importableCandidates.length) {
+    return {
+      status: 'concluido_sem_importacao',
+      summary: 'A pesquisa foi concluída, mas todos os candidatos elegíveis já foram reservados por outra execução. Nenhum duplicado foi importado.',
+      details: { job_id: job.id, city: location.city, state: location.state, niche, candidates: job.candidates.length, rejected, imported: 0 },
+    };
+  }
+
+  const created = importableCandidates.map((candidate) => buildLead(candidate, companyId, actor));
   db.leads.unshift(...created);
   if (searchLog) searchLog.imported_count = created.length;
   if (job) job.imported_count = created.length;
@@ -314,6 +358,13 @@ export async function runProspectingAgentCycle(companyId = DEFAULT_COMPANY_ID, a
     if (job) job.imported_count = 0;
     persistDb();
     await releaseDailyQuota(companyId, timezone, created.length);
+    if (claimedIdentityKeys.length && isSupabaseMode()) {
+      const sb = getSupabaseAdmin();
+      if (sb) await sb.rpc('release_ai_prospecting_identity_keys', {
+        p_company_id: companyUuid(companyId),
+        p_identity_keys: claimedIdentityKeys,
+      });
+    }
     throw new Error(`Falha ao salvar leads no Supabase; importação revertida: ${saved.error || 'erro desconhecido'}`);
   }
 
