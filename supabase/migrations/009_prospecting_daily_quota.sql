@@ -35,7 +35,7 @@ BEGIN
   ON CONFLICT (company_id, work_date) DO NOTHING;
 
   UPDATE public.ai_prospecting_daily_counters
-  SET reserved_count = reserved_count + p_requested, updated_at = NOW()
+  SET reserved_count = GREATEST(reserved_count, p_existing_count) + p_requested, updated_at = NOW()
   WHERE company_id = p_company_id
     AND work_date = p_work_date
     AND GREATEST(reserved_count, p_existing_count) + p_requested <= p_goal
