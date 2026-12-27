@@ -856,7 +856,8 @@ export const AiCenterView: React.FC = () => {
           </div>
           <div className="divide-y divide-white/[0.05]">
             {dash.schedules.map((s) => (
-              <div key={s.id} className="p-5 flex flex-wrap items-center justify-between gap-4">
+              <React.Fragment key={s.id}>
+              <div className="p-5 flex flex-wrap items-center justify-between gap-4">
                 <div className="space-y-1">
                   <div className="text-sm font-medium text-white">{s.label}</div>
                   <div className="text-xs text-slate-400 font-mono">
@@ -904,6 +905,7 @@ export const AiCenterView: React.FC = () => {
                   </div>
                 </form>
               )}
+              </React.Fragment>
             ))}
           </div>
         </section>
