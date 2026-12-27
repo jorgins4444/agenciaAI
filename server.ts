@@ -2733,6 +2733,8 @@ app.patch('/api/ai/agent', requireAuth, (req: AuthRequest, res) => {
   const schema = z.object({
     name: z.string().trim().min(2).max(80).optional(),
     personality: z.string().trim().min(10).max(600).optional(),
+    rules: z.array(z.string().trim().min(3).max(500)).max(30).optional(),
+    handoff_triggers: z.array(z.string().trim().min(3).max(300)).max(20).optional(),
     initial_price: z.number().min(0).max(100000).optional(),
     hosting_price: z.number().min(0).max(10000).optional(),
     domain_price: z.number().min(0).max(10000).optional(),
