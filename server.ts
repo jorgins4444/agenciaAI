@@ -43,6 +43,7 @@ import {
   sortWhatsAppTemplates,
 } from './server/whatsappTemplates.ts';
 import { REGISTERED_CITY_STATES, getCitiesForState } from './src/data/brazilianCities.ts';
+import { loadProspectingConfigFromSupabase, setProspectingAgentEnabled } from './server/prospectingConfig.ts';
 import { enqueuePersistentTask, runWorkerCycle, type WorkerServiceName } from './server/agentWorkers.ts';
 import {
   discoverBusinessDigitalPresence,
@@ -2668,7 +2669,7 @@ app.patch('/api/ai/providers/:id', requireAuth, (req: AuthRequest, res) => {
   });
 });
 
-app.patch('/api/ai/team/agents/:slug', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+app.patch('/api/ai/team/agents/:slug', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
   const schema = z.object({
     enabled: z.boolean(),
   });
@@ -2680,6 +2681,20 @@ app.patch('/api/ai/team/agents/:slug', requireAuth, requireAdmin, (req: AuthRequ
   }
   const companyId = req.user?.company_id || DEFAULT_COMPANY_ID;
   const db = loadDb();
+
+  if (slug === 'jorge-prospeccao') {
+    try {
+      const config = await setProspectingAgentEnabled(companyId, parsed.data.enabled);
+      logActivity('ai_team_agent', config.agent.id, parsed.data.enabled ? 'ativacao' : 'pausa',
+        `${config.agent.display_name} ${parsed.data.enabled ? 'ativado' : 'pausado'} no Supabase.`,
+        req.user?.full_name || 'Administrador');
+      res.json({ agent: config.agent, schedule: config.schedule, persisted: true });
+    } catch (err: unknown) {
+      safeError(res, 503, err instanceof Error ? err.message : 'Não foi possível persistir a configuração do Jorge Prospecção.');
+    }
+    return;
+  }
+
   const teamAgent = (db.ai_team_agents || []).find((item) => item.company_id === companyId && item.slug === slug);
   if (!teamAgent) {
     safeError(res, 404, 'Agente especializado não encontrado.');
@@ -2687,24 +2702,6 @@ app.patch('/api/ai/team/agents/:slug', requireAuth, requireAdmin, (req: AuthRequ
   }
   teamAgent.enabled = parsed.data.enabled;
   teamAgent.updated_at = new Date().toISOString();
-
-  // A ativação de Jorge liga também o worker agendado e aplica a nova cota.
-  if (slug === 'jorge-prospeccao') {
-    const operation = (db.ai_team_operations || []).find((item) => item.company_id === companyId)
-      || (db.ai_team_operations || []).find((item) => item.company_id === DEFAULT_COMPANY_ID);
-    if (operation) {
-      operation.daily_lead_goal = 100;
-      operation.updated_at = new Date().toISOString();
-    }
-    const prospectingSchedule = (db.ai_agent_schedules || []).find(
-      (item) => item.company_id === companyId && item.worker_service === 'prospecting',
-    ) || (db.ai_agent_schedules || []).find((item) => item.worker_service === 'prospecting');
-    if (prospectingSchedule) {
-      prospectingSchedule.enabled = parsed.data.enabled;
-      prospectingSchedule.lead_limit = 100;
-      prospectingSchedule.max_daily_runs = 1;
-    }
-  }
   persistDb();
   logActivity('ai_team_agent', teamAgent.id, parsed.data.enabled ? 'ativacao' : 'pausa',
     `${teamAgent.display_name} ${parsed.data.enabled ? 'ativado' : 'pausado'}.`,
@@ -2873,14 +2870,23 @@ app.get('/api/cron/prospecting', async (req: AuthRequest, res) => {
     return;
   }
 
-  const db = loadDb();
-  const schedule = (db.ai_agent_schedules || []).find((item) => item.worker_service === 'prospecting' && item.enabled);
-  if (!schedule) {
-    res.json({ worker: 'prospecting', status: 'pausado', summary: 'Agendamento de prospecção desativado.' });
-    return;
+  try {
+    // O cron sempre consulta o estado persistido; não confia no snapshot efêmero da instância.
+    const config = await loadProspectingConfigFromSupabase(DEFAULT_COMPANY_ID);
+    if (!config.agent.enabled || !config.schedule.enabled) {
+      res.json({
+        worker: 'prospecting',
+        status: 'pausado',
+        summary: 'Jorge — Prospecção está pausado na configuração persistida do Supabase.',
+        details: { agent_enabled: config.agent.enabled, schedule_enabled: config.schedule.enabled },
+      });
+      return;
+    }
+    const result = await runWorkerCycle('prospecting', config.companyId, 'Cloud Scheduler', 'auto');
+    res.json({ ...result, config_source: isSupabaseMode() ? 'supabase' : 'local' });
+  } catch (err: unknown) {
+    safeError(res, 503, err instanceof Error ? err.message : 'Falha ao carregar a configuração persistida da prospecção.');
   }
-  const result = await runWorkerCycle('prospecting', schedule.company_id, 'Cloud Scheduler', 'auto');
-  res.json(result);
 });
 
 app.post('/api/workers/:worker/run', requireWorkerOrAuth, async (req: AuthRequest, res) => {
