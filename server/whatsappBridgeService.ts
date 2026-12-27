@@ -1891,6 +1891,7 @@ export async function processBridgeWebhookEvent(
 
   let processedMessages = 0;
   let updatedCommands = 0;
+  let deferredForMessage = false;
 
   try {
     // Qualquer evento autenticado renova last_seen_at e coloca bridge online (exceto offline explícito)
@@ -2006,6 +2007,12 @@ export async function processBridgeWebhookEvent(
         await persistMessageToSupabase(targetMsg);
       } else if (!isFailure) {
         bridge.last_outbound_at = now;
+        // O Bridge pode responder antes de sendMessageViaBridge terminar de
+        // persistir a mensagem. Não confirme o evento ainda: a outbox local
+        // repetirá o mesmo eventId até a mensagem existir no banco.
+        if (canonicalEventType.startsWith('message.') && cmdId) {
+          deferredForMessage = true;
+        }
       } else if (errMsg) {
         bridge.last_error = errMsg.slice(0, 300);
       }
@@ -2184,6 +2191,10 @@ export async function processBridgeWebhookEvent(
         }
         await persistConversationToSupabase(conv);
       }
+    }
+
+    if (deferredForMessage) {
+      throw new Error('Confirmação recebida antes da persistência da mensagem no ERP; aguardando nova tentativa idempotente.');
     }
 
     eventRecord.processed = true;
