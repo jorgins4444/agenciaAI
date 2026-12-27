@@ -2833,7 +2833,9 @@ function buildTools(): ToolDefinition[] {
           template_id: z.string().max(100).optional()
         }).parse(args);
         const ext: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'application/pdf': 'pdf', 'video/mp4': 'mp4' };
-        const buffer = Buffer.from(input.file_base64.replace(/^data:[^;]+;base64,/, '').replace(/\\s/g, ''), 'base64');
+        const encoded = input.file_base64.replace(/^data:[^;]+;base64,/, '').replace(/\\s/g, '');
+        if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) throw new Error('Conteúdo Base64 inválido.');
+        const buffer = Buffer.from(encoded, 'base64');
         if (!buffer.length || buffer.length > 3 * 1024 * 1024) throw new Error('O arquivo deve ter até 3 MB.');
         const sb = getSupabaseAdmin();
         const companyUuid = toUuid(DEFAULT_COMPANY_ID);
