@@ -1454,7 +1454,7 @@ app.put('/api/prospecting/engines/config', requireAuth, requireAdmin, async (req
 });
 
 app.post('/api/prospecting/engines/test', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
-  const parsed = z.object({ engine: z.enum(['keenable', 'parallel', 'nvidia', 'halx']) }).safeParse(req.body);
+  const parsed = z.object({ engine: z.enum(['keenable', 'parallel', 'openstreetmap', 'nvidia', 'halx']) }).safeParse(req.body);
   if (!parsed.success) {
     safeError(res, 400, 'Selecione um motor válido para testar.');
     return;
@@ -1654,7 +1654,7 @@ app.post('/api/prospecting/jobs', requireAuth, async (req: AuthRequest, res) => 
     require_website: z.boolean().optional().default(false),
     require_instagram: z.boolean().optional().default(false),
     enrich_digital_presence: z.boolean().optional().default(false),
-    engine: z.enum(['keenable', 'parallel', 'hybrid', 'zai']).optional(),
+    engine: z.enum(['keenable', 'parallel', 'openstreetmap', 'hybrid', 'zai']).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -1829,9 +1829,11 @@ app.post('/api/prospecting/import', requireAuth, async (req: AuthRequest, res) =
       ? 'Keenable Search'
       : item.source_external_id.startsWith('parallel_')
         ? 'Parallel MCP'
-        : item.source_external_id.startsWith('zai_')
-          ? 'GLM Z.AI Search'
-          : 'Tavily Search API';
+        : item.source_external_id.startsWith('osm_')
+          ? 'OpenStreetMap (Gratuito)'
+          : item.source_external_id.startsWith('zai_')
+            ? 'GLM Z.AI Search'
+            : 'Tavily Search API';
 
     const lead = {
       id: `lead-${crypto.randomUUID().slice(0, 8)}`,

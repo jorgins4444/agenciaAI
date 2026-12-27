@@ -23,7 +23,7 @@ export interface DeepExtractedBusiness {
   facebook: string;
   activity_description: string;
   source_url: string;
-  origin_kind: 'brasilapi_cnpj' | 'directory_html' | 'json_ld' | 'cards_html' | 'website_html';
+  origin_kind: 'brasilapi_cnpj' | 'directory_html' | 'json_ld' | 'cards_html' | 'website_html' | 'osm_public';
 }
 
 export interface DeepExtractionSummary {
@@ -124,6 +124,7 @@ interface BrasilApiCnpjResponse {
   uf?: string;
   data_inicio_atividade?: string;
   porte?: string;
+  source_provider?: 'brasilapi' | 'minhareceita' | 'opencnpj' | 'cnpjws';
 }
 
 function normalizeAscii(str: string): string {
@@ -756,6 +757,108 @@ function parseDirectWebsiteHtml(
   };
 }
 
+let cnpjWsLastCallAt = 0;
+
+function normalizeOpenCnpjResponse(raw: Record<string, unknown>, cleanCnpj: string): BrasilApiCnpjResponse {
+  const telefones = Array.isArray(raw.telefones)
+    ? (raw.telefones as Array<{ ddd?: string; numero?: string; is_fax?: boolean }>).filter((t) => !t?.is_fax)
+    : [];
+  const phone1 = telefones[0] ? `${telefones[0].ddd || ''}${telefones[0].numero || ''}` : '';
+  const phone2 = telefones[1] ? `${telefones[1].ddd || ''}${telefones[1].numero || ''}` : '';
+  const cnaesList = Array.isArray(raw.cnaes) ? (raw.cnaes as Array<{ codigo?: string; descricao?: string }>) : [];
+  const primaryDesc =
+    typeof raw.cnae_fiscal_descricao === 'string'
+      ? raw.cnae_fiscal_descricao
+      : cnaesList[0]?.descricao || String(raw.cnae_principal || '');
+  const tipoLogr = typeof raw.tipo_logradouro === 'string' ? raw.tipo_logradouro.trim() : '';
+  const logr = typeof raw.logradouro === 'string' ? raw.logradouro.trim() : '';
+  const fullStreet = [tipoLogr, logr].filter(Boolean).join(' ').trim();
+
+  return {
+    cnpj: String(raw.cnpj || cleanCnpj),
+    razao_social: typeof raw.razao_social === 'string' ? raw.razao_social : '',
+    nome_fantasia: typeof raw.nome_fantasia === 'string' ? raw.nome_fantasia : '',
+    descricao_situacao_cadastral:
+      typeof raw.situacao_cadastral === 'string' ? raw.situacao_cadastral.toUpperCase() : '',
+    cnae_fiscal_descricao: primaryDesc,
+    cnaes_secundarios: cnaesList.slice(1).map((c) => ({ descricao: c.descricao || '' })),
+    ddd_telefone_1: phone1,
+    ddd_telefone_2: phone2,
+    email: typeof raw.email === 'string' ? raw.email : null,
+    logradouro: fullStreet,
+    numero: typeof raw.numero === 'string' ? raw.numero : '',
+    complemento: typeof raw.complemento === 'string' ? raw.complemento : '',
+    bairro: typeof raw.bairro === 'string' ? raw.bairro : '',
+    cep: typeof raw.cep === 'string' ? raw.cep : '',
+    municipio: typeof raw.municipio === 'string' ? raw.municipio : '',
+    uf: typeof raw.uf === 'string' ? raw.uf : '',
+    data_inicio_atividade: typeof raw.data_inicio_atividade === 'string' ? raw.data_inicio_atividade : '',
+    porte: typeof raw.porte_empresa === 'string' ? raw.porte_empresa : '',
+    source_provider: 'opencnpj',
+  };
+}
+
+function normalizeCnpjWsResponse(raw: Record<string, unknown>, cleanCnpj: string): BrasilApiCnpjResponse {
+  const est = (raw.estabelecimento && typeof raw.estabelecimento === 'object'
+    ? raw.estabelecimento
+    : {}) as Record<string, unknown>;
+  const ativ = (est.atividade_principal && typeof est.atividade_principal === 'object'
+    ? est.atividade_principal
+    : {}) as Record<string, unknown>;
+  const ativSec = Array.isArray(est.atividades_secundarias)
+    ? (est.atividades_secundarias as Array<Record<string, unknown>>)
+    : [];
+  const estado = (est.estado && typeof est.estado === 'object' ? est.estado : {}) as Record<string, unknown>;
+  const cidade = (est.cidade && typeof est.cidade === 'object' ? est.cidade : {}) as Record<string, unknown>;
+  const phone1 = [est.ddd1, est.telefone1].filter(Boolean).join('');
+  const phone2 = [est.ddd2, est.telefone2].filter(Boolean).join('');
+  const logr = [est.tipo_logradouro, est.logradouro].filter(Boolean).join(' ').trim();
+
+  return {
+    cnpj: String(est.cnpj || cleanCnpj),
+    razao_social: typeof raw.razao_social === 'string' ? raw.razao_social : '',
+    nome_fantasia: typeof est.nome_fantasia === 'string' ? est.nome_fantasia : '',
+    descricao_situacao_cadastral:
+      typeof est.situacao_cadastral === 'string' ? est.situacao_cadastral.toUpperCase() : '',
+    cnae_fiscal_descricao: typeof ativ.descricao === 'string' ? ativ.descricao : '',
+    cnaes_secundarios: ativSec.map((c) => ({ descricao: typeof c.descricao === 'string' ? c.descricao : '' })),
+    ddd_telefone_1: phone1,
+    ddd_telefone_2: phone2,
+    email: typeof est.email === 'string' ? est.email : null,
+    logradouro: logr,
+    numero: typeof est.numero === 'string' ? est.numero : '',
+    complemento: typeof est.complemento === 'string' ? est.complemento : '',
+    bairro: typeof est.bairro === 'string' ? est.bairro : '',
+    cep: typeof est.cep === 'string' ? est.cep : '',
+    municipio: typeof cidade.nome === 'string' ? cidade.nome : '',
+    uf: typeof estado.sigla === 'string' ? estado.sigla : '',
+    data_inicio_atividade: typeof est.data_inicio_atividade === 'string' ? est.data_inicio_atividade : '',
+    source_provider: 'cnpjws',
+  };
+}
+
+async function fetchJsonWithTimeout(url: string, timeoutMs = 6000): Promise<{ status: number; data: Record<string, unknown> | null }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'AgenciaDigitalIA/1.0', Accept: 'application/json' },
+    });
+    if (!resp.ok) return { status: resp.status, data: null };
+    const json = (await resp.json()) as Record<string, unknown>;
+    return { status: resp.status, data: json };
+  } catch {
+    return { status: 0, data: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Consulta CNPJ usando cascata de 4 APIs públicas gratuitas da Receita Federal (sem chave):
+ * 1) BrasilAPI -> 2) Minha Receita -> 3) OpenCNPJ -> 4) CNPJ.ws público (limite 3 req/min).
+ */
 export async function fetchBrasilApiCnpj(cnpj: string): Promise<BrasilApiCnpjResponse | null> {
   const clean = (cnpj || '').replace(/\D/g, '');
   if (!isValidCnpj(clean)) return null;
@@ -765,27 +868,50 @@ export async function fetchBrasilApiCnpj(cnpj: string): Promise<BrasilApiCnpjRes
     return cached.data;
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6500);
-  try {
-    const resp = await fetch(`https://brasilapi.com.br/api/cnpj/v1/${clean}`, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'AgenciaDigitalIA/1.0', Accept: 'application/json' },
-    });
-    if (!resp.ok) {
-      if (resp.status === 404) {
-        CNPJ_CACHE.set(clean, { at: Date.now(), data: null });
-      }
-      return null;
-    }
-    const json = (await resp.json()) as BrasilApiCnpjResponse;
-    CNPJ_CACHE.set(clean, { at: Date.now(), data: json });
-    return json;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+  // 1. BrasilAPI (principal)
+  const br = await fetchJsonWithTimeout(`https://brasilapi.com.br/api/cnpj/v1/${clean}`, 6000);
+  if (br.data) {
+    const parsed: BrasilApiCnpjResponse = { ...(br.data as BrasilApiCnpjResponse), source_provider: 'brasilapi' };
+    CNPJ_CACHE.set(clean, { at: Date.now(), data: parsed });
+    return parsed;
   }
+  if (br.status === 404) {
+    CNPJ_CACHE.set(clean, { at: Date.now(), data: null });
+    return null;
+  }
+
+  // 2. Minha Receita (espelho aberto ultrarrápido, mesmo formato)
+  const mr = await fetchJsonWithTimeout(`https://minhareceita.org/${clean}`, 6000);
+  if (mr.data) {
+    const parsed: BrasilApiCnpjResponse = { ...(mr.data as BrasilApiCnpjResponse), source_provider: 'minhareceita' };
+    CNPJ_CACHE.set(clean, { at: Date.now(), data: parsed });
+    return parsed;
+  }
+  if (mr.status === 404) {
+    CNPJ_CACHE.set(clean, { at: Date.now(), data: null });
+    return null;
+  }
+
+  // 3. OpenCNPJ (API pública gratuita com telefones e e-mail)
+  const oc = await fetchJsonWithTimeout(`https://api.opencnpj.org/${clean}`, 6000);
+  if (oc.data) {
+    const parsed = normalizeOpenCnpjResponse(oc.data, clean);
+    CNPJ_CACHE.set(clean, { at: Date.now(), data: parsed });
+    return parsed;
+  }
+
+  // 4. CNPJ.ws público (contingência com respeito ao limite de 3 req/min)
+  if (Date.now() - cnpjWsLastCallAt >= 20_500) {
+    cnpjWsLastCallAt = Date.now();
+    const cw = await fetchJsonWithTimeout(`https://publica.cnpj.ws/cnpj/${clean}`, 6500);
+    if (cw.data) {
+      const parsed = normalizeCnpjWsResponse(cw.data, clean);
+      CNPJ_CACHE.set(clean, { at: Date.now(), data: parsed });
+      return parsed;
+    }
+  }
+
+  return null;
 }
 
 async function runWithConcurrency<T, R>(
@@ -948,7 +1074,9 @@ export async function expandAndEnrichPublicPages(
   let cnpjsEnriched = 0;
 
   if (cnpjsToEnrich.length > 0) {
-    onProgress?.(`Enriquecendo ${cnpjsToEnrich.length} CNPJ(s) reais via Receita Federal (BrasilAPI)...`);
+    onProgress?.(
+      `Enriquecendo ${cnpjsToEnrich.length} CNPJ(s) reais via bases gratuitas (BrasilAPI, Minha Receita, OpenCNPJ e CNPJ.ws)...`,
+    );
     const enrichedList = await runWithConcurrency(cnpjsToEnrich, 5, async (cnpj) => {
       const info = await fetchBrasilApiCnpj(cnpj);
       if (!info) return null;
@@ -1000,11 +1128,26 @@ export async function expandAndEnrichPublicPages(
       ].filter(Boolean);
       const address = addressParts.join(' - ').trim();
       const cep = formatCep(info.cep || '');
-      const sourceUrl = `https://brasilapi.com.br/api/cnpj/v1/${cnpj}`;
+      const sourceUrl =
+        info.source_provider === 'minhareceita'
+          ? `https://minhareceita.org/${cnpj}`
+          : info.source_provider === 'opencnpj'
+            ? `https://api.opencnpj.org/${cnpj}`
+            : info.source_provider === 'cnpjws'
+              ? `https://publica.cnpj.ws/cnpj/${cnpj}`
+              : `https://brasilapi.com.br/api/cnpj/v1/${cnpj}`;
+      const providerTag =
+        info.source_provider === 'minhareceita'
+          ? 'Minha Receita'
+          : info.source_provider === 'opencnpj'
+            ? 'OpenCNPJ'
+            : info.source_provider === 'cnpjws'
+              ? 'CNPJ.ws'
+              : 'BrasilAPI';
       const discoveryUrl = cnpjSourceMap.get(cnpj) || sourceUrl;
       const descParts = [
         info.cnae_fiscal_descricao || '',
-        `CNPJ ${formatCnpjDisplay(cnpj)} (Ativa)`,
+        `CNPJ ${formatCnpjDisplay(cnpj)} (Ativa · ${providerTag})`,
         info.data_inicio_atividade ? `aberta em ${info.data_inicio_atividade}` : '',
         phone2 && phone2 !== bestPhone ? `Tel. 2: ${phone2}` : '',
         discoveryUrl !== sourceUrl ? `Encontrada em ${new URL(discoveryUrl).hostname.replace(/^www\./, '')}` : '',

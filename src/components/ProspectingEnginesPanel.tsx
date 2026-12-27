@@ -33,6 +33,14 @@ export interface ProspectingEnginesStatus {
     mcp_url: string;
     mode: string;
   };
+  free_sources?: Array<{
+    id: string;
+    name: string;
+    url: string;
+    category: 'mapas' | 'cnpj';
+    requires_key: boolean;
+    description: string;
+  }>;
 }
 
 interface ProspectingEnginesPanelProps {
@@ -96,7 +104,7 @@ export const ProspectingEnginesPanel: React.FC<ProspectingEnginesPanelProps> = (
     }
   };
 
-  const handleTest = async (engine: 'keenable' | 'parallel' | 'nvidia' | 'halx') => {
+  const handleTest = async (engine: 'keenable' | 'parallel' | 'openstreetmap' | 'nvidia' | 'halx') => {
     setTesting(engine);
     setError(null);
     setFeedback(null);
@@ -307,6 +315,45 @@ export const ProspectingEnginesPanel: React.FC<ProspectingEnginesPanelProps> = (
               className="w-full h-9 px-3 rounded-lg bg-[#0E1117] border border-white/[0.09] text-xs font-mono text-white"
             />
           </div>
+        </div>
+      </div>
+
+      {/* Fontes públicas gratuitas sem chave */}
+      <div className="p-4 rounded-xl bg-[#08090C] border border-emerald-500/20 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-sm font-semibold text-white">
+              Fontes públicas gratuitas (sem chave de API)
+            </div>
+            <div className="text-[11px] text-emerald-400">
+              Ativas automaticamente no modo Combinado, Mapas Gratuitos e no enriquecimento de CNPJ
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={testing === 'openstreetmap'}
+            onClick={() => handleTest('openstreetmap')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/30 text-[11px] text-emerald-200 hover:bg-emerald-500/10 cursor-pointer"
+          >
+            {testing === 'openstreetmap' ? <Loader2 className="w-3 h-3 animate-spin" /> : <Wifi className="w-3 h-3" />}
+            Testar fontes OSM
+          </button>
+        </div>
+        <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          {(status?.free_sources || []).map((src) => (
+            <div
+              key={src.id}
+              className="p-2.5 rounded-lg bg-[#0E1117] border border-white/[0.06] space-y-1"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-white truncate">{src.name}</span>
+                <span className="text-[10px] text-slate-400 uppercase tracking-wide shrink-0">
+                  {src.category === 'cnpj' ? 'CNPJ' : 'Mapas'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 leading-snug">{src.description}</p>
+            </div>
+          ))}
         </div>
       </div>
 

@@ -72,7 +72,7 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
   const [requireInstagram, setRequireInstagram] = useState(false);
   const [enrichDigitalPresence, setEnrichDigitalPresence] = useState(true);
 
-  const [engine, setEngine] = useState<'keenable' | 'parallel' | 'hybrid' | 'zai'>('keenable');
+  const [engine, setEngine] = useState<'keenable' | 'parallel' | 'openstreetmap' | 'hybrid' | 'zai'>('hybrid');
   const [tab, setTab] = useState<'search' | 'control' | 'keys'>('search');
   const [enginesStatus, setEnginesStatus] = useState<ProspectingEnginesStatus | null>(null);
   const [zaiConfigured, setZaiConfigured] = useState(false);
@@ -587,7 +587,31 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                       : 'extrator determinístico'}
                   {enginesStatus?.halx.configured ? ' + HAL-X' : ''})
                 </label>
-                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setEngine('hybrid')}
+                    className={`px-3.5 py-2.5 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
+                      engine === 'hybrid'
+                        ? 'bg-[#4F6BFF]/15 border-[#4F6BFF] text-white'
+                        : 'bg-[#08090C] border-white/[0.08] text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <div className="font-semibold">Combinado</div>
+                    <div className="text-[11px] opacity-80 mt-0.5">OSM + Keenable + Parallel + Z.AI</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEngine('openstreetmap')}
+                    className={`px-3.5 py-2.5 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
+                      engine === 'openstreetmap'
+                        ? 'bg-[#4F6BFF]/15 border-[#4F6BFF] text-white'
+                        : 'bg-[#08090C] border-white/[0.08] text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <div className="font-semibold">Mapas Gratuitos (OSM)</div>
+                    <div className="text-[11px] opacity-80 mt-0.5">Overpass + Nominatim + Photon</div>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setEngine('keenable')}
@@ -599,18 +623,6 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                   >
                     <div className="font-semibold">Keenable Search</div>
                     <div className="text-[11px] opacity-80 mt-0.5">Público gratuito · fontes reais</div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEngine('hybrid')}
-                    className={`px-3.5 py-2.5 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
-                      engine === 'hybrid'
-                        ? 'bg-[#4F6BFF]/15 border-[#4F6BFF] text-white'
-                        : 'bg-[#08090C] border-white/[0.08] text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <div className="font-semibold">Combinado</div>
-                    <div className="text-[11px] opacity-80 mt-0.5">Keenable + Parallel + Z.AI</div>
                   </button>
                   <button
                     type="button"
@@ -637,6 +649,9 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                     <div className="text-[11px] opacity-80 mt-0.5">Pesquisa web com chave Z.AI</div>
                   </button>
                 </div>
+                <p className="text-[11px] text-slate-500 pt-1">
+                  Fontes públicas gratuitas ativas sem chave: OpenStreetMap Overpass, Nominatim e Photon (mapas e endereços) + enriquecimento automático de CNPJ em cascata via BrasilAPI, Minha Receita, OpenCNPJ e CNPJ.ws.
+                </p>
               </div>
             </div>
 
@@ -692,9 +707,11 @@ export const ProspectingView: React.FC<ProspectingViewProps> = ({ onDataChanged 
                     ? 'Keenable Search'
                     : activeJob.params.engine === 'parallel'
                       ? 'Parallel MCP'
-                      : activeJob.params.engine === 'hybrid'
-                        ? 'Combinado (Keenable + Parallel + Z.AI)'
-                        : `GLM Z.AI (${zaiStatus?.model || 'glm-4.5-air'})`}
+                      : activeJob.params.engine === 'openstreetmap'
+                        ? 'OpenStreetMap (Gratuito)'
+                        : activeJob.params.engine === 'hybrid'
+                          ? 'Combinado (OSM + Keenable + Parallel + Z.AI)'
+                          : `GLM Z.AI (${zaiStatus?.model || 'glm-4.5-air'})`}
                 </div>
               </div>
               <div className="text-[11px] text-slate-500 space-y-1">

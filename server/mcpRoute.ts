@@ -923,7 +923,7 @@ function buildTools(): ToolDefinition[] {
     },
     {
       name: 'prospecting_start_job',
-      description: `Inicia uma prospecção real com leitura de sites/listas públicas e enriquecimento de CNPJ ativo via Receita Federal (BrasilAPI), usando Keenable Search, Parallel MCP, GLM Z.AI ou modo combinado. Aceita max_results = 0 (ilimitado) ou >= 30. Quando city for omitida nos estados cadastrados (${REGISTERED_CITY_STATES.join(', ')}), sorteia automaticamente um município oficial do IBGE.`,
+      description: `Inicia uma prospecção real usando fontes gratuitas (OpenStreetMap Overpass, Nominatim e Photon), leitura de sites/listas públicas e enriquecimento de CNPJ ativo em cascata gratuita (BrasilAPI, Minha Receita, OpenCNPJ e CNPJ.ws), além de Keenable Search, Parallel MCP, GLM Z.AI ou modo combinado. Aceita max_results = 0 (ilimitado) ou >= 30. Quando city for omitida nos estados cadastrados (${REGISTERED_CITY_STATES.join(', ')}), sorteia automaticamente um município oficial do IBGE.`,
       inputSchema: {
         type: 'object',
         required: ['state', 'niche'],
@@ -936,7 +936,7 @@ function buildTools(): ToolDefinition[] {
           segment: { type: 'string', enum: ['food', 'servicos'] },
           max_results: { type: 'number', description: 'Mínimo 30 ou 0 para ilimitado (padrão 30).' },
           search_depth: { type: 'string', enum: ['basic', 'advanced'] },
-          engine: { type: 'string', enum: ['keenable', 'parallel', 'hybrid', 'zai'] },
+          engine: { type: 'string', enum: ['keenable', 'parallel', 'openstreetmap', 'hybrid', 'zai'] },
           require_phone: { type: 'boolean' },
           require_website: { type: 'boolean' },
           require_instagram: { type: 'boolean' },
@@ -961,7 +961,7 @@ function buildTools(): ToolDefinition[] {
               .refine((v) => v === 0 || v >= 30, 'Use no mínimo 30 ou 0 para ilimitado.')
               .default(30),
             search_depth: z.enum(['basic', 'advanced']).default('advanced'),
-            engine: z.enum(['keenable', 'parallel', 'hybrid', 'zai']).optional(),
+            engine: z.enum(['keenable', 'parallel', 'openstreetmap', 'hybrid', 'zai']).optional(),
             require_phone: z.boolean().optional().default(false),
             require_website: z.boolean().optional().default(false),
             require_instagram: z.boolean().optional().default(false),
@@ -1087,9 +1087,11 @@ function buildTools(): ToolDefinition[] {
             ? 'Keenable Search'
             : item.source_external_id.startsWith('parallel_')
               ? 'Parallel MCP'
-              : item.source_external_id.startsWith('zai_')
-                ? 'GLM Z.AI Search'
-                : 'Prospecção MCP';
+              : item.source_external_id.startsWith('osm_')
+                ? 'OpenStreetMap (Gratuito)'
+                : item.source_external_id.startsWith('zai_')
+                  ? 'GLM Z.AI Search'
+                  : 'Prospecção MCP';
 
           const lead = {
             id: `lead-${crypto.randomUUID().slice(0, 8)}`,
@@ -1217,7 +1219,7 @@ function buildTools(): ToolDefinition[] {
     },
     {
       name: 'prospecting_engines_status',
-      description: 'Consulta o status (sem expor chaves) dos motores de busca e extração da prospecção: Keenable, Parallel MCP, NVIDIA NIM, HAL-X, AI Sense e GLM Z.AI.',
+      description: 'Consulta o status (sem expor chaves) dos motores de busca e extração da prospecção, incluindo fontes públicas gratuitas (OSM Overpass, Nominatim, Photon, BrasilAPI, Minha Receita, OpenCNPJ e CNPJ.ws).',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       execute: () => ({
         engines: getProspectingEnginesPublicStatus(),
@@ -1226,17 +1228,17 @@ function buildTools(): ToolDefinition[] {
     },
     {
       name: 'prospecting_test_engine',
-      description: 'Testa a conectividade real de um motor de prospecção (keenable, parallel, nvidia, halx ou zai).',
+      description: 'Testa a conectividade real de um motor de prospecção (keenable, parallel, openstreetmap, nvidia, halx ou zai).',
       inputSchema: {
         type: 'object',
         required: ['target'],
         properties: {
-          target: { type: 'string', enum: ['keenable', 'parallel', 'nvidia', 'halx', 'zai'] },
+          target: { type: 'string', enum: ['keenable', 'parallel', 'openstreetmap', 'nvidia', 'halx', 'zai'] },
         },
       },
       execute: async (args) => {
         const { target } = z
-          .object({ target: z.enum(['keenable', 'parallel', 'nvidia', 'halx', 'zai']) })
+          .object({ target: z.enum(['keenable', 'parallel', 'openstreetmap', 'nvidia', 'halx', 'zai']) })
           .parse(args);
         if (target === 'zai') {
           return testZaiConnection();

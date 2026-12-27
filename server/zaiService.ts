@@ -28,6 +28,7 @@ import {
   normalizeLeadNameKey,
   verifyRealCandidateInput,
 } from './leadVerifier.ts';
+import { searchAllFreeMapSources } from './freeSourcesService.ts';
 import {
   expandAndEnrichPublicPages,
   extractCleanBrazilianPhones,
@@ -695,7 +696,7 @@ function buildCandidatesFromDeepExtraction(
   deepItems: DeepExtractedBusiness[],
   params: TavilySearchParams,
   existingLeads: Lead[],
-  sourcePrefix: 'keenable' | 'parallel' | 'zai' = 'keenable',
+  sourcePrefix: 'keenable' | 'parallel' | 'zai' | 'osm' = 'keenable',
 ): { candidates: TavilyCandidate[]; rejectedCount: number } {
   const now = new Date().toISOString();
   const candidates: TavilyCandidate[] = [];
@@ -850,10 +851,13 @@ function buildCandidatesFromDeepExtraction(
   return { candidates, rejectedCount };
 }
 
-function resolveRequestedEngine(params: TavilySearchParams): 'keenable' | 'parallel' | 'hybrid' | 'zai' {
+function resolveRequestedEngine(
+  params: TavilySearchParams,
+): 'keenable' | 'parallel' | 'openstreetmap' | 'hybrid' | 'zai' {
   if (
     params.engine === 'keenable' ||
     params.engine === 'parallel' ||
+    params.engine === 'openstreetmap' ||
     params.engine === 'hybrid' ||
     params.engine === 'zai'
   ) {
@@ -1235,6 +1239,39 @@ async function runParallelSearchFlow(
   return { ...processed, queriesUsed: queries };
 }
 
+async function runOpenStreetMapSearchFlow(
+  params: TavilySearchParams,
+  job: TavilySearchJob,
+  dbLeads: Lead[],
+): Promise<FlowExecutionResult> {
+  const osmRes = await searchAllFreeMapSources(params, (msg) => {
+    job.progress_message = msg;
+    persistDb();
+  });
+
+  const built = buildCandidatesFromDeepExtraction(osmRes.businesses, params, dbLeads, 'osm');
+  const merged = mergeCandidatesDedup([built.candidates], params.max_results);
+
+  return {
+    candidates: merged,
+    rejectedCount: built.rejectedCount,
+    aiUsed: false,
+    extractorLabel: 'OpenStreetMap (Overpass + Nominatim + Photon)',
+    queriesUsed: osmRes.queriesUsed,
+    deepSummary: {
+      businesses: osmRes.businesses,
+      pagesFetched:
+        (osmRes.sourcesStats.overpass > 0 ? 1 : 0) +
+        (osmRes.sourcesStats.nominatim > 0 ? 1 : 0) +
+        (osmRes.sourcesStats.photon > 0 ? 1 : 0),
+      cnpjsFound: 0,
+      cnpjsEnriched: 0,
+      directoryPagesExpanded: 0,
+      paywallNotices: [],
+    },
+  };
+}
+
 async function runZaiOnlySearch(
   params: TavilySearchParams,
   job: TavilySearchJob,
@@ -1293,9 +1330,11 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
       ? 'Keenable Search'
       : engine === 'parallel'
         ? 'Parallel MCP'
-        : engine === 'hybrid'
-          ? 'Combinado (Keenable + Parallel + Z.AI)'
-          : `GLM Z.AI (${cfg.model})`;
+        : engine === 'openstreetmap'
+          ? 'OpenStreetMap (Gratuito)'
+          : engine === 'hybrid'
+            ? 'Combinado (Keenable + Parallel + OSM + Z.AI)'
+            : `GLM Z.AI (${cfg.model})`;
 
   try {
     job.status = 'pesquisando';
@@ -1336,6 +1375,14 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
       extractorUsedLabel = pRes.extractorLabel;
       finalCandidates = pRes.candidates;
       collectDeepMeta(pRes.deepSummary);
+    } else if (engine === 'openstreetmap') {
+      const oRes = await runOpenStreetMapSearchFlow(params, job, db.leads);
+      queriesUsed.push(...oRes.queriesUsed);
+      totalRejected += oRes.rejectedCount;
+      aiUsed = oRes.aiUsed;
+      extractorUsedLabel = oRes.extractorLabel;
+      finalCandidates = oRes.candidates;
+      collectDeepMeta(oRes.deepSummary);
     } else if (engine === 'zai') {
       const zRes = await runZaiOnlySearch(params, job, cfg);
       queriesUsed.push(...zRes.queriesUsed);
@@ -1346,10 +1393,23 @@ async function executeZaiJob(job: TavilySearchJob, params: TavilySearchParams, a
       finalCandidates = zRes.candidates;
       collectDeepMeta(zRes.deepSummary);
     } else {
-      // Modo combinado: Keenable + Parallel MCP (+ GLM Z.AI se configurado)
+      // Modo combinado: Keenable + Parallel MCP + OpenStreetMap gratuito (+ GLM Z.AI se configurado)
       const lists: TavilyCandidate[][] = [];
       let anyEngineSucceeded = false;
       const engineErrors: string[] = [];
+
+      try {
+        const oRes = await runOpenStreetMapSearchFlow(params, job, db.leads);
+        queriesUsed.push(...oRes.queriesUsed);
+        totalRejected += oRes.rejectedCount;
+        collectDeepMeta(oRes.deepSummary);
+        lists.push(oRes.candidates);
+        anyEngineSucceeded = true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Falha no OpenStreetMap.';
+        engineErrors.push(`OSM: ${msg}`);
+        warnings.push('OpenStreetMap indisponível neste lote');
+      }
 
       try {
         const kRes = await runKeenableSearchFlow(params, job, db.leads);

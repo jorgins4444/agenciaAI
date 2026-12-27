@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { TavilySearchParams } from '../src/types/domain.ts';
 import { isValidPublicSourceUrl } from './leadVerifier.ts';
+import { getFreeSourcesPublicStatus, testFreeMapSources } from './freeSourcesService.ts';
 
 export const DEFAULT_KEENABLE_BASE_URL = 'https://api.keenable.ai/v1';
 export const DEFAULT_PARALLEL_MCP_URL = 'https://search.parallel.ai/mcp';
@@ -189,6 +190,7 @@ export function getProspectingEnginesPublicStatus() {
       mcp_url: aisense.mcpUrl,
       mode: 'public_mcp',
     },
+    free_sources: getFreeSourcesPublicStatus(),
   };
 }
 
@@ -549,10 +551,14 @@ export async function verifyBusinessWithHalx(input: {
 // TESTES DE CONECTIVIDADE DOS MOTORES
 // ============================================================================
 export async function testProspectingEngine(
-  target: 'keenable' | 'parallel' | 'nvidia' | 'halx',
+  target: 'keenable' | 'parallel' | 'openstreetmap' | 'nvidia' | 'halx',
 ): Promise<{ ok: boolean; message: string; latency_ms: number; results_count?: number }> {
   const start = Date.now();
   try {
+    if (target === 'openstreetmap') {
+      return await testFreeMapSources();
+    }
+
     if (target === 'keenable') {
       const res = await searchWithKeenable('pizzaria São Paulo telefone', 2);
       return {

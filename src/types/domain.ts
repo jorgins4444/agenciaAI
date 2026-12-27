@@ -203,7 +203,7 @@ export interface TavilySearchParams {
   require_website: boolean;
   require_instagram: boolean;
   enrich_digital_presence?: boolean;
-  engine?: 'keenable' | 'parallel' | 'hybrid' | 'zai';
+  engine?: 'keenable' | 'parallel' | 'openstreetmap' | 'hybrid' | 'zai';
 }
 
 export interface TavilySearchJob {
