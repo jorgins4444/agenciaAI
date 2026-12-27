@@ -182,6 +182,28 @@ export class ErpClient {
     return this.request('/api/tickets', { method: 'POST', body: data });
   }
 
+  // Biblioteca de mídia e envio WhatsApp multimídia
+  listMedia(params: { q?: string; category?: string; limit?: number } = {}) {
+    const qs = new URLSearchParams();
+    if (params.q) qs.set('q', params.q);
+    if (params.category) qs.set('category', params.category);
+    if (params.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request(`/api/media${suffix}`);
+  }
+  uploadMedia(data: Record<string, unknown>) {
+    return this.request('/api/media/upload', { method: 'POST', body: data, timeout: 60_000 });
+  }
+  getMedia(id: string) {
+    return this.request(`/api/media/${encodeURIComponent(id)}`);
+  }
+  attachMedia(id: string, data: Record<string, unknown>) {
+    return this.request(`/api/media/${encodeURIComponent(id)}/attach`, { method: 'PATCH', body: data });
+  }
+  deleteMedia(id: string) {
+    return this.request(`/api/media/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
   // Conversas, WhatsApp, Follow-ups & Handoffs
   listConversations(filter?: string) {
     const suffix = filter ? `?filter=${encodeURIComponent(filter)}` : '';
