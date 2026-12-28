@@ -113,3 +113,13 @@ Set `MEUNEGOCIO_SAAS_SHARED_SECRET` as a server-only environment variable (minim
 - The migration must be reviewed and applied to the intended Supabase environment before live API testing. It has not been run against the connected project.
 - Vercel Preview builds are automatic from the feature branch. Production aliases and production deployments are untouched.
 - Before launch, add atomic monthly quota reservation, site revision editing/approval/publish/rollback endpoints, public hostname routing, integration-secret provisioning, and tenant-isolation tests against a disposable Supabase environment.
+
+
+## Portal inicial do assinante — primeira fatia de interface
+
+- Criada a rota pública de preview `/meu-negocio`, independente do login administrativo da AgenciaIA.
+- Inclui apresentação do produto, seleção dos três planos, onboarding em três etapas e resumo de dados.
+- Esta etapa é deliberadamente apenas visual: o botão final mostra uma confirmação de prévia local e não envia nem persiste dados.
+- O acesso do assinante, recuperação de senha, persistência do onboarding, billing e chamada HMAC server-to-server ainda não estão conectados.
+- A tela informa explicitamente esse estado para evitar coleta de dados sem autenticação e consentimento adequados.
+- Próxima etapa técnica: identidade SaaS baseada em Supabase Auth, vínculo seguro `auth_user_id` ↔ tenant, políticas RLS com ownership e API backend autenticada; depois ligar o formulário ao job de geração.
