@@ -1,6 +1,6 @@
 # SaaS Site & Catalog Publisher — Integration Plan
 
-Status: design baseline on isolated branch. No production resources or data have been changed.
+Status: first backend integration slice implemented on an isolated branch. The additive Supabase migration is committed but has NOT been applied; no production data, DNS, or production deployment has been changed.
 
 ## Objective
 
@@ -90,3 +90,26 @@ Out of scope for first release: full ERP, fiscal documents, inventory synchroniz
 - Billing state and quotas are enforced server-side.
 - Automated tests cover tenant isolation, replay/idempotency, generation failure, publishing, and hostname routing.
 - Existing AgenciaIA production workflows remain unchanged until preview tests pass and a separate deployment is explicitly approved.
+
+
+## Implemented on the development branch
+
+- Added `server/saasIntegration.ts` and registered it in the Express server.
+- Added HMAC-SHA256 service authentication using `x-mnd-timestamp`, `x-mnd-nonce`, and `x-mnd-signature`. The signature covers `timestamp.nonce.rawBody`; timestamps older than five minutes and reused nonces are rejected.
+- Added `GET /api/saas/v1/templates` for active template metadata.
+- Added `POST /api/saas/v1/site-jobs`. It accepts an external tenant reference, business profile, catalog items, style preset, and idempotency key. It creates a tenant/trial record as needed, calls the existing AI catalog generator with a synthetic in-memory Lead (no CRM lead is created), stores an immutable draft revision, and records usage.
+- Added `GET /api/saas/v1/site-jobs/:jobId`.
+- Added `supabase/migrations/012_meunegocio_digital_saas.sql` with tenant, subscription, site, revision, job, domain, usage, and nonce tables. RLS is enabled and direct anon/authenticated grants are revoked.
+- Added request-signature tests and included all `tests/*.test.ts` files in the test script.
+
+### Server configuration
+
+Set `MEUNEGOCIO_SAAS_SHARED_SECRET` as a server-only environment variable (minimum 32 characters). Never use a `VITE_` or `NEXT_PUBLIC_` prefix. The secret has not been created or added to Vercel yet; configure it only when the separate SaaS backend is ready to sign requests.
+
+### Current API behavior and release gates
+
+- Generated site revisions remain `draft` and `noindex`; this slice does not expose a public site renderer or publish endpoint yet.
+- The subscription defaults to an Essential trial only when no subscription row exists. Existing suspended tenants and inactive subscriptions are not silently reactivated.
+- The migration must be reviewed and applied to the intended Supabase environment before live API testing. It has not been run against the connected project.
+- Vercel Preview builds are automatic from the feature branch. Production aliases and production deployments are untouched.
+- Before launch, add atomic monthly quota reservation, site revision editing/approval/publish/rollback endpoints, public hostname routing, integration-secret provisioning, and tenant-isolation tests against a disposable Supabase environment.
