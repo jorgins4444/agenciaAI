@@ -327,6 +327,6 @@ function AgenciaAdminApp() {
 }
 
 export default function App() {
-  const isMeuNegocioPortal = typeof window !== 'undefined' && /^\\/meu-negocio(?:\\/|$)/.test(window.location.pathname);
+  const isMeuNegocioPortal = typeof window !== 'undefined' && /^\/meu-negocio(?:\/|$)/.test(window.location.pathname);
   return isMeuNegocioPortal ? <MeuNegocioPortal /> : <AgenciaAdminApp />;
 }
