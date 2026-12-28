@@ -23,6 +23,7 @@ import {
 } from './server/runtimeConfig.ts';
 import { verifyAblyApiKey } from './server/ablyService.ts';
 import { getMcpRuntimeStatus, registerMcpRoutes } from './server/mcpRoute.ts';
+import { registerSaasIntegrationRoutes } from './server/saasIntegration.ts';
 import { getMcpOAuthPublicStatus, registerMcpOAuthRoutes } from './server/mcpOAuth.ts';
 import {
   deleteAllLeadsFromSupabase,
@@ -179,6 +180,9 @@ app.use(
     },
   }),
 );
+
+// API privada do MeuNegócio Digital (autenticação HMAC independente do CRM).
+registerSaasIntegrationRoutes(app);
 
 // Garante que variáveis salvas no banco estejam carregadas em process.env
 app.use(['/api', '/mcp'], async (_req, _res, next) => {
