@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AiCenterView } from './components/AiCenterView';
+import { MeuNegocioPortal } from './components/MeuNegocioPortal';
 import { AppShell } from './components/AppShell';
 import { AuthScreen } from './components/AuthScreen';
 import { CommerceView } from './components/CommerceView';
@@ -34,6 +35,8 @@ function detectDemoSlug(): string | null {
 }
 
 export default function App() {
+  const isMeuNegocioPortal = typeof window !== 'undefined' && /^\\/meu-negocio(?:\\/|$)/.test(window.location.pathname);
+  if (isMeuNegocioPortal) return <MeuNegocioPortal />;
   const [publicDemoSlug, setPublicDemoSlug] = useState<string | null>(() => detectDemoSlug());
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authChecking, setAuthChecking] = useState<boolean>(() => !detectDemoSlug());
