@@ -346,13 +346,25 @@ export function registerSaasIntegrationRoutes(app: Express): void {
       const { data: slugOwner } = await sb.from('saas_sites').select('id')
         .eq('slug', baseSlug).neq('tenant_id', tenant.id).maybeSingle();
       const siteSlug = slugOwner ? `${baseSlug}-${tenant.id.slice(0, 6)}` : baseSlug;
-      const { data: site, error: siteError } = await sb.from('saas_sites').upsert({
-        tenant_id: tenant.id,
-        slug: siteSlug,
-        business_name: input.business.name,
-        template_id: template.id,
-        status: 'draft',
-      }, { onConflict: 'tenant_id' }).select('id,slug').single();
+      const { data: existingSite, error: existingSiteError } = await sb.from('saas_sites')
+        .select('id,slug,status').eq('tenant_id', tenant.id).maybeSingle();
+      if (existingSiteError) throw new Error('Não foi possível consultar o site atual do assinante.');
+      const siteWrite = existingSite
+        ? await sb.from('saas_sites').update({
+            slug: siteSlug,
+            business_name: input.business.name,
+            template_id: template.id,
+            updated_at: new Date().toISOString(),
+          }).eq('id', existingSite.id).eq('tenant_id', tenant.id).select('id,slug,status').single()
+        : await sb.from('saas_sites').insert({
+            tenant_id: tenant.id,
+            slug: siteSlug,
+            business_name: input.business.name,
+            template_id: template.id,
+            status: 'draft',
+          }).select('id,slug,status').single();
+      const site = siteWrite.data;
+      const siteError = siteWrite.error;
       if (siteError || !site) throw new Error('Não foi possível salvar o site do assinante.');
 
       const { data: revisions, error: revisionsError } = await sb.from('saas_site_revisions')
@@ -405,7 +417,7 @@ export function registerSaasIntegrationRoutes(app: Express): void {
       res.status(201).json({
         ok: true,
         job: { id: jobId, status: 'succeeded', site_id: site.id, revision_id: revision.id },
-        site: { id: site.id, slug: site.slug, status: 'draft' },
+        site: { id: site.id, slug: site.slug, status: site.status },
         revision: { id: revision.id, number: revision.revision_number, status: revision.status },
         ai_provider_used: generated.ai_provider_used,
         next_step: 'A versão está em rascunho e precisa ser revisada e aprovada antes da publicação.',
