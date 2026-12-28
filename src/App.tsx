@@ -34,9 +34,7 @@ function detectDemoSlug(): string | null {
   return match ? match[1] : null;
 }
 
-export default function App() {
-  const isMeuNegocioPortal = typeof window !== 'undefined' && /^\\/meu-negocio(?:\\/|$)/.test(window.location.pathname);
-  if (isMeuNegocioPortal) return <MeuNegocioPortal />;
+function AgenciaAdminApp() {
   const [publicDemoSlug, setPublicDemoSlug] = useState<string | null>(() => detectDemoSlug());
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authChecking, setAuthChecking] = useState<boolean>(() => !detectDemoSlug());
@@ -326,4 +324,9 @@ export default function App() {
       {renderContent()}
     </AppShell>
   );
+}
+
+export default function App() {
+  const isMeuNegocioPortal = typeof window !== 'undefined' && /^\\/meu-negocio(?:\\/|$)/.test(window.location.pathname);
+  return isMeuNegocioPortal ? <MeuNegocioPortal /> : <AgenciaAdminApp />;
 }
