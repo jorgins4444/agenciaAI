@@ -59,6 +59,14 @@ alter table public.saas_sites
   add constraint saas_sites_current_revision_id_fkey
   foreign key (current_revision_id) references public.saas_site_revisions(id) on delete set null;
 
+alter table public.saas_sites
+  add column if not exists published_revision_id uuid;
+alter table public.saas_sites
+  drop constraint if exists saas_sites_published_revision_id_fkey;
+alter table public.saas_sites
+  add constraint saas_sites_published_revision_id_fkey
+  foreign key (published_revision_id) references public.saas_site_revisions(id) on delete set null;
+
 create table if not exists public.saas_generation_jobs (
   id uuid primary key default gen_random_uuid(),
   tenant_id uuid not null references public.saas_tenants(id) on delete cascade,
