@@ -97,6 +97,7 @@ async function authenticateService(req: RawRequest, res: Response): Promise<bool
     sendError(res, 503, 'DATABASE_UNAVAILABLE', 'Banco de dados indisponível para a integração SaaS.');
     return false;
   }
+  await sb.from('saas_service_nonces').delete().lt('expires_at', new Date().toISOString());
   const { error } = await sb.from('saas_service_nonces').insert({
     nonce,
     expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
@@ -213,27 +214,57 @@ export function registerSaasIntegrationRoutes(app: Express): void {
     }
 
     const input = parsed.data;
-    const { data: tenant, error: tenantError } = await sb.from('saas_tenants').upsert({
-      external_tenant_ref: input.tenant_ref,
-      business_name: input.business.name,
-      slug: slugify(input.business.name),
-      status: 'trialing',
-    }, { onConflict: 'external_tenant_ref' }).select('id,status').single();
-    if (tenantError || !tenant) {
-      sendError(res, 502, 'TENANT_PERSIST_FAILED', 'Não foi possível registrar a conta do assinante.');
+    const { data: foundTenant, error: tenantLookupError } = await sb.from('saas_tenants')
+      .select('id,status').eq('external_tenant_ref', input.tenant_ref).maybeSingle();
+    if (tenantLookupError) {
+      sendError(res, 502, 'TENANT_LOOKUP_FAILED', 'Não foi possível consultar a conta do assinante.');
       return;
+    }
+    let tenant = foundTenant;
+    if (tenant) {
+      const { error: tenantUpdateError } = await sb.from('saas_tenants').update({
+        business_name: input.business.name,
+        slug: slugify(input.business.name),
+        updated_at: new Date().toISOString(),
+      }).eq('id', tenant.id);
+      if (tenantUpdateError) {
+        sendError(res, 502, 'TENANT_UPDATE_FAILED', 'Não foi possível atualizar os dados da conta.');
+        return;
+      }
+    } else {
+      const { data: createdTenant, error: tenantInsertError } = await sb.from('saas_tenants').insert({
+        external_tenant_ref: input.tenant_ref,
+        business_name: input.business.name,
+        slug: slugify(input.business.name),
+        status: 'trialing',
+      }).select('id,status').single();
+      if (tenantInsertError || !createdTenant) {
+        sendError(res, 502, 'TENANT_PERSIST_FAILED', 'Não foi possível registrar a conta do assinante.');
+        return;
+      }
+      tenant = createdTenant;
     }
     if (!['active', 'trialing'].includes(tenant.status)) {
       sendError(res, 403, 'TENANT_SUSPENDED', 'A conta não está habilitada para gerar sites.');
       return;
     }
 
-    const { data: subscription, error: subscriptionError } = await sb.from('saas_subscriptions')
+    let { data: subscription, error: subscriptionError } = await sb.from('saas_subscriptions')
       .select('plan_key,status,catalog_item_limit,monthly_generation_limit')
       .eq('tenant_id', tenant.id).maybeSingle();
     if (subscriptionError) {
       sendError(res, 502, 'SUBSCRIPTION_LOOKUP_FAILED', 'Não foi possível validar o plano da conta.');
       return;
+    }
+    if (!subscription) {
+      const { data: trialSubscription, error: trialError } = await sb.from('saas_subscriptions')
+        .insert({ tenant_id: tenant.id, plan_key: 'essencial', status: 'trialing' })
+        .select('plan_key,status,catalog_item_limit,monthly_generation_limit').single();
+      if (trialError || !trialSubscription) {
+        sendError(res, 502, 'TRIAL_SETUP_FAILED', 'Não foi possível inicializar o plano de avaliação.');
+        return;
+      }
+      subscription = trialSubscription;
     }
     if (subscription && !['active', 'trialing'].includes(subscription.status)) {
       sendError(res, 403, 'SUBSCRIPTION_INACTIVE', 'A assinatura não está ativa.');
@@ -311,9 +342,13 @@ export function registerSaasIntegrationRoutes(app: Express): void {
         fallbackCoverUrl: template.cover_image_url,
       });
 
+      const baseSlug = slugify(input.business.name);
+      const { data: slugOwner } = await sb.from('saas_sites').select('id')
+        .eq('slug', baseSlug).neq('tenant_id', tenant.id).maybeSingle();
+      const siteSlug = slugOwner ? `${baseSlug}-${tenant.id.slice(0, 6)}` : baseSlug;
       const { data: site, error: siteError } = await sb.from('saas_sites').upsert({
         tenant_id: tenant.id,
-        slug: slugify(input.business.name),
+        slug: siteSlug,
         business_name: input.business.name,
         template_id: template.id,
         status: 'draft',
